@@ -65,11 +65,11 @@ runs single-token cycles. On text that repeats its context, it runs drafter and 
 
 | | gojo | llama.cpp |
 |---|---|---|
-| Prefill pp512 | 10.2–10.6k t/s | 9.8–9.9k t/s |
-| Prefill pp4096 | 9.56–9.65k t/s | 9.17–9.26k t/s |
-| Decode tg64 (bench, plain decoding) | 262 t/s | 213–218 t/s |
+| Prefill pp512 | 10.6k t/s | 9.6–9.9k t/s |
+| Prefill pp4096 (3 alternating runs) | 9.58–9.75k t/s | 9.17–9.57k t/s |
+| Decode tg64 (bench, plain decoding) | 258–262 t/s | 213–218 t/s |
 | Decode, 6 chat prompts, 256 tokens (eval time of the 255 tokens after the first, both engines) | 333–377 t/s (PHOTON engine, drafter tf2, adaptive) | 205–213 t/s (llama-completion, greedy, --ignore-eos) |
-| Peak VRAM, 4096 context | 1191 MiB with the sidecar (1133 MiB without) | 1322 MiB |
+| Peak VRAM, 4096 context | 1166 MiB with the tf2 sidecar (1107 MiB without) | 1322–1330 MiB |
 | KLD vs BF16 (wikitext, 40×512) | 0.1992 | 0.1994 |
 
 The speculative path emits only tokens the LFM3 check picks as its greedy choice. In one of 6 chat runs it differed
