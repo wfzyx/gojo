@@ -3,6 +3,7 @@ package gojo
 // Batched (prefill) forward pass: tensor-core GEMMs over ubatches of tokens.
 
 import "core:os"
+import "core:strings"
 import vk "vendor:vulkan"
 
 SPV_RMSNORM_B :: #load("../build/shaders/rmsnorm_b.spv")
@@ -40,6 +41,10 @@ create_batched_pipelines :: proc(m: ^Model) {
 	c := m.ctx
 	if g := os.get_env("GOJO_NOCM2", context.temp_allocator); g != "" do USE_CM2 = false
 	if g := os.get_env("GOJO_CM2W", context.temp_allocator); g != "" do CM2_WHICH = u32(atoi(g))
+	if g := os.get_env("GOJO_CM2", context.temp_allocator); g != "" {
+		f := strings.split(g, ",", context.temp_allocator)
+		CM2_NT = u32(atoi(f[0])); CM2_BM = u32(atoi(f[1])); CM2_BN = u32(atoi(f[2])); CM2_UNROLL = u32(atoi(f[3]))
+	}
 	bp.norm1 = pipeline_create(c, "rmsnorm_b1", SPV_RMSNORM_B, {1}, 32)
 	bp.norm2 = pipeline_create(c, "rmsnorm_b2", SPV_RMSNORM_B, {2}, 32)
 	// spec: EPI, ACC16, WARPS_M, WQ6, FM, NT, FN
