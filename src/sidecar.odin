@@ -9,6 +9,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:slice"
+import "core:time"
 import vk "vendor:vulkan"
 
 SPV_DRAFT :: #load("../build/shaders/draft_mega.spv")
@@ -26,6 +27,12 @@ Sidecar :: struct {
 	dx0, t1, t2, dqkv, dh, dout, cand, ring, sync: u32,
 	draft_p, commit_p: Pipeline,
 	cycle_cb: vk.CommandBuffer,
+	lookup_cb: vk.CommandBuffer, // same cycle without the drafter: drafts come from context n-gram lookup
+	single_cb: vk.CommandBuffer, // 1-token verify cycle (plain-decode speed): used when drafting does not pay
+	n_single:  int,
+	adaptive:  bool,
+	use_lookup: bool,
+	n_lookup, n_draft: int,       // cycles of each kind (stats)
 	C:        u32,
 }
 
@@ -133,11 +140,16 @@ record_commit :: proc(m: ^Model, cb: vk.CommandBuffer) {
 }
 
 // one spec-decode cycle, recorded once: commit previous chunk -> draft C tokens -> verify C+1 tokens
-record_cycle :: proc(m: ^Model, cb: vk.CommandBuffer, C: u32) {
+record_cycle :: proc(m: ^Model, cb: vk.CommandBuffer, C: u32, with_draft := true) {
 	sc := m.sc
 	c := m.ctx
 	cmd_begin(c, cb, false)
 	record_commit(m, cb)
+	if !with_draft {
+		record_verify(m, cb, C + 1)
+		cmd_end(cb)
+		return
+	}
 	vk.CmdFillBuffer(cb, m.acts.buf, vk.DeviceSize(sc.sync) * 4, 256, 0)
 	cmd_barrier(cb)
 	push := [16]u32{sc.cfg_off, sc.dx0, sc.t1, sc.t2, sc.dqkv, sc.dh, sc.dout, sc.cand, sc.ring, sc.sync, m.act.xb * 2, C, m.sc_gstart, 0, 0, 0}
@@ -163,23 +175,69 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 		m.sc_gstart = m.pos - 1
 		m.sc.C = C
 		if m.sc.cycle_cb == nil do m.sc.cycle_cb = cmd_alloc(m.ctx)
+		if m.sc.lookup_cb == nil do m.sc.lookup_cb = cmd_alloc(m.ctx)
+		if m.sc.single_cb == nil do m.sc.single_cb = cmd_alloc(m.ctx)
 		record_cycle(m, m.sc.cycle_cb, C)
+		record_cycle(m, m.sc.lookup_cb, C, false)
+		record_cycle(m, m.sc.single_cb, 0, false)
 	}
 	keep_row: u32 = 0
 	p := m.params.mapped
+	ctx_toks: [dynamic]i32
+	append(&ctx_toks, ..prompt)
+	append(&ctx_toks, last)
+	m.sc.n_lookup, m.sc.n_draft, m.sc.n_single = 0, 0, 0
+	// measured throughput per cycle kind (exponential averages of tokens and seconds); 0 draft, 1 lookup, 2 single
+	ema_tok := [3]f64{2, 2, 1}
+	ema_sec := [3]f64{0.006, 0.005, 0.004}
+	rate :: proc(t, s: [3]f64, k: int) -> f64 {return t[k] / s[k]}
+	since_probe := 0
 	for len(out) < G {
+		// prompt-lookup: the most recent earlier occurrence of the last 3 tokens proposes the next C tokens
+		lk := false
+		if m.sc.use_lookup && len(ctx_toks) > 4 {
+			L := len(ctx_toks)
+			for j := L - 2; j >= 2; j -= 1 {
+				if ctx_toks[j] == ctx_toks[L - 1] && ctx_toks[j - 1] == ctx_toks[L - 2] && ctx_toks[j - 2] == ctx_toks[L - 3] && j + int(C) < L {
+					for i in 0 ..< int(C) do (cast(^i32)&p[20 + 4 * i])^ = ctx_toks[j + 1 + i]
+					lk = true
+					break
+				}
+			}
+		}
+		// choose the cycle kind with the best measured tokens/second; probe the drafter now and then
+		kind := lk ? 1 : 0
+		if m.sc.adaptive {
+			if lk && rate(ema_tok, ema_sec, 1) < rate(ema_tok, ema_sec, 2) do kind = 0
+			if kind == 0 && rate(ema_tok, ema_sec, 0) < rate(ema_tok, ema_sec, 2) {
+				since_probe += 1
+				if since_probe < 32 do kind = 2; else do since_probe = 0
+			}
+		}
+		lk = kind == 1
+		Cc := kind == 2 ? 0 : C
 		(cast(^u32)&p[0])^ = m.pos
-		(cast(^u32)&p[4])^ = C + 1
-		(cast(^u32)&p[8])^ = m.pos + C + 1
+		(cast(^u32)&p[4])^ = Cc + 1
+		(cast(^u32)&p[8])^ = m.pos + Cc + 1
 		(cast(^u32)&p[12])^ = keep_row
 		(cast(^i32)&p[16])^ = last
-		submit_wait(m.ctx, m.sc.cycle_cb)
-		drafts := ([^]i32)(&p[20])[:C]
-		res := ([^]i32)(m.io.mapped)[:C + 1]
+		tc := time.tick_now()
+		switch kind {
+		case 0: submit_wait(m.ctx, m.sc.cycle_cb); m.sc.n_draft += 1
+		case 1: submit_wait(m.ctx, m.sc.lookup_cb); m.sc.n_lookup += 1
+		case 2: submit_wait(m.ctx, m.sc.single_cb); m.sc.n_single += 1
+		}
+		dt := time.duration_seconds(time.tick_since(tc))
+		drafts := ([^]i32)(&p[20])[:max(Cc, 1)]
+		res := ([^]i32)(m.io.mapped)[:Cc + 1]
 		n: u32 = 0
-		for n < C && drafts[n] == res[n] do n += 1
+		for n < Cc && drafts[n] == res[n] do n += 1
+		ema_tok[kind] = 0.9 * ema_tok[kind] + 0.1 * f64(n + 1)
+		ema_sec[kind] = 0.9 * ema_sec[kind] + 0.1 * dt
 		for i in 0 ..< n do append(&out, drafts[i])
 		append(&out, res[n])
+		for i in 0 ..< n do append(&ctx_toks, drafts[i])
+		append(&ctx_toks, res[n])
 		last = res[n]
 		keep_row = n
 		m.pos += n + 1

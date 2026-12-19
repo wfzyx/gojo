@@ -88,6 +88,7 @@ main :: proc() {
 	case "gendata": cmd_gendata(&ctx, a)
 	case "spectest": cmd_spectest(&ctx, a)
 	case "specgen": cmd_specgen(&ctx, a)
+	case "featdump": cmd_featdump(&ctx, a)
 	case "bw":
 		m: Model
 		if !model_load(&m, &ctx, a.model, 512, 512) do return
@@ -463,6 +464,7 @@ cmd_spectest :: proc(ctx: ^VkCtx, a: Args) {
 		out, cyc := spec_run(&m, prompt[:], G, MMV_T - 1, ref[:], corrupt)
 		same := 0
 		for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
+
 		fmt.printfln("corrupt %.1f: %d cycles (%.2f tok/cycle), identical prefix %d/%d", corrupt, cyc, f32(G) / f32(cyc), same, G)
 	}
 	// verify cost by chunk size (wall clock incl. submit + commit)
@@ -491,12 +493,15 @@ cmd_spectest :: proc(ctx: ^VkCtx, a: Args) {
 }
 
 // Greedy generation with the PHOTON sidecar: exactness vs plain decoding, and throughput.
+DEBUG_GAP := true
 cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	m: Model
 	m.spec = true
 	sc, ok := sidecar_open(a.sidecar)
 	if !ok do return
 	m.sc = sc
+	sc.use_lookup = os.get_env("GOJO_NOLOOKUP", context.temp_allocator) == ""
+	sc.adaptive = os.get_env("GOJO_NOADAPT", context.temp_allocator) == ""
 	if !model_load(&m, ctx, a.model, u32(a.n_ctx > 0 ? a.n_ctx : 4096), u32(a.ubatch)) do return
 	prompt: [dynamic]i32
 	for s in strings.split(a.tokens, ",") do append(&prompt, i32(atoi(s)))
@@ -506,9 +511,15 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	model_reset(&m)
 	logits := model_prefill(&m, prompt[:], false)
 	ref: [dynamic]i32
+	gap: [dynamic]f32
 	t0 := time.now()
 	for len(ref) < G {
 		b := i32(slice.max_index(logits)); append(&ref, b)
+		if DEBUG_GAP {
+			s2: f32 = -1e30
+			for v, j in logits do if i32(j) != b && v > s2 do s2 = v
+			append(&gap, logits[b] - s2)
+		}
 		if len(ref) < G do logits = model_decode(&m, b)
 	}
 	t_ref := time.duration_seconds(time.since(t0))
@@ -518,7 +529,56 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	t_spec := time.duration_seconds(time.since(t1))
 	same := 0
 	for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
+	if DEBUG_GAP && same < G {
+		mg: f32 = 1e30
+		for g in gap[:same] do mg = min(mg, g)
+		fmt.printfln("first mismatch at %d: plain %d vs spec %d, plain top1-top2 gap there %.4f (smallest gap before it %.4f)", same, ref[same], out[same], gap[same], mg)
+	}
 	fmt.printfln("plain decode : %d tokens in %.3fs = %.1f t/s", G, t_ref, f64(G) / t_ref)
 	fmt.printfln("sidecar C=%d : %d tokens in %.3fs = %.1f t/s, %d cycles, %.2f tokens/cycle", C, G, t_spec, f64(G) / t_spec, cyc, f64(G) / f64(cyc))
-	fmt.printfln("identical to plain greedy for the first %d/%d tokens", same, G)
+	fmt.printfln("identical to plain greedy for the first %d/%d tokens (cycles: %d drafted, %d prompt-lookup, %d single)", same, G, m.sc.n_draft, m.sc.n_lookup, m.sc.n_single)
+	if DEBUG_GAP && same < G {
+		mg: f32 = 1e30
+		for g in gap[:same] do mg = min(mg, g)
+		fmt.printfln("first mismatch at %d: plain %d vs spec %d, plain top1-top2 gap there %.4f (smallest gap before it %.4f)", same, ref[same], out[same], gap[same], mg)
+	}
+}
+
+// Multi-depth drafter features for existing gendata records: per record f16 [3][L][2048] -> GOJO_OUT
+cmd_featdump :: proc(ctx: ^VkCtx, a: Args) {
+	L := 256
+	data, err := os.open(a.file)
+	if err != nil {fmt.eprintln("cannot open", a.file); return}
+	defer os.close(data)
+	outp := os.get_env("GOJO_OUT", context.temp_allocator)
+	f, ferr := os.open(outp, {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
+	if ferr != nil {fmt.eprintln("cannot open", outp); return}
+	defer os.close(f)
+	m: Model
+	m.feat_on = true
+	m.all_logits = true
+	if !model_load(&m, ctx, a.model, u32(L + 64), u32(L)) do return
+	rec := L * 4 + L * N_EMBD * 2
+	toks := make([]i32, L)
+	buf := make([]u8, rec)
+	Mr := (m.ubatch + 127) / 128 * 128
+	for r := 0; ; r += 1 {
+		nread, rerr := os.read(data, buf)
+		if rerr != nil || nread < rec do break
+		copy(slice.to_bytes(toks), buf[:L * 4])
+		model_reset(&m)
+		model_prefill(&m, toks, false)
+		cb := m.work_cb
+		cmd_begin(ctx, cb, true)
+		for fi in 0 ..< 3 {
+			region := vk.BufferCopy{srcOffset = vk.DeviceSize(m.act.feat + u32(fi) * Mr * N_EMBD) * 2, dstOffset = vk.DeviceSize(fi * L * N_EMBD * 2), size = vk.DeviceSize(L * N_EMBD * 2)}
+			vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
+		}
+		hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
+		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+		cmd_end(cb)
+		submit_wait(ctx, cb)
+		os.write(f, m.io.mapped[:3 * L * N_EMBD * 2])
+		if r % 250 == 0 do fmt.eprintf("record %d\n", r)
+	}
 }

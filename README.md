@@ -1,0 +1,82 @@
+# gojo
+
+An LFM3 inference engine in Odin + Vulkan built on ideas from PHOTON (hierarchical chunk latents with
+bounded local state). Target: LFM3-1.7B Q4_0 GGUF on an RTX 3070 Ti Laptop GPU.
+
+## Design
+
+**Base engine: LFM3 math, unchanged.** These are PHOTON's inference-system ideas:
+
+- **Bounded local state.** Short-conv layers keep a 6-tap state. Sliding-window attention layers keep a ring
+  buffer (window + ubatch, rounded to 64). Only the 6 global-attention layers grow a KV cache.
+- **Chunk-parallel prefill.**
+  - Tensor-core GEMMs with Q4_0 decoded on load (NV_cooperative_matrix2, vector decode).
+  - One-pass flash attention that folds the 4 query heads of a KV head into tile rows.
+- **Decode.**
+  - Fused matvecs (norm and residual prologues, conv/swiglu epilogues).
+  - A command buffer recorded once and replayed, with the position held in a params buffer.
+
+**PHOTON sidecar (`model.photon`): chunk drafting with exact verification.** LFM3's final normed hidden state at a
+position is the *chunk latent*. A small local decoder (the sidecar, about 19M params plus the draft head) works
+from that latent:
+
+- It autoregressively predicts the next latents and tokens of the chunk. This is PHOTON's top-down local decoder.
+- It runs as a single persistent megakernel: one workgroup per SM, grid barriers between phases, all C draft
+  steps in one dispatch.
+- LFM3 then verifies the whole chunk (C+1 tokens) in one batched pass:
+  - multi-token matvecs that read every weight once;
+  - fused LM-head argmax;
+  - per-token conv-state history, so any accepted prefix can be committed.
+- Every emitted token is LFM3's own greedy choice. Outputs are identical to plain greedy decoding, so there is
+  no KLD change. The sidecar only changes speed.
+
+A whole cycle (commit, draft, verify) is one pre-recorded command buffer. The host writes 5 words and reads back
+C+1 tokens.
+
+## Tools
+
+- `tools/ref_lfm3.py`: exact float64 reference.
+- `tools/ref_to_kld.py`: writes llama.cpp KLD-base files.
+- `gojo gendata`: self-distillation data (greedy continuations plus per-position latents).
+- `tools/train_sidecar.py`: trains the sidecar (PyTorch). It unrolls on its own predicted latents.
+- `tools/export_sidecar.py`: converts a checkpoint to the `.photon` format (Q4_0, repacked for gojo).
+
+## Commands
+
+```
+gojo bench    -m model.gguf [-p 512] [-n 128]
+gojo kld      -m model.gguf -f base.kld
+gojo specgen  -m model.gguf --sidecar model.photon --tokens 1,2,3 [-n 256] [--chunk 7]
+gojo spectest -m model.gguf --tokens ...    (verification exactness test with an oracle drafter)
+```
+
+## Adaptive cycles
+
+The engine measures tokens/second for each cycle type as it runs, then uses whichever is fastest at the moment:
+- **Drafter:** the sidecar drafts the chunk and LFM3 checks it.
+- **Context lookup:** if the last 3 tokens appeared earlier, the tokens that followed them are proposed and checked.
+- **Single-token:** a 1-token check (fused LM-head argmax, with no copy of the logits back to the host). It runs a
+  little faster than plain decoding.
+
+It tries the drafter again from time to time. On ordinary chat text the drafter rarely pays off, so the engine mostly
+runs single-token cycles. On text that repeats its context, it runs drafter and lookup cycles.
+
+## Results (RTX 3070 Ti Laptop, on AC power, LFM3-1.7B-QAD-Q4_0, llama.cpp Vulkan with flash attention)
+
+| | gojo | llama.cpp |
+|---|---|---|
+| Prefill pp512 | 10.2–10.6k t/s | 9.8–9.9k t/s |
+| Prefill pp4096 | 9.56–9.65k t/s | 9.17–9.26k t/s |
+| Decode tg128 (bench) | 232–245 t/s | 213–218 t/s |
+| Decode, 6 chat prompts, 256 tokens | 259–277 t/s (PHOTON engine, adaptive) | 171–205 t/s (llama-completion) |
+| Peak VRAM, 4096 context | 1191 MiB with the sidecar (1133 MiB without) | 1322 MiB |
+| KLD vs BF16 (wikitext, 40×512) | 0.1992 | 0.1994 |
+
+The speculative path emits only tokens the LFM3 check picks as its greedy choice. In one of 6 chat runs it differed
+from gojo's plain decoding path at token 197, where the top two logits were 0.0014 apart. The batched check sums in a
+different order from single-token decoding, so it can flip ties that close. The check pass's logits are within
+KLD ~4e-6 of the decode path.
+
+On text that repeats its context, lookup and drafter cycles reach 3–5 accepted tokens per cycle and 500–700 t/s. Do not
+benchmark on raw wikitext continuations: LFM3's greedy output there collapses into loops, which inflates every
+speculative number.

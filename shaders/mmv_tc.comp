@@ -1,0 +1,97 @@
+#version 450
+// Chunk-verify matvec on tensor cores: C[t, r] = sum_k X[t, k] W[r, k] for t < M <= 16 tokens (Q4_0, repacked).
+// Workgroup = 16 weight rows (pairs for swiglu); its 4 warps split K and are reduced through shared memory.
+// A = token tile (16 x 16 f16) loaded straight from the activation buffer (tiny, cache-resident);
+// B = weight tile: each warp dequantizes 16 rows x 32 k per step into a private shared tile.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint EPI = 0;    // 0: f32 store, 1: swiglu (rows r and r+N) -> f16
+
+layout(push_constant) uniform PC {
+    uint M, N, K, a_off;          // a_off in halves
+    uint lda, c_off, ldc, qs_off; // c_off: f32 elements (EPI 0) / halves (EPI 1); qs_off in uvec4 units
+    uint d_off, kc, pad0, pad1;
+} pc;
+
+layout(constant_id = 1) const uint U = 4;      // Q4 blocks (32 k each) per step
+const uint NP = EPI == 1 ? 2 : 1, LD4 = 4 * U + 1;   // tile row stride (32U + 8) halves
+shared uvec4 wt[4][NP][16 * LD4];
+shared float red[4][NP][16 * 16];
+
+#define FA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define FC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+uint pk(uint n0, uint n1, f16vec2 dd) {
+    const f16vec2 v = unpackFloat2x16((n0 | (n1 << 16)) | 0x64006400u) - f16vec2(float16_t(1032.0));
+    return packFloat2x16(v * dd);
+}
+
+void main() {
+    const uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint r0 = gl_WorkGroupID.x * 16;
+    const uint nb = pc.K / 32, kb0 = warp * nb / 4, kb1 = (warp + 1) * nb / 4;
+    const uint n = lane >> 1, h = lane & 1u;            // this lane dequantizes row n, bytes h*8..h*8+7 of a block
+    uint rows[NP];
+    [[unroll]] for (uint p = 0; p < NP; p++) rows[p] = min(r0 + n, pc.N - 1) + p * pc.N;
+    FC acc[NP];
+    [[unroll]] for (uint p = 0; p < NP; p++) acc[p] = FC(0.0);
+
+    // K range of this warp in steps of U blocks (nb/4 is a multiple of U for LFM3 shapes; tail handled by clamping)
+    uvec2 q[NP][U]; float16_t d[NP][U];
+    [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint u = 0; u < U; u++) {
+        const uint kb = min(kb0 + u, kb1 - 1);
+        q[p][u] = w_u2[(pc.qs_off + rows[p] * nb + kb) * 2 + h]; d[p][u] = w_f16[pc.d_off + rows[p] * nb + kb];
+    }
+    for (uint kb = kb0; kb < kb1; kb += U) {
+        uvec2 qn[NP][U]; float16_t dn[NP][U];
+        [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint u = 0; u < U; u++) {
+            const uint k2 = min(kb + U + u, kb1 - 1);
+            qn[p][u] = w_u2[(pc.qs_off + rows[p] * nb + k2) * 2 + h]; dn[p][u] = w_f16[pc.d_off + rows[p] * nb + k2];
+        }
+        [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint u = 0; u < U; u++) {
+            const bool ok = kb + u < kb1;
+            const f16vec2 dd = f16vec2(ok ? d[p][u] : float16_t(0.0));
+            uvec4 lo, hi;
+            [[unroll]] for (uint w = 0; w < 2; w++) {
+                const uint v = q[p][u][w];
+                lo[w * 2]     = pk(v & 0xFu, (v >> 8) & 0xFu, dd);
+                lo[w * 2 + 1] = pk((v >> 16) & 0xFu, (v >> 24) & 0xFu, dd);
+                hi[w * 2]     = pk((v >> 4) & 0xFu, (v >> 12) & 0xFu, dd);
+                hi[w * 2 + 1] = pk((v >> 20) & 0xFu, v >> 28, dd);
+            }
+            wt[warp][p][n * LD4 + u * 4 + h] = lo;
+            wt[warp][p][n * LD4 + u * 4 + 2 + h] = hi;
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (uint u = 0; u < U; u++) {
+            const uint kk = min(kb + u, kb1 - 1) * 32;
+            FA a0, a1;
+            coopMatLoad(a0, act_h, pc.a_off + kk, pc.lda, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, act_h, pc.a_off + kk + 16, pc.lda, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint p = 0; p < NP; p++) {
+                FB b0, b1;
+                coopMatLoad(b0, wt[warp][p], u * 4, LD4, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b1, wt[warp][p], u * 4 + 2, LD4, gl_CooperativeMatrixLayoutColumnMajor);
+                acc[p] = coopMatMulAdd(a0, b0, acc[p]);
+                acc[p] = coopMatMulAdd(a1, b1, acc[p]);
+            }
+        }
+        subgroupBarrier();
+        [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint u = 0; u < U; u++) { q[p][u] = qn[p][u]; d[p][u] = dn[p][u]; }
+    }
+    [[unroll]] for (uint p = 0; p < NP; p++) coopMatStore(acc[p], red[warp][p], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    // 16 tokens x 16 rows; thread -> (token, row) pairs
+    for (uint e = gl_LocalInvocationID.x; e < 256; e += 128) {
+        const uint t = e >> 4, r = e & 15u;
+        if (t >= pc.M || r0 + r >= pc.N) continue;
+        float g = 0.0, u = 0.0;
+        [[unroll]] for (uint w = 0; w < 4; w++) { g += red[w][0][t * 16 + r]; if (EPI == 1) u += red[w][NP - 1][t * 16 + r]; }
+        if (EPI == 0) act[pc.c_off + t * pc.ldc + r0 + r] = g;
+        else act_h[pc.c_off + t * pc.ldc + r0 + r] = float16_t(silu(g) * u);
+    }
+}

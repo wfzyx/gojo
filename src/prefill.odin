@@ -10,12 +10,15 @@ SPV_RMSNORM_B :: #load("../build/shaders/rmsnorm_b.spv")
 SPV_MM_Q :: #load("../build/shaders/mm_q.spv")
 SPV_MM_CM2 :: #load("../build/shaders/mm_cm2.spv")
 SPV_MMV_Q4 :: #load("../build/shaders/mmv_q4.spv")
+SPV_MMV_TC :: #load("../build/shaders/mmv_tc.spv")
+MMV_OLD := true
 SPV_MMV_Q6A :: #load("../build/shaders/mmv_q6_argmax.spv")
 SPV_ARGMAX :: #load("../build/shaders/argmax_final.spv")
 LMH_WG :: 184 // persistent workgroups of the verify LM head
 MMV_T :: 8 // max tokens per verify pass
 MMV_KC: u32 = 2048
 MMV_RPW: u32 = 2
+NO_MMV := false
 SPV_MM_CM2_DV :: #load("../build/shaders/mm_cm2_dv.spv")
 USE_CM2 := true
 CM2_WHICH: u32 = 3
@@ -37,6 +40,7 @@ ATTN_CFG: [4]u32 = {128, 64, 16, 1}
 
 GEMM_BM :: 128
 GEMM_BN :: 128
+FEAT_LAYERS :: [3]int{5, 13, 21} // drafter features: normed inputs of these layers
 LM_ROWS :: 128 // rows per LM-head GEMM chunk when all logits are requested
 
 Batched :: struct {
@@ -47,6 +51,7 @@ Batched :: struct {
 	conv, qkrope, attn, attn2:       Pipeline,
 	mmv_f32, mmv_sw, lmh:            [MMV_T + 1]Pipeline, // indexed by token count
 	argmax:                          Pipeline,
+	mmv_tc_f32, mmv_tc_sw:           Pipeline,
 }
 bp: Batched
 
@@ -85,6 +90,12 @@ create_batched_pipelines :: proc(m: ^Model) {
 	} else do USE_CM2 = false
 	if g := os.get_env("GOJO_KC", context.temp_allocator); g != "" do MMV_KC = u32(atoi(g))
 	if g := os.get_env("GOJO_MRPW", context.temp_allocator); g != "" do MMV_RPW = u32(atoi(g))
+	if os.get_env("GOJO_NOMMV", context.temp_allocator) != "" do NO_MMV = true
+	if os.get_env("GOJO_MMVOLD", context.temp_allocator) != "" do MMV_OLD = true
+	tcu: u32 = 4
+	if g := os.get_env("GOJO_TCU", context.temp_allocator); g != "" do tcu = u32(atoi(g))
+	bp.mmv_tc_f32 = pipeline_create(c, "mmv_tc_f32", SPV_MMV_TC, {0, tcu}, 32)
+	bp.mmv_tc_sw = pipeline_create(c, "mmv_tc_sw", SPV_MMV_TC, {1, tcu}, 32)
 	for t in u32(1) ..= MMV_T {
 		bp.mmv_f32[t] = pipeline_create(c, "mmv_f32", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
 		bp.lmh[t] = pipeline_create(c, "lmh_argmax", SPV_MMV_Q6A, {t, 2}, 32)
@@ -104,7 +115,14 @@ create_batched_pipelines :: proc(m: ^Model) {
 }
 
 gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logical: u32, M: u32, a_off, c_off, ldc: u32, pair := false) {
-	if M <= MMV_T {
+	if M <= MMV_T && !NO_MMV && !MMV_OLD {
+		sw := p.pipe == bp.mm_swiglu.pipe
+		pc := [12]u32{M, n_logical, W.K, a_off, W.K, c_off, ldc, W.qs_off, W.d_off, 0, 0, 0}
+		cmd_dispatch(cb, m.ctx, sw ? bp.mmv_tc_sw : bp.mmv_tc_f32, (n_logical + 15) / 16, 1, 1, pc[:])
+		cmd_barrier(cb)
+		return
+	}
+	if M <= MMV_T && !NO_MMV {
 		sw := p.pipe == bp.mm_swiglu.pipe
 		kc := W.K <= MMV_KC ? W.K : (W.K % MMV_KC == 0 ? MMV_KC : 1920)
 		assert(W.K % kc == 0)
@@ -164,6 +182,14 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 			norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[il - 1].post_ffn_norm, L.attn_norm, a.res[nxt], a.xb * 2)
 		}
 		cur = nxt
+		if m.feat_on || m.verify {
+			for fl, fi in FEAT_LAYERS do if fl == il {
+				Mr := (m.ubatch + 127) / 128 * 128
+				fc := vk.BufferCopy{srcOffset = vk.DeviceSize(a.xb) * 4, dstOffset = vk.DeviceSize(a.feat + u32(fi) * Mr * N_EMBD) * 2, size = vk.DeviceSize(n) * N_EMBD * 2}
+				vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &fc)
+				cmd_barrier(cb)
+			}
+		}
 		if !L.is_attn {
 			gemm_q4(m, cb, bp.mm_f32, L.in_proj, 3 * N_EMBD, n, a.xb * 2, a.big, 3 * N_EMBD)
 			push := [6]u32{a.big, a.mid * 2, L.conv_w, L.state_off, n, m.verify ? L.hist_off : 0}
