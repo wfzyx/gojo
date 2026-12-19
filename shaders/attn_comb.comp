@@ -2,7 +2,7 @@
 // Combine split-K partials for one query head, apply the per-head sigmoid output gate.
 #include "common.glsl"
 layout(local_size_x = 128) in;
-layout(push_constant) uniform PC { uint part_off, S, gate_off, out_off, gate_stride, part_tok_stride, out_tok_stride; } pc;
+layout(push_constant) uniform PC { uint part_off, S, gate_off, out_off, gate_stride, part_tok_stride, out_tok_stride, out_f16; } pc;
 void main() {
     const uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, tok = gl_WorkGroupID.y;
     const uint pbase = pc.part_off + tok * pc.part_tok_stride;
@@ -16,5 +16,7 @@ void main() {
         O += act[b + t] * c;
     }
     const float gate = sigmoid_f(act[pc.gate_off + tok * pc.gate_stride + h]);
-    act[pc.out_off + tok * pc.out_tok_stride + h * 128 + t] = (O / L) * gate;
+    const float y = (O / L) * gate;
+    if (pc.out_f16 != 0) act_h[pc.out_off + tok * pc.out_tok_stride + h * 128 + t] = float16_t(y);
+    else act[pc.out_off + tok * pc.out_tok_stride + h * 128 + t] = y;
 }

@@ -175,6 +175,21 @@ main :: proc() {
 			dt := f64(ts[1] - ts[0]) * ctx.timestamp_ns * 1e-9
 			fmt.printfln("grid %5d: %.1f GB/s", grid, 10 * f64(m.weights.size) / dt / 1e9)
 		}
+	case "profv":
+		// profile one verify pass of -p tokens (1..8) after a short context
+		m: Model
+		m.spec = true
+		if !model_load(&m, &ctx, a.model, 4096, 512) do return
+		toks := make([]i32, 64)
+		for &t in toks do t = 1000
+		model_prefill(&m, toks, false)
+		vt := make([]i32, max(a.n_prompt, 1))
+		am := make([]i32, len(vt))
+		for &t in vt do t = 1000
+		model_verify(&m, vt, am)
+		prof.enabled = true
+		model_verify(&m, vt, am)
+		prof_report(&m)
 	case "profp":
 		if g := os.get_env("GOJO_ACC16", context.temp_allocator); g != "" do MM_ACC16 = u32(atoi(g))
 		if g := os.get_env("GOJO_PROMO", context.temp_allocator); g != "" do ACC16_PROMO = u32(atoi(g))

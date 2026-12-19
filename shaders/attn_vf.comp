@@ -1,0 +1,68 @@
+#version 450
+// Verify-pass attention (T <= 8 query tokens), split over the key range like decode (flash-decoding).
+// Workgroup (kv head h, split s, token tok): the 4 query heads of h attend to keys [lo, pos] of that token.
+// q/k/v were prepared by qkrope_b (q f16 pre-scaled [T][16][128]; k/v already in the cache, including the chunk).
+// Writes unnormalized partials (o[128], m, l) per (token, query head, split); attn_comb merges them.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint q_off, k_off, v_off, cap;
+    uint window, part_off, S, part_tok_stride;
+} pc;
+
+shared float wm[4][4], wl[4][4];
+shared vec4 wo[4][4][32];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x, s = gl_WorkGroupID.y, tok = gl_WorkGroupID.z;
+    const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    const uint pos = p_pos + tok;
+
+    const uint lo = pc.window > 0 && pos + 1 > pc.window ? pos + 1 - pc.window : 0;
+    const uint n = pos + 1 - lo;
+    const uint chunk = (n + pc.S - 1) / pc.S;
+    const uint kb = lo + s * chunk;
+    const uint ke = min(kb + chunk, pos + 1);
+
+    vec4 q[4];
+    [[unroll]] for (uint g = 0; g < 4; g++) q[g] = vec4(act_h4[(pc.q_off + (tok * 16 + h * 4 + g) * 128) / 4 + lane]);
+    float m[4], l[4];
+    vec4 o[4];
+    [[unroll]] for (uint g = 0; g < 4; g++) { m[g] = -1e30; l[g] = 0.0; o[g] = vec4(0.0); }
+
+    for (uint j = kb + warp; j < ke; j += 4) {
+        const uint slot = j % pc.cap;
+        const vec4 kk = vec4(kv4[(pc.k_off + (slot * 4 + h) * 128) / 4 + lane]);
+        const vec4 vv = vec4(kv4[(pc.v_off + (slot * 4 + h) * 128) / 4 + lane]);
+        [[unroll]] for (uint g = 0; g < 4; g++) {
+            const float sc = subgroupAdd(dot(q[g], kk));
+            const float mn = max(m[g], sc);
+            const float c = exp(m[g] - mn);
+            const float p = exp(sc - mn);
+            l[g] = l[g] * c + p;
+            o[g] = o[g] * c + p * vv;
+            m[g] = mn;
+        }
+    }
+    [[unroll]] for (uint g = 0; g < 4; g++) {
+        if (lane == 0) { wm[g][warp] = m[g]; wl[g][warp] = l[g]; }
+        wo[g][warp][lane] = o[g];
+    }
+    barrier();
+    {
+        const uint g = t >> 5, ls = t & 31u;
+        float M = -1e30;
+        for (uint w = 0; w < 4; w++) M = max(M, wm[g][w]);
+        float L = 0.0;
+        vec4 O = vec4(0.0);
+        for (uint w = 0; w < 4; w++) {
+            const float c = exp(wm[g][w] - M);
+            L += wl[g][w] * c;
+            O += wo[g][w][ls] * c;
+        }
+        const uint base = pc.part_off + tok * pc.part_tok_stride + ((h * 4 + g) * pc.S + s) * 132;
+        act4[base / 4 + ls] = O;
+        if (ls == 0) { act[base + 128] = M; act[base + 129] = L; }
+    }
+}

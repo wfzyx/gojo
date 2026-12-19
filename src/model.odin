@@ -73,6 +73,7 @@ Act :: struct {
 	ffn_h:    u32,
 	ffn_out:  u32,
 	part:     u32,
+	partv:    u32, // verify attention partials [MMV_T][16 heads][ATT_SPLITS][132]
 	logits:   u32,
 	scratch:  u32,
 	// batched
@@ -313,6 +314,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	a.ffn_h = A(&o, max(M * N_FF / 2, N_FF))      // f16 [M, 7680] (decode: f32 [7680])
 	a.ffn_out = A(&o, M * N_EMBD)
 	a.part = A(&o, N_HEAD * ATT_SPLITS * 132)
+	if m.spec do a.partv = A(&o, MMV_T * N_HEAD * ATT_SPLITS * 132)
 	a.logits = A(&o, N_VOCAB * (m.all_logits ? LM_ROWS : 1))
 	a.scratch = A(&o, max(M * N_EMBD / 2, N_EMBD)) // f16 q [M, 16, 128]
 	a.xb = A(&o, M * N_EMBD / 2)                  // f16 normalised rows
@@ -438,7 +440,7 @@ record_decode :: proc(m: ^Model, cb: vk.CommandBuffer) {
 			push := [16]u32{a.qkvg, L.q_norm, L.k_norm, ff, L.k_off, L.v_off, L.cap, win, a.part, ATT_SPLITS, 0, 0, f32w(base), f32w(m.eps), f32w(1.0 / math.sqrt(f32(HD))), 0}
 			cmd_dispatch(cb, c, m.sh.attn_dec, N_KV, ATT_SPLITS, 1, push[:])
 			cmd_barrier(cb)
-			pc := [7]u32{a.part, ATT_SPLITS, a.qkvg + 3072, a.mid, 0, 0, 0}
+			pc := [8]u32{a.part, ATT_SPLITS, a.qkvg + 3072, a.mid, 0, 0, 0, 0}
 			cmd_dispatch(cb, c, m.sh.attn_comb, N_HEAD, 1, 1, pc[:])
 			cmd_barrier(cb)
 			mv_q4(m, cb, m.sh.mv_q4_copy, L.wo, N_EMBD, 16, a.mid, 0, 0, 0, 0, a.op_out)

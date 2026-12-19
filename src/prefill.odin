@@ -11,6 +11,8 @@ SPV_MM_Q :: #load("../build/shaders/mm_q.spv")
 SPV_MM_CM2 :: #load("../build/shaders/mm_cm2.spv")
 SPV_MMV_Q4 :: #load("../build/shaders/mmv_q4.spv")
 SPV_MMV_TC :: #load("../build/shaders/mmv_tc.spv")
+SPV_ATTN_VF :: #load("../build/shaders/attn_vf.spv")
+VF_ATTN := true // verify: split-K attention over the key range (instead of the prefill flash-attention kernel)
 MMV_OLD := true
 SPV_MMV_Q6A :: #load("../build/shaders/mmv_q6_argmax.spv")
 SPV_ARGMAX :: #load("../build/shaders/argmax_final.spv")
@@ -55,6 +57,7 @@ Batched :: struct {
 	mmv_dn, mmv_sq, mmv_conv:        [MMV_T + 1]Pipeline, // same kernel as mmv_f32, separate names for profiling: K=7680 down, N=2048 out-projections
 	argmax:                          Pipeline,
 	mmv_tc_f32, mmv_tc_sw:           Pipeline,
+	attn_vf:                         Pipeline,
 }
 bp: Batched
 
@@ -95,6 +98,8 @@ create_batched_pipelines :: proc(m: ^Model) {
 	if g := os.get_env("GOJO_MRPW", context.temp_allocator); g != "" do MMV_RPW = u32(atoi(g))
 	if os.get_env("GOJO_NOMMV", context.temp_allocator) != "" do NO_MMV = true
 	if os.get_env("GOJO_NOFUSECONV", context.temp_allocator) != "" do FUSE_CONV = false
+	if os.get_env("GOJO_NOVFATTN", context.temp_allocator) != "" do VF_ATTN = false
+	bp.attn_vf = pipeline_create(c, "attn_vf", SPV_ATTN_VF, nil, 32)
 	if g := os.get_env("GOJO_SQRPW", context.temp_allocator); g != "" do MMV_RPW_SQ = u32(atoi(g))
 	if os.get_env("GOJO_MMVOLD", context.temp_allocator) != "" do MMV_OLD = true
 	tcu: u32 = 4
@@ -229,7 +234,14 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 				cmd_dispatch(cb, c, bp.qkrope, n, 24, 1, push[:])
 				cmd_barrier(cb)
 			}
-			{
+			if m.verify && n <= MMV_T && VF_ATTN {
+				push := [8]u32{a.scratch * 2, L.k_off, L.v_off, L.cap, win, a.partv, ATT_SPLITS, N_HEAD * ATT_SPLITS * 132}
+				cmd_dispatch(cb, c, bp.attn_vf, N_KV, ATT_SPLITS, n, push[:])
+				cmd_barrier(cb)
+				pc := [8]u32{a.partv, ATT_SPLITS, a.big + 3072, a.mid * 2, QKVG_N, N_HEAD * ATT_SPLITS * 132, N_EMBD, 1}
+				cmd_dispatch(cb, c, m.sh.attn_comb, N_HEAD, n, 1, pc[:])
+				cmd_barrier(cb)
+			} else {
 				push := [8]u32{a.scratch * 2, L.k_off, L.v_off, L.cap, win, a.mid * 2, a.big + 3072, n}
 				if ATTN_CM2 do cmd_dispatch(cb, c, bp.attn2, (n + ATTN_CFG[1] / (ATTN_CFG[3] == 1 ? 4 : 1) - 1) / (ATTN_CFG[1] / (ATTN_CFG[3] == 1 ? 4 : 1)), ATTN_CFG[3] == 1 ? N_KV : N_HEAD, 1, push[:])
 				else do cmd_dispatch(cb, c, bp.attn, (n + 15) / 16, N_KV, 1, push[:])
@@ -313,6 +325,12 @@ model_verify :: proc(m: ^Model, toks: []i32, argmax: []i32) {
 	params_set(m, m.pos, toks)
 	cb := m.work_cb
 	cmd_begin(c, cb, true)
+	if prof.enabled {
+		vk.CmdResetQueryPool(cb, c.query_pool, 0, 1024)
+		vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, c.query_pool, 0)
+		prof.names[0] = "start"
+		prof.n = 1
+	}
 	m.verify = true
 	cur := record_batch(m, cb, n)
 	m.verify = false
