@@ -67,8 +67,8 @@ runs single-token cycles. On text that repeats its context, it runs drafter and 
 |---|---|---|
 | Prefill pp512 | 10.2–10.6k t/s | 9.8–9.9k t/s |
 | Prefill pp4096 | 9.56–9.65k t/s | 9.17–9.26k t/s |
-| Decode tg128 (bench) | 232–245 t/s | 213–218 t/s |
-| Decode, 6 chat prompts, 256 tokens | 259–277 t/s (PHOTON engine, adaptive) | 171–205 t/s (llama-completion) |
+| Decode tg64 (bench, plain decoding) | 262 t/s | 213–218 t/s |
+| Decode, 6 chat prompts, 256 tokens (eval time of the 255 tokens after the first, both engines) | 333–377 t/s (PHOTON engine, drafter tf2, adaptive) | 205–213 t/s (llama-completion, greedy, --ignore-eos) |
 | Peak VRAM, 4096 context | 1191 MiB with the sidecar (1133 MiB without) | 1322 MiB |
 | KLD vs BF16 (wikitext, 40×512) | 0.1992 | 0.1994 |
 
