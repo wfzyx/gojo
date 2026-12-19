@@ -12,6 +12,7 @@ import "base:runtime"
 import "core:dynlib"
 import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import vk "vendor:vulkan"
 
@@ -447,10 +448,17 @@ submit_wait :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer) {
 		pCommandBuffers    = &cbv,
 	}
 	check(vk.QueueSubmit(ctx.queue, 1, &si, ctx.fence))
+	r := vk.Result.NOT_READY
 	if SPIN_WAIT {
-		// busy-poll: decode cycles are a few ms, and a blocking wait adds the OS wake-up latency to every one
-		for vk.GetFenceStatus(ctx.device, ctx.fence) == .NOT_READY {}
-	} else do check(vk.WaitForFences(ctx.device, 1, &ctx.fence, true, max(u64)))
+		// busy-poll: decode cycles are a few ms, and a blocking wait adds the OS wake-up latency to every one.
+		// Bounded: anything still running after ~20 ms falls back to a blocking wait.
+		for i := 0; i < 200000 && r == .NOT_READY; i += 1 do r = vk.GetFenceStatus(ctx.device, ctx.fence)
+	}
+	if r == .NOT_READY do r = vk.WaitForFences(ctx.device, 1, &ctx.fence, true, 10_000_000_000)
+	if r != .SUCCESS {
+		fmt.eprintln("submit_wait: fence wait failed:", r)
+		os.exit(1)
+	}
 	check(vk.ResetFences(ctx.device, 1, &ctx.fence))
 }
 

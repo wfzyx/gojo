@@ -280,8 +280,9 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 	}
 	if CYCLE_TS {
 		tsv: [2]u64
-		vk.GetQueryPoolResults(m.ctx.device, m.ctx.query_pool, 0, 2, 16, &tsv[0], 8, {._64, .WAIT})
-		fmt.eprintfln("draft kernel (C=%d, last cycle of that length): %.3f ms", CYCLE_TS_C, f64(tsv[1] - tsv[0]) * m.ctx.timestamp_ns * 1e-6)
+		qr := vk.GetQueryPoolResults(m.ctx.device, m.ctx.query_pool, 0, 2, 16, &tsv[0], 8, {._64})
+		if qr != .SUCCESS do fmt.eprintfln("draft kernel (C=%d): no cycle of that length ran", CYCLE_TS_C)
+		else do fmt.eprintfln("draft kernel (C=%d, last cycle of that length): %.3f ms", CYCLE_TS_C, f64(tsv[1] - tsv[0]) * m.ctx.timestamp_ns * 1e-6)
 	}
 	if os.get_env("GOJO_SPECSTATS", context.temp_allocator) != "" {
 		fmt.eprintf("cycle ms: single %.2f", t_kind[SINGLE] * 1e3)
