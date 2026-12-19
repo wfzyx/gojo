@@ -1,0 +1,119 @@
+#version 450
+// Prefill attention, one pass (online softmax), NV_cooperative_matrix2 workgroup-scope tiles.
+// One workgroup = Br query tokens x one query head. Causal + optional sliding window, K/V read from the
+// (possibly ring-buffered) cache: a Bc-key block never wraps because the ring capacity is a multiple of Bc.
+// Output: f16 [tok, 2048] = softmax(Q K^T) V * sigmoid(gate).  Q is pre-scaled by 1/sqrt(128).
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_NV_cooperative_matrix2 : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint NT = 128;
+layout(constant_id = 1) const uint Br = 64;
+layout(constant_id = 2) const uint Bc = 64;
+const uint D = 128;
+
+layout(binding = 1, std430) buffer AF { float act[]; };
+layout(binding = 1, std430) buffer AH { float16_t act_h[]; };
+layout(binding = 2, std430) buffer KVH { float16_t kv[]; };
+layout(binding = 3, std430) buffer Params { uint p_pos; uint p_ntok; uint p_nkv; uint p_pad; uint p_tokens[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off, k_off, v_off, cap;
+    uint window, out_off, gate_off, ntok;
+} pc;
+
+#define ACC(R, C) coopmat<float, gl_ScopeWorkgroup, R, C, gl_MatrixUseAccumulator>
+const float NEG = -1e30;
+
+float maxReduce(const in float x, const in float y) { return max(x, y); }
+float smearReduce(const in float x, const in float y) { return x; }
+float Exp(const in uint r, const in uint c, const in float e) { return exp(e); }
+float Max(const in uint r, const in uint c, const in float a, const in float b) { return max(a, b); }
+
+// mask: key position kp0 + col vs query position qp0 + row
+float maskS(const in uint r, const in uint c, const in float e, const in uint qp0, const in uint kp0, const in uint win) {
+    const uint qp = qp0 + r, kp = kp0 + c;
+    const bool ok = kp <= qp && (win == 0 || qp - kp < win);
+    return ok ? e : NEG;
+}
+float zeroMasked(const in uint r, const in uint c, const in float e, const in uint qp0, const in uint kp0, const in uint win) {
+    const uint qp = qp0 + r, kp = kp0 + c;
+    const bool ok = kp <= qp && (win == 0 || qp - kp < win);
+    return ok ? e : 0.0;
+}
+float gateMul(const in uint r, const in uint c, const in float e, const in uint tok0, const in uint qh) {
+    const uint tok = min(tok0 + r, pc.ntok - 1);
+    const float g = act[pc.gate_off + tok * 3088 + qh];
+    return e / (1.0 + exp(-g));
+}
+
+void main() {
+    const uint qh = gl_WorkGroupID.y, h = qh >> 2;
+    const uint tok0 = gl_WorkGroupID.x * Br;
+    const uint p0 = p_pos;
+    const uint qp0 = p0 + tok0;
+    const uint qlast = p0 + min(tok0 + Br, pc.ntok) - 1;
+    uint klo = pc.window > 0 && qp0 + 1 > pc.window ? qp0 + 1 - pc.window : 0;
+    klo -= klo % Bc;
+    const uint khi = qlast + 1;
+
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> LQ = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    LQ = setTensorLayoutDimensionNV(LQ, pc.ntok, D);
+    LQ = setTensorLayoutStrideNV(LQ, 2048, 1);
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> LK = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    LK = setTensorLayoutDimensionNV(LK, pc.cap, D);
+    LK = setTensorLayoutStrideNV(LK, 512, 1);
+    tensorViewNV<2, false, 1, 0> TV = createTensorViewNV(2, false, 1, 0);
+
+    coopmat<float16_t, gl_ScopeWorkgroup, Br, D, gl_MatrixUseA> Q;
+    coopMatLoadTensorNV(Q, act_h, pc.q_off + qh * D, sliceTensorLayoutNV(LQ, tok0, Br, 0, D));
+
+    ACC(Br, D) O = ACC(Br, D)(0.0);
+    ACC(Br, Bc) M = ACC(Br, Bc)(NEG);
+    ACC(Br, Bc) L = ACC(Br, Bc)(0.0);
+
+    for (uint k0 = klo; k0 < khi; k0 += Bc) {
+        const uint slot0 = k0 % pc.cap;
+        coopmat<float16_t, gl_ScopeWorkgroup, D, Bc, gl_MatrixUseB> KT;
+        coopMatLoadTensorNV(KT, kv, pc.k_off + h * D, sliceTensorLayoutNV(LK, slot0, Bc, 0, D), TV);
+        ACC(Br, Bc) S = ACC(Br, Bc)(0.0);
+        S = coopMatMulAdd(Q, KT, S);
+        // the block needs masking if it reaches past the first query or (window) behind the last one
+        const bool edge = k0 + Bc > qp0 + 1 || (pc.window > 0 && qlast - k0 >= pc.window);
+        if (edge) coopMatPerElementNV(S, S, maskS, qp0, k0, pc.window);
+
+        ACC(Br, Bc) rowmax, P, eM, Mold = M;
+        coopMatReduceNV(rowmax, S, gl_CooperativeMatrixReduceRowNV, maxReduce);
+        coopMatPerElementNV(M, rowmax, Max, Mold);
+        coopMatPerElementNV(P, S - M, Exp);
+        coopMatPerElementNV(eM, Mold - M, Exp);
+        if (edge) coopMatPerElementNV(P, P, zeroMasked, qp0, k0, pc.window);
+
+        coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA> PA = coopmat<float16_t, gl_ScopeWorkgroup, Br, Bc, gl_MatrixUseA>(P);
+        coopmat<float16_t, gl_ScopeWorkgroup, Bc, Bc, gl_MatrixUseB> One = coopmat<float16_t, gl_ScopeWorkgroup, Bc, Bc, gl_MatrixUseB>(1.0);
+        ACC(Br, Bc) rowsum = ACC(Br, Bc)(0.0);
+        rowsum = coopMatMulAdd(PA, One, rowsum);
+
+        coopmat<float16_t, gl_ScopeWorkgroup, Bc, D, gl_MatrixUseB> V;
+        coopMatLoadTensorNV(V, kv, pc.v_off + h * D, sliceTensorLayoutNV(LK, slot0, Bc, 0, D));
+
+        L = eM * L + rowsum;
+        ACC(Br, D) eMd;
+        coopMatReduceNV(eMd, eM, gl_CooperativeMatrixReduceRowNV, smearReduce);
+        O *= eMd;
+        O = coopMatMulAdd(PA, V, O);
+    }
+    ACC(Br, D) Ld;
+    coopMatReduceNV(Ld, L, gl_CooperativeMatrixReduceRowNV, smearReduce);
+    O /= Ld;
+    coopMatPerElementNV(O, O, gateMul, tok0, qh);
+    coopmat<float16_t, gl_ScopeWorkgroup, Br, D, gl_MatrixUseAccumulator> Oh = coopmat<float16_t, gl_ScopeWorkgroup, Br, D, gl_MatrixUseAccumulator>(O);
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> LO = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    LO = setTensorLayoutDimensionNV(LO, pc.ntok, D);
+    LO = setTensorLayoutStrideNV(LO, 2048, 1);
+    coopMatStoreTensorNV(Oh, act_h, pc.out_off + qh * D, sliceTensorLayoutNV(LO, tok0, Br, 0, D));
+}

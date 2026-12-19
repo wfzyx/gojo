@@ -282,7 +282,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	conv_states: u32 = 0
 	for &L in m.layers {
 		if L.is_attn {
-			L.cap = L.is_swa ? min(m.swa_window + ubatch, n_ctx) : n_ctx
+			L.cap = L.is_swa ? min((m.swa_window + ubatch + 63) / 64 * 64, n_ctx) : n_ctx // ring multiple of 64: attention key blocks never wrap
 			L.k_off = kvo; kvo += L.cap * N_KV * HD
 			L.v_off = kvo; kvo += L.cap * N_KV * HD
 		} else {
