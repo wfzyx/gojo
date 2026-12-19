@@ -1,5 +1,6 @@
 #version 450
-// Prefill attention (causal, optional sliding window) for one query head x 64-query block, tensor cores.
+// Prefill attention (causal, optional sliding window): one workgroup = 16 queries x the 4 query heads of one
+// KV head (GQA: K/V tiles loaded once for all 4 heads; warp w handles query head 4*kvh + w), tensor cores.
 // Two passes over the key range: (1) row max / sum of exp, (2) O = sum softmax(S) V with final statistics,
 // so accumulators never need per-row rescaling. Output: f16 [M, 2048] multiplied by sigmoid(gate).
 #extension GL_KHR_cooperative_matrix : require
@@ -11,12 +12,12 @@ layout(push_constant) uniform PC {
     uint window, out_off, gate_off, ntok;
 } pc;
 
-const uint BR = 64, BC = 32, D = 128, LDK = D + 8, LDS_S = BC + 4, LDP = BC + 8;
-shared float16_t Ks[BC * LDK];
-shared float16_t Vs[BC * LDK];
+const uint BR = 16, BC = 32, D = 128, LDK = D + 8, LDK4 = LDK / 8, LDS_S = BC + 4, LDP = BC + 8;
+shared uvec4 KV[2 * BC * LDK4]; // K tile, V tile; reused for the f16 output staging (4 warps x 16 rows x LDK4)
+#define Ks_(i) KV[i]
+#define Vs_(i) KV[BC * LDK4 + (i)]
 shared float Ss[4][16 * LDS_S];
 shared float16_t Ps[4][16 * LDP];
-shared float Os[4][16 * 132];
 
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -32,21 +33,15 @@ void load_kv(uint kpos0, uint nkeys, uint h, bool with_v) {
             kv_k = kv_u4[(pc.k_off + (slot * 4 + h) * 128) / 8 + c];
             if (with_v) kv_v = kv_u4[(pc.v_off + (slot * 4 + h) * 128) / 8 + c];
         }
-        [[unroll]] for (uint e = 0; e < 4; e++) {
-            const f16vec2 a = unpackFloat2x16(kv_k[e]);
-            Ks[key * LDK + c * 8 + e * 2] = a.x; Ks[key * LDK + c * 8 + e * 2 + 1] = a.y;
-            if (with_v) {
-                const f16vec2 b = unpackFloat2x16(kv_v[e]);
-                Vs[key * LDK + c * 8 + e * 2] = b.x; Vs[key * LDK + c * 8 + e * 2 + 1] = b.y;
-            }
-        }
+        KV[key * LDK4 + c] = kv_k;
+        if (with_v) KV[BC * LDK4 + key * LDK4 + c] = kv_v;
     }
 }
 
 void main() {
-    const uint qh = gl_WorkGroupID.y, h = qh >> 2;
-    const uint qb = gl_WorkGroupID.x * BR;
     const uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint h = gl_WorkGroupID.y, qh = h * 4 + warp;
+    const uint qb = gl_WorkGroupID.x * BR;
     const uint p0 = p_pos;                 // position of token 0 of this batch
     const uint qlast = min(qb + BR, pc.ntok) - 1;
     const uint pos_first = p0 + qb, pos_last = p0 + qlast;
@@ -56,13 +51,13 @@ void main() {
     // this warp's 16 query rows -> A fragments (8 x k16 over D=128), loaded straight from global
     MA qa[8];
     {
-        const uint qrow = min(qb + warp * 16, pc.ntok - 1);
+        const uint qrow = qb;
         [[unroll]] for (uint kk = 0; kk < 8; kk++)
             coopMatLoad(qa[kk], act_h, pc.q_off + (qrow * 16 + qh) * 128 + kk * 16, 16 * 128, gl_CooperativeMatrixLayoutRowMajor);
     }
     // per-row state: lane l < 16 owns row l (2 lanes per row: lane and lane+16 split the columns)
     const uint myrow = lane & 15u, half_ = lane >> 4;
-    const uint qpos = p0 + qb + warp * 16 + myrow;
+    const uint qpos = p0 + qb + myrow;
     const uint qlo = pc.window > 0 && qpos + 1 > pc.window ? qpos + 1 - pc.window : 0;
     float m = -1e30, l = 0.0;
 
@@ -79,7 +74,7 @@ void main() {
                 MC s = MC(0.0);
                 [[unroll]] for (uint kk = 0; kk < 8; kk++) {
                     MB kb;
-                    coopMatLoad(kb, Ks, j * 16 * LDK + kk * 16, LDK, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(kb, KV, j * 16 * LDK4 + kk * 2, LDK4, gl_CooperativeMatrixLayoutColumnMajor);
                     s = coopMatMulAdd(qa[kk], kb, s);
                 }
                 coopMatStore(s, Ss[warp], j * 16, LDS_S, gl_CooperativeMatrixLayoutRowMajor);
@@ -117,23 +112,31 @@ void main() {
                     coopMatLoad(pa, Ps[warp], kk * 16, LDP, gl_CooperativeMatrixLayoutRowMajor);
                     [[unroll]] for (uint j = 0; j < 8; j++) {
                         MB vb;
-                        coopMatLoad(vb, Vs, kk * 16 * LDK + j * 16, LDK, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatLoad(vb, KV, BC * LDK4 + kk * 16 * LDK4 + j * 2, LDK4, gl_CooperativeMatrixLayoutRowMajor);
                         o[j] = coopMatMulAdd(pa, vb, o[j]);
                     }
                 }
             }
         }
         if (pass == 1) {
-            [[unroll]] for (uint j = 0; j < 8; j++) coopMatStore(o[j], Os[warp], j * 16, 132, gl_CooperativeMatrixLayoutRowMajor);
+            barrier(); // every warp is done with the K/V tiles
+            [[unroll]] for (uint j = 0; j < 8; j++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> oh = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(o[j]);
+                coopMatStore(oh, KV, warp * 16 * LDK4 + j * 2, LDK4, gl_CooperativeMatrixLayoutRowMajor);
+            }
             subgroupMemoryBarrierShared();
             subgroupBarrier();
-            // gate and write f16: 16 rows x 128 dims, lane writes 4 dims per row iteration
+            // gate and write f16: 16 rows x 128 dims, lane writes 4 dims per row
             for (uint r = 0; r < 16; r++) {
-                const uint tok = qb + warp * 16 + r;
+                const uint tok = qb + r;
                 if (tok >= pc.ntok) break;
                 const float g = sigmoid_f(act[pc.gate_off + tok * 3088 + qh]);
-                [[unroll]] for (uint e = 0; e < 4; e++)
-                    act_h[pc.out_off + tok * 2048 + qh * 128 + lane * 4 + e] = float16_t(Os[warp][r * 132 + lane * 4 + e] * g);
+                const uvec4 w = KV[(warp * 16 + r) * LDK4 + (lane >> 1)];
+                const uint lo = (lane & 1u) == 0 ? w.x : w.z, hi = (lane & 1u) == 0 ? w.y : w.w;
+                const vec2 a = vec2(unpackFloat2x16(lo)) * g, b = vec2(unpackFloat2x16(hi)) * g;
+                const uint base = pc.out_off + tok * 2048 + qh * 128 + lane * 4;
+                act_h[base] = float16_t(a.x); act_h[base + 1] = float16_t(a.y);
+                act_h[base + 2] = float16_t(b.x); act_h[base + 3] = float16_t(b.y);
             }
         }
     }

@@ -15,7 +15,11 @@ CM2_WHICH: u32 = 3
 CM2_BM: u32 = 128
 CM2_BN: u32 = 128
 CM2_NT: u32 = 256
-CM2_UNROLL: u32 = 8
+CM2_UNROLL: u32 = 64
+CM2S: [5]u32 = {128, 64, 128, 64, 32} // narrow-output variant: NT, BM, BN, UNROLL, BK
+CM2S_MAXN: u32 = 6144
+CM2_SW_SMALL := true
+CM2_BK: u32 = 32
 
 SPV_CONV_B :: #load("../build/shaders/conv_b.spv")
 SPV_QKROPE_B :: #load("../build/shaders/qkrope_b.spv")
@@ -29,7 +33,7 @@ Batched :: struct {
 	norm1, norm2:                    Pipeline,
 	mm_f32, mm_f16, mm_swiglu, mm6: Pipeline,
 	mm_f32_s:                       Pipeline,
-	cm2_f32, cm2_swiglu:            Pipeline, // BM = 64 variant for narrow outputs
+	cm2_f32, cm2_swiglu, cm2_f32_s, cm2_swiglu_s: Pipeline, // BM = 64 variant for narrow outputs
 	conv, qkrope, attn:              Pipeline,
 }
 bp: Batched
@@ -44,7 +48,7 @@ create_batched_pipelines :: proc(m: ^Model) {
 	if g := os.get_env("GOJO_CM2W", context.temp_allocator); g != "" do CM2_WHICH = u32(atoi(g))
 	if g := os.get_env("GOJO_CM2", context.temp_allocator); g != "" {
 		f := strings.split(g, ",", context.temp_allocator)
-		CM2_NT = u32(atoi(f[0])); CM2_BM = u32(atoi(f[1])); CM2_BN = u32(atoi(f[2])); CM2_UNROLL = u32(atoi(f[3]))
+		CM2_NT = u32(atoi(f[0])); CM2_BM = u32(atoi(f[1])); CM2_BN = u32(atoi(f[2])); CM2_UNROLL = u32(atoi(f[3])); if len(f) > 4 do CM2_BK = u32(atoi(f[4]))
 	}
 	bp.norm1 = pipeline_create(c, "rmsnorm_b1", SPV_RMSNORM_B, {1}, 32)
 	bp.norm2 = pipeline_create(c, "rmsnorm_b2", SPV_RMSNORM_B, {2}, 32)
@@ -56,8 +60,16 @@ create_batched_pipelines :: proc(m: ^Model) {
 	bp.mm6 = pipeline_create(c, "mm_q6", SPV_MM_Q, {0, MM_ACC16, 2, 1, 4, 128, 4}, 32)
 	if c.coopmat2 && USE_CM2 {
 		cm2_spv := c.coopmat2_dv && os.get_env("GOJO_NODV", context.temp_allocator) == "" ? SPV_MM_CM2_DV : SPV_MM_CM2
-		bp.cm2_f32 = pipeline_create(c, "cm2_f32", cm2_spv, {CM2_NT, CM2_BM, CM2_BN, 32, 0, CM2_UNROLL}, 0)
-		bp.cm2_swiglu = pipeline_create(c, "cm2_swiglu", cm2_spv, {CM2_NT, CM2_BM, CM2_BN, 32, 1, CM2_UNROLL}, 0)
+		bp.cm2_f32 = pipeline_create(c, "cm2_f32", cm2_spv, {CM2_NT, CM2_BM, CM2_BN, CM2_BK, 0, CM2_UNROLL}, 0)
+		if g := os.get_env("GOJO_CM2S", context.temp_allocator); g != "" {
+			f := strings.split(g, ",", context.temp_allocator)
+			for i in 0 ..< 5 do CM2S[i] = u32(atoi(f[i]))
+			if len(f) > 5 do CM2S_MAXN = u32(atoi(f[5]))
+		}
+		bp.cm2_f32_s = pipeline_create(c, "cm2_f32_s", cm2_spv, {CM2S[0], CM2S[1], CM2S[2], CM2S[4], 0, CM2S[3]}, 0)
+		bp.cm2_swiglu_s = pipeline_create(c, "cm2_swiglu_s", cm2_spv, {CM2S[0], CM2S[1], CM2S[2], CM2S[4], 1, CM2S[3]}, 0)
+		if os.get_env("GOJO_SWS", context.temp_allocator) != "" do CM2_SW_SMALL = true
+		bp.cm2_swiglu = pipeline_create(c, "cm2_swiglu", cm2_spv, {CM2_NT, CM2_BM, CM2_BN, CM2_BK, 1, CM2_UNROLL}, 0)
 	} else do USE_CM2 = false
 	bp.conv = pipeline_create(c, "conv_b", SPV_CONV_B, nil, 32)
 	bp.qkrope = pipeline_create(c, "qkrope_b", SPV_QKROPE_B, nil, 32)
@@ -69,7 +81,10 @@ gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logica
 	if USE_CM2 && ((CM2_WHICH & 1 != 0 && p.pipe == bp.mm_f32.pipe) || (CM2_WHICH & 2 != 0 && p.pipe == bp.mm_swiglu.pipe)) {
 		sw := p.pipe == bp.mm_swiglu.pipe
 		pc := [12]u32{n_logical, M, W.K, W.qs_off, W.d_off, a_off, W.K, c_off, ldc, sw ? 2 * n_logical : n_logical, 0, 0}
-		cmd_dispatch(cb, m.ctx, sw ? bp.cm2_swiglu : bp.cm2_f32, (n_logical + CM2_BM - 1) / CM2_BM, (M + CM2_BN - 1) / CM2_BN, 1, pc[:])
+		if (!sw && n_logical <= CM2S_MAXN) || (sw && CM2_SW_SMALL) {
+			pp := sw ? bp.cm2_swiglu_s : bp.cm2_f32_s
+			cmd_dispatch(cb, m.ctx, pp, (n_logical + CM2S[1] - 1) / CM2S[1], (M + CM2S[2] - 1) / CM2S[2], 1, pc[:])
+		} else do cmd_dispatch(cb, m.ctx, sw ? bp.cm2_swiglu : bp.cm2_f32, (n_logical + CM2_BM - 1) / CM2_BM, (M + CM2_BN - 1) / CM2_BN, 1, pc[:])
 		cmd_barrier(cb)
 		return
 	}
@@ -136,7 +151,7 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 			}
 			{
 				push := [8]u32{a.scratch * 2, L.k_off, L.v_off, L.cap, win, a.mid * 2, a.big + 3072, n}
-				cmd_dispatch(cb, c, bp.attn, (n + 63) / 64, N_HEAD, 1, push[:])
+				cmd_dispatch(cb, c, bp.attn, (n + 15) / 16, N_KV, 1, push[:])
 				cmd_barrier(cb)
 			}
 			gemm_q4(m, cb, bp.mm_f32, L.wo, N_EMBD, n, a.mid * 2, a.op_out, N_EMBD)
