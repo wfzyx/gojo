@@ -9,6 +9,10 @@ import vk "vendor:vulkan"
 SPV_RMSNORM_B :: #load("../build/shaders/rmsnorm_b.spv")
 SPV_MM_Q :: #load("../build/shaders/mm_q.spv")
 SPV_MM_CM2 :: #load("../build/shaders/mm_cm2.spv")
+SPV_MMV_Q4 :: #load("../build/shaders/mmv_q4.spv")
+MMV_T :: 8 // max tokens per verify pass
+MMV_KC: u32 = 2048
+MMV_RPW: u32 = 2
 SPV_MM_CM2_DV :: #load("../build/shaders/mm_cm2_dv.spv")
 USE_CM2 := true
 CM2_WHICH: u32 = 3
@@ -38,6 +42,7 @@ Batched :: struct {
 	mm_f32_s:                       Pipeline,
 	cm2_f32, cm2_swiglu, cm2_f32_s, cm2_swiglu_s: Pipeline, // BM = 64 variant for narrow outputs
 	conv, qkrope, attn, attn2:       Pipeline,
+	mmv_f32, mmv_sw:                 [MMV_T + 1]Pipeline, // indexed by token count
 }
 bp: Batched
 
@@ -74,6 +79,12 @@ create_batched_pipelines :: proc(m: ^Model) {
 		if os.get_env("GOJO_SWS", context.temp_allocator) != "" do CM2_SW_SMALL = true
 		bp.cm2_swiglu = pipeline_create(c, "cm2_swiglu", cm2_spv, {CM2_NT, CM2_BM, CM2_BN, CM2_BK, 1, CM2_UNROLL}, 0)
 	} else do USE_CM2 = false
+	if g := os.get_env("GOJO_KC", context.temp_allocator); g != "" do MMV_KC = u32(atoi(g))
+	if g := os.get_env("GOJO_MRPW", context.temp_allocator); g != "" do MMV_RPW = u32(atoi(g))
+	for t in u32(1) ..= MMV_T {
+		bp.mmv_f32[t] = pipeline_create(c, "mmv_f32", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
+		bp.mmv_sw[t] = pipeline_create(c, "mmv_sw", SPV_MMV_Q4, {t, 1, max(MMV_RPW / 2, 1)}, 32)
+	}
 	bp.conv = pipeline_create(c, "conv_b", SPV_CONV_B, nil, 32)
 	bp.qkrope = pipeline_create(c, "qkrope_b", SPV_QKROPE_B, nil, 32)
 	bp.attn = pipeline_create(c, "attn_pre", SPV_ATTN_PRE, nil, 32)
@@ -88,6 +99,16 @@ create_batched_pipelines :: proc(m: ^Model) {
 
 @(private = "file")
 gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logical: u32, M: u32, a_off, c_off, ldc: u32, pair := false) {
+	if M <= MMV_T {
+		sw := p.pipe == bp.mm_swiglu.pipe
+		kc := W.K <= MMV_KC ? W.K : (W.K % MMV_KC == 0 ? MMV_KC : 1920)
+		assert(W.K % kc == 0)
+		pc := [12]u32{M, n_logical, W.K, a_off, W.K, c_off, ldc, W.qs_off, W.d_off, kc, 0, 0}
+		rows_per_wg: u32 = 8 * (sw ? max(MMV_RPW / 2, 1) : MMV_RPW)
+		cmd_dispatch(cb, m.ctx, sw ? bp.mmv_sw[M] : bp.mmv_f32[M], (n_logical + rows_per_wg - 1) / rows_per_wg, 1, 1, pc[:])
+		cmd_barrier(cb)
+		return
+	}
 	if USE_CM2 && ((CM2_WHICH & 1 != 0 && p.pipe == bp.mm_f32.pipe) || (CM2_WHICH & 2 != 0 && p.pipe == bp.mm_swiglu.pipe)) {
 		sw := p.pipe == bp.mm_swiglu.pipe
 		pc := [12]u32{n_logical, M, W.K, W.qs_off, W.d_off, a_off, W.K, c_off, ldc, sw ? 2 * n_logical : n_logical, 0, 0}
@@ -142,12 +163,14 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 		cur = nxt
 		if !L.is_attn {
 			gemm_q4(m, cb, bp.mm_f32, L.in_proj, 3 * N_EMBD, n, a.xb * 2, a.big, 3 * N_EMBD)
-			push := [5]u32{a.big, a.mid * 2, L.conv_w, L.state_off, n}
+			push := [6]u32{a.big, a.mid * 2, L.conv_w, L.state_off, n, m.verify ? L.hist_off : 0}
 			cmd_dispatch(cb, c, bp.conv, n * N_EMBD / 256, 1, 1, push[:])
 			cmd_barrier(cb)
-			sc := vk.BufferCopy{srcOffset = vk.DeviceSize(L.state_off + 6 * N_EMBD) * 4, dstOffset = vk.DeviceSize(L.state_off) * 4, size = 6 * N_EMBD * 4}
-			vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &sc)
-			cmd_barrier(cb)
+			if !m.verify {
+				sc := vk.BufferCopy{srcOffset = vk.DeviceSize(L.state_off + 6 * N_EMBD) * 4, dstOffset = vk.DeviceSize(L.state_off) * 4, size = 6 * N_EMBD * 4}
+				vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &sc)
+				cmd_barrier(cb)
+			}
 			gemm_q4(m, cb, bp.mm_f32, L.out_proj, N_EMBD, n, a.mid * 2, a.op_out, N_EMBD)
 		} else {
 			gemm_q4(m, cb, bp.mm_f32, L.qkvg, QKVG_N, n, a.xb * 2, a.big, QKVG_N)
@@ -203,6 +226,11 @@ model_prefill :: proc(m: ^Model, toks: []i32, all_logits: bool) -> []f32 {
 			cmd_barrier(cb)
 			region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.logits * 4), dstOffset = 0, size = N_VOCAB * 4}
 			vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
+		} else if m.dump_hidden {
+			// final normed hidden state (f16 [n, 2048]) instead of logits: the PHOTON chunk latents for sidecar training
+			norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[23].post_ffn_norm, m.output_norm, a.res[1 - cur], a.xb * 2)
+			region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.xb * 4), dstOffset = 0, size = vk.DeviceSize(n) * N_EMBD * 2}
+			vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
 		} else {
 			norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[23].post_ffn_norm, m.output_norm, a.res[1 - cur], a.xb * 2)
 			for r0: u32 = 0; r0 < n; r0 += LM_ROWS {
@@ -220,8 +248,61 @@ model_prefill :: proc(m: ^Model, toks: []i32, all_logits: bool) -> []f32 {
 		cmd_end(cb)
 		submit_wait(c, cb)
 		m.pos += n
-		if all_logits do append(&out, ..([^]f32)(m.io.mapped)[:int(n) * N_VOCAB])
+		if all_logits && m.dump_hidden do append(&out, ..([^]f32)(m.io.mapped)[:int(n) * N_EMBD / 2])
+		else if all_logits do append(&out, ..([^]f32)(m.io.mapped)[:int(n) * N_VOCAB])
 	}
 	if all_logits do return out[:]
 	return ([^]f32)(m.io.mapped)[:N_VOCAB]
+}
+
+// Chunk verification (speculative decode): run LFM3 over toks at positions m.pos.. without committing state.
+// Returns per-row argmax; the normed latents of the rows stay in act.xb (f16 [n, 2048]).
+// The caller then commits the accepted prefix with model_commit.
+model_verify :: proc(m: ^Model, toks: []i32, argmax: []i32) {
+	c := m.ctx
+	a := &m.act
+	n := u32(len(toks))
+	assert(m.spec && n <= MMV_T)
+	params_set(m, m.pos, toks)
+	cb := m.work_cb
+	cmd_begin(c, cb, true)
+	m.verify = true
+	cur := record_batch(m, cb, n)
+	m.verify = false
+	E := m.tok_embd
+	norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[23].post_ffn_norm, m.output_norm, a.res[1 - cur], a.xb * 2)
+	push := [12]u32{n, E.N, E.K, a.xb * 2, E.K, a.logits, N_VOCAB, E.ql_off, E.d_off, E.qh_off, E.sc_off, 0}
+	cmd_dispatch(cb, c, bp.mm6, (E.N + GEMM_BN - 1) / GEMM_BN, 1, 1, push[:])
+	cmd_barrier(cb)
+	region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.logits * 4), dstOffset = 0, size = vk.DeviceSize(n) * N_VOCAB * 4}
+	vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
+	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
+	vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+	cmd_end(cb)
+	submit_wait(c, cb)
+	lg := ([^]f32)(m.io.mapped)
+	for r in 0 ..< int(n) {
+		row := lg[r * N_VOCAB:][:N_VOCAB]
+		best := 0
+		for v, i in row do if v > row[best] do best = i
+		argmax[r] = i32(best)
+	}
+}
+
+// Keep the first n_keep verified tokens: conv states roll to the history entry of token n_keep-1.
+model_commit :: proc(m: ^Model, n_keep: u32) {
+	c := m.ctx
+	cb := m.work_cb
+	cmd_begin(c, cb, true)
+	regions: [24]vk.BufferCopy
+	nr := 0
+	for &L in m.layers {
+		if L.is_attn do continue
+		regions[nr] = {srcOffset = vk.DeviceSize(L.hist_off + (n_keep - 1) * 6 * N_EMBD) * 4, dstOffset = vk.DeviceSize(L.state_off) * 4, size = 6 * N_EMBD * 4}
+		vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &regions[nr])
+		nr += 1
+	}
+	cmd_end(cb)
+	submit_wait(c, cb)
+	m.pos += n_keep
 }

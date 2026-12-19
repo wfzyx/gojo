@@ -81,6 +81,8 @@ main :: proc() {
 	case "mem":   cmd_mem(&ctx, a)
 	case "dbg":   cmd_dbg(&ctx, a)
 	case "logits": cmd_logits(&ctx, a)
+	case "gendata": cmd_gendata(&ctx, a)
+	case "spectest": cmd_spectest(&ctx, a)
 	case "bw":
 		m: Model
 		if !model_load(&m, &ctx, a.model, 512, 512) do return
@@ -370,4 +372,103 @@ cmd_logits :: proc(ctx: ^VkCtx, a: Args) {
 	for s in strings.split(a.tokens, ",") do append(&toks, i32(atoi(s)))
 	logits := prefill(&m, toks[:], true, a.decode_prefill)
 	_ = os.write_entire_file(a.file, slice.to_bytes(logits))
+}
+
+// Sidecar training data: greedy LFM3 continuations of corpus prompts, with the final normed hidden state of every
+// position.  in: int32 token ids (a.file).  out: GOJO_OUT, per sample int32[P+G] tokens then f16[P+G][2048] hidden.
+cmd_gendata :: proc(ctx: ^VkCtx, a: Args) {
+	data, err := os.read_entire_file_from_path(a.file, context.allocator)
+	if err != nil {fmt.eprintln("cannot read", a.file); return}
+	ids := slice.reinterpret([]i32, data)
+	P := a.n_prompt > 0 ? a.n_prompt : 64
+	G := a.n_gen
+	ns := a.chunks > 0 ? a.chunks : 100
+	seed := 0
+	if g := os.get_env("GOJO_SEED", context.temp_allocator); g != "" do seed = atoi(g)
+	outp := os.get_env("GOJO_OUT", context.temp_allocator)
+	f, ferr := os.open(outp, {.Write, .Create, .Append}, {.Read_User, .Write_User})
+	if ferr != nil {fmt.eprintln("cannot open", outp); return}
+	defer os.close(f)
+	m: Model
+	m.all_logits = true
+	if !model_load(&m, ctx, a.model, u32(P + G + 64), u32(a.ubatch)) do return
+	stride := (len(ids) - P) / ns
+	seq := make([]i32, P + G)
+	for s in 0 ..< ns {
+		start := s * stride + (seed * 7919) % max(stride - P, 1)
+		copy(seq, ids[start:][:P])
+		model_reset(&m)
+		logits := model_prefill(&m, seq[:P], false)
+		for i in 0 ..< G {
+			best := i32(slice.max_index(logits))
+			seq[P + i] = best
+			if i + 1 < G do logits = model_decode(&m, best)
+		}
+		model_reset(&m)
+		m.dump_hidden = true
+		hid := model_prefill(&m, seq, true)
+		m.dump_hidden = false
+		os.write(f, slice.to_bytes(seq))
+		os.write(f, slice.to_bytes(hid))
+		if s % 50 == 0 do fmt.eprintf("sample %d/%d\n", s, ns)
+	}
+}
+
+// Spec-decode exactness test with an oracle drafter: drafts = the reference greedy continuation with random
+// corruptions. The chunk-verified output must equal plain one-token-at-a-time greedy decoding exactly.
+spec_run :: proc(m: ^Model, prompt: []i32, G: int, C: int, ref: []i32, corrupt: f32) -> (out: [dynamic]i32, cycles: int) {
+	model_reset(m)
+	logits := model_prefill(m, prompt, false)
+	last := i32(slice.max_index(logits))
+	append(&out, last)
+	toks: [MMV_T]i32
+	am: [MMV_T]i32
+	for len(out) < G {
+		nd := min(C, G - len(out))
+		toks[0] = last
+		for i in 0 ..< nd {
+			k := len(out) + i
+			toks[1 + i] = k < len(ref) ? ref[k] : 0
+			if rand.float32() < corrupt do toks[1 + i] = i32(rand.int_max(N_VOCAB))
+		}
+		model_verify(m, toks[:1 + nd], am[:1 + nd])
+		n := 0
+		for n < nd && toks[1 + n] == am[n] do n += 1
+		model_commit(m, u32(n + 1))
+		for i in 0 ..< n do append(&out, toks[1 + i])
+		append(&out, am[n])
+		last = am[n]
+		cycles += 1
+	}
+	resize(&out, G)
+	return
+}
+
+cmd_spectest :: proc(ctx: ^VkCtx, a: Args) {
+	m: Model
+	m.spec = true
+	m.all_logits = true
+	if !model_load(&m, ctx, a.model, 4096, u32(a.ubatch)) do return
+	prompt: [dynamic]i32
+	for s in strings.split(a.tokens, ",") do append(&prompt, i32(atoi(s)))
+	G := a.n_gen
+	ref, rc := spec_run(&m, prompt[:], G, 0, nil, 0)
+	fmt.printfln("reference: %d tokens in %d single-token verify cycles", len(ref), rc)
+	for corrupt in ([]f32{0.0, 0.2, 0.5, 1.0}) {
+		out, cyc := spec_run(&m, prompt[:], G, MMV_T - 1, ref[:], corrupt)
+		same := 0
+		for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
+		fmt.printfln("corrupt %.1f: %d cycles (%.2f tok/cycle), identical prefix %d/%d", corrupt, cyc, f32(G) / f32(cyc), same, G)
+	}
+	// plain decode path for comparison (different kernels: may diverge at near-ties)
+	model_reset(&m)
+	logits := model_prefill(&m, prompt[:], false)
+	dec: [dynamic]i32
+	for len(dec) < G {
+		b := i32(slice.max_index(logits)); append(&dec, b)
+		logits = model_decode(&m, b)
+	}
+	same := 0
+	for i in 0 ..< G do if dec[i] == ref[i] do same += 1; else do break
+	fmt.printfln("decode path agrees with verify path for the first %d/%d tokens", same, G)
 }

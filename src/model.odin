@@ -49,6 +49,7 @@ Layer :: struct {
 	// state
 	k_off, v_off, cap: u32, // kv f16 units
 	state_off: u32,         // act f32 units (conv)
+	hist_off:  u32,         // spec: per-token conv state history [MMV_T][2048][6] f32 (0 = none)
 }
 
 Shaders :: struct {
@@ -97,6 +98,9 @@ Model :: struct {
 	work_cb:      vk.CommandBuffer,
 	pos:          u32,
 	debug:        bool,
+	dump_hidden: bool,
+	spec:        bool, // chunk verification support (conv state history)
+	verify:      bool, // record_batch in verify mode: keep per-token conv history, defer the state commit
 	all_logits:   bool,
 	dbg:          Buffer,
 }
@@ -310,7 +314,10 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	a.big = A(&o, M * 3 * N_EMBD)                 // f32 [M, 6144] / [M, 3088]
 	ci: u32 = 0
 	for &L in m.layers {
-		if !L.is_attn {L.state_off = A(&o, N_EMBD * 6 * 2); ci += 1}
+		if !L.is_attn {
+			L.state_off = A(&o, N_EMBD * 6 * 2); ci += 1
+			if m.spec do L.hist_off = A(&o, MMV_T * N_EMBD * 6)
+		}
 	}
 	a.total = o
 	m.acts = buffer_create(ctx, int(o) * 4, .Device)

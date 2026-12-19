@@ -1,0 +1,85 @@
+#version 450
+// Multi-token matvec for chunk verification: C[t, r] = sum_k A[t, k] * W[r, k], t < T (Q4_0, repacked).
+// Bandwidth-bound like single-token decode: every weight row is read once and applied to all T token vectors.
+// x lives in shared memory, lane-interleaved (lane b reads consecutive 16-byte words: no bank conflicts);
+// K is processed in chunks of kc (<= 64 blocks, lane owns blocks lane and lane+32 of the chunk).
+// All weight loads of a warp's row group are issued before any math. Packed f16 within a block, f32 across blocks.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint T = 8;      // tokens (pipeline per token count)
+layout(constant_id = 1) const uint EPI = 0;    // 0: f32 store, 1: swiglu (rows r and r+N) -> f16
+layout(constant_id = 2) const uint RPW = 2;    // logical rows per warp
+
+layout(push_constant) uniform PC {
+    uint M, N, K, a_off;          // a_off in halves
+    uint lda, c_off, ldc, qs_off; // c_off: f32 elements (EPI 0) / halves (EPI 1); qs_off in uvec4 units
+    uint d_off, kc, pad0, pad1;   // kc: K chunk (multiple of 32, <= 2048, divides K)
+} pc;
+
+const uint NBMAX = 64;                       // blocks per chunk
+shared uvec4 xs[T * 4 * NBMAX];              // [t][c][b]: uvec4 c (8 halves) of block b
+const uint NR = EPI == 1 ? 2 : 1;
+
+f16vec2 nib2(uint a, uint b) { return unpackFloat2x16(a | (b << 16) | 0x64006400u) - f16vec2(float16_t(1032.0)); }
+
+void main() {
+    const uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint r0 = (gl_WorkGroupID.x * 8 + warp) * RPW;
+    const uint nb = pc.K / 32, nbc = pc.kc / 32;
+    float acc[RPW][NR][T];
+    [[unroll]] for (uint i = 0; i < RPW; i++) [[unroll]] for (uint p = 0; p < NR; p++) [[unroll]] for (uint t = 0; t < T; t++) acc[i][p][t] = 0.0;
+
+    for (uint k0 = 0; k0 < pc.K; k0 += pc.kc) {
+        const uint kb0 = k0 / 32;
+        // issue this chunk's weight loads first
+        uvec4 q[RPW][NR][2];
+        float d[RPW][NR][2];
+        [[unroll]] for (uint i = 0; i < RPW; i++) [[unroll]] for (uint p = 0; p < NR; p++) [[unroll]] for (uint j = 0; j < 2; j++) {
+            const uint b = lane + 32 * j;
+            const uint row = min(r0 + i, pc.N - 1) + p * pc.N;
+            const bool ok = b < nbc;
+            q[i][p][j] = ok ? w_u4[pc.qs_off + row * nb + kb0 + b] : uvec4(0x88888888u);
+            d[i][p][j] = ok ? float(w_f16[pc.d_off + row * nb + kb0 + b]) : 0.0;
+        }
+        barrier();
+        for (uint e = gl_LocalInvocationID.x; e < T * 4 * nbc; e += 256) {
+            const uint t = e / (4 * nbc), r = e % (4 * nbc), b = r >> 2, c = r & 3u;   // global read: consecutive
+            xs[(t * 4 + c) * NBMAX + b] = act_u4[(pc.a_off + t * pc.lda + k0) / 8 + r];
+        }
+        barrier();
+        [[unroll]] for (uint j = 0; j < 2; j++) {
+            const uint b = min(lane + 32 * j, NBMAX - 1);
+            if (j == 1 && nbc <= 32) break;
+            // dequantize once: w[i][p][e] = weight pair e (pairs 0..7: elements 0..15, 8..15: elements 16..31)
+            f16vec2 w[RPW][NR][16];
+            [[unroll]] for (uint i = 0; i < RPW; i++) [[unroll]] for (uint p = 0; p < NR; p++) [[unroll]] for (uint ww = 0; ww < 4; ww++) {
+                const uint v = q[i][p][j][ww];
+                w[i][p][ww * 2]     = nib2(v & 0xFu, (v >> 8) & 0xFu);
+                w[i][p][ww * 2 + 1] = nib2((v >> 16) & 0xFu, (v >> 24) & 0xFu);
+                w[i][p][8 + ww * 2]     = nib2((v >> 4) & 0xFu, (v >> 12) & 0xFu);
+                w[i][p][8 + ww * 2 + 1] = nib2((v >> 20) & 0xFu, v >> 28);
+            }
+            [[unroll]] for (uint t = 0; t < T; t++) {
+                uvec4 x[4];
+                [[unroll]] for (uint c = 0; c < 4; c++) x[c] = xs[(t * 4 + c) * NBMAX + b];
+                [[unroll]] for (uint i = 0; i < RPW; i++) [[unroll]] for (uint p = 0; p < NR; p++) {
+                    f16vec2 s = f16vec2(0.0);
+                    [[unroll]] for (uint c = 0; c < 4; c++) [[unroll]] for (uint e = 0; e < 4; e++)
+                        s = fma(w[i][p][c * 4 + e], unpackFloat2x16(x[c][e]), s);
+                    acc[i][p][t] += (float(s.x) + float(s.y)) * d[i][p][j];
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0; i < RPW; i++) {
+        const uint lr = r0 + i;
+        [[unroll]] for (uint t = 0; t < T; t++) {
+            const float g = subgroupAdd(acc[i][0][t]);
+            const float u = EPI == 1 ? subgroupAdd(acc[i][NR - 1][t]) : 0.0;
+            if (lane == 0 && lr < pc.N && t < pc.M) {
+                if (EPI == 0) act[pc.c_off + t * pc.ldc + lr] = g;
+                else act_h[pc.c_off + t * pc.ldc + lr] = float16_t(silu(g) * u);
+            }
+        }
+    }
+}

@@ -3,7 +3,7 @@
 // Causal depthwise conv (L=7) over [state(6), b*x]; threads owning the last 6 tokens roll the state.
 #include "common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform PC { uint bcx_off, y_off, convw_off, state_off, ntok; } pc;
+layout(push_constant) uniform PC { uint bcx_off, y_off, convw_off, state_off, ntok, hist_off; } pc;
 void main() {
     const uint ch = gl_GlobalInvocationID.x & 2047u, t = gl_GlobalInvocationID.x >> 11;
     if (t >= pc.ntok) return;
@@ -19,6 +19,10 @@ void main() {
     }
     act_h[pc.y_off + t * 2048 + ch] = float16_t(act[pc.bcx_off + t * 6144 + 2048 + ch] * conv);
     // new state goes to the second slot (copied back by the host-recorded transfer) so no reader races it
+    // verify mode: every token's post-state, so the host can commit any accepted prefix
+    if (pc.hist_off != 0) {
+        [[unroll]] for (uint k = 0; k < 6; k++) act[pc.hist_off + t * 12288 + ch * 6 + k] = win[k + 1];
+    }
     if (t == pc.ntok - 1) {
         [[unroll]] for (uint k = 0; k < 6; k++) act[pc.state_off + 6 * 2048 + ch * 6 + k] = win[k + 1];
     }
