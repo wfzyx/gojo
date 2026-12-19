@@ -1,0 +1,46 @@
+#version 450
+// Overhead experiment: stream a sequence of weight chunks (sizes of the real decode phases).
+// MODE 0: one chunk per dispatch. MODE 1: all chunks in one persistent dispatch with grid barriers between them.
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+layout(binding = 1, std430) coherent buffer ACU { uint acu[]; };
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(push_constant) uniform PC { uint off4, n4, tbl, nchunk, sync_ix, out_off; } pc;
+
+uint gen = 0;
+void grid_sync() {
+    barrier();
+    if (gl_LocalInvocationID.x == 0) {
+        gen++;
+        atomicAdd(acu[pc.sync_ix], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+        for (uint it = 0; it < 4000000u && atomicLoad(acu[pc.sync_ix], gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) < gl_NumWorkGroups.x * gen; it++) {}
+    }
+    barrier();
+}
+
+uvec4 stream(uint off4, uint n4) {
+    uvec4 acc = uvec4(0);
+    const uint stride = gl_NumWorkGroups.x * 256;
+    for (uint i = gl_GlobalInvocationID.x; i < n4; i += stride * 4) {
+        uvec4 a = w_u4[off4 + i];
+        uvec4 b = i + stride < n4 ? w_u4[off4 + i + stride] : uvec4(0);
+        uvec4 c = i + 2 * stride < n4 ? w_u4[off4 + i + 2 * stride] : uvec4(0);
+        uvec4 d = i + 3 * stride < n4 ? w_u4[off4 + i + 3 * stride] : uvec4(0);
+        acc ^= a ^ b ^ c ^ d;
+    }
+    return acc;
+}
+
+void main() {
+    uvec4 acc = uvec4(0);
+    if (MODE == 0) acc = stream(pc.off4, pc.n4);
+    else {
+        for (uint c = 0; c < pc.nchunk; c++) {
+            acc ^= stream(acu[pc.tbl + 2 * c], acu[pc.tbl + 2 * c + 1]);
+            grid_sync();
+        }
+    }
+    if (acc.x == 0x12345678u) act[pc.out_off] = float(acc.y);
+}

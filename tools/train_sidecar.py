@@ -28,6 +28,9 @@ ap.add_argument("--bs", type=int, default=16)
 ap.add_argument("--steps", type=int, default=6000)
 ap.add_argument("--lr", type=float, default=6e-4)
 ap.add_argument("--eval", type=int, default=64, help="held-out records")
+ap.add_argument("--plen", default="", help="int32 prompt length per record (default: --P for all)")
+ap.add_argument("--evalonly", default="", help="checkpoint to evaluate instead of training")
+ap.add_argument("--fakeq4", action="store_true", help="with --evalonly: round-trip exported weights through Q4_0")
 args = ap.parse_args()
 dev = "cuda"
 torch.manual_seed(0)
@@ -46,7 +49,10 @@ def latents(i):
     return raw[i * REC + args.L * 4:(i + 1) * REC].view(np.float16).reshape(args.L, NE)
 
 # draft vocabulary: most frequent tokens in the LFM3-generated region
-cnt = np.bincount(toks[:, args.P:].ravel(), minlength=128000)
+plen = np.fromfile(args.plen, dtype=np.int32).astype(np.int64) if args.plen else np.full(nrec, args.P, dtype=np.int64)
+assert len(plen) == nrec, (len(plen), nrec)
+gen_mask = np.arange(args.L)[None, :] >= plen[:, None]
+cnt = np.bincount(toks[gen_mask].ravel(), minlength=128000)
 vocab = np.argsort(-cnt)[:args.vocab]
 cov = cnt[vocab].sum() / cnt.sum()
 print(f"draft vocab {args.vocab}: covers {cov * 100:.2f}% of generated tokens", flush=True)
@@ -105,9 +111,9 @@ ntrain = nrec - args.eval
 def batch(ids):
     H = torch.from_numpy(np.stack([latents(i) for i in ids])).to(dev)          # [B, L, 2048] f16
     Tk = torch.from_numpy(toks[ids].astype(np.int64)).to(dev)                    # [B, L]
-    return H, Tk
+    return H, Tk, torch.from_numpy(plen[ids]).to(dev)
 
-def run(H, Tk, unroll):
+def run(H, Tk, Pl, unroll):
     # step k: position t consumes (latent estimate of h_t, token t+1) and predicts h_{t+1}, token t+2.
     L = H.shape[1]
     emb = E[Tk[:, 1:]]                         # token t+1 for t in [0, L-1)
@@ -120,7 +126,7 @@ def run(H, Tk, unroll):
             p = pred[:, :-1]                                           # t in [0, L-2)
             # score only positions whose target is in LFM3's generated region and inside the vocab
             valid = tgt_tok >= 0
-            valid[:, :args.P - 2] = False
+            valid &= torch.arange(valid.shape[1], device=dev)[None, :] >= (Pl[:, None] - 2)
             logits = p[valid] @ Ev.T.to(p.dtype)
             ce = F.cross_entropy(logits.float(), tgt_tok[valid])
             reg = F.smooth_l1_loss(p.float(), H[:, 1:-1].float())
@@ -145,6 +151,25 @@ def evaluate():
     exp_acc, run_p = 0.0, 1.0
     for a in acc: run_p *= a; exp_acc += run_p
     return acc, exp_acc
+
+def q4_roundtrip(w):  # llama.cpp Q4_0 along the input dim (blocks of 32)
+    sh = w.shape; b = w.float().reshape(-1, 32)
+    amax_i = b.abs().argmax(1, keepdim=True); mx = b.gather(1, amax_i)
+    d = mx / -8; inv = torch.where(d != 0, 1 / d, torch.zeros_like(d))
+    q = torch.clamp(torch.floor(b * inv + 8.5), 0, 15)
+    return ((q - 8) * d).reshape(sh).to(w.dtype)
+
+if args.evalonly:
+    ck = torch.load(args.evalonly, map_location=dev, weights_only=False)  # our own checkpoint
+    model.load_state_dict(ck["state"])
+    if args.fakeq4:
+        with torch.no_grad():
+            for n, mod in model.named_modules():
+                if isinstance(mod, nn.Linear): mod.weight.copy_(q4_roundtrip(mod.weight))
+            Ev = q4_roundtrip(Ev)
+    acc, ea = evaluate()
+    print(f"eval{' (Q4_0 weights)' if args.fakeq4 else ''} per-step acc {[round(a, 3) for a in acc]} expected accepted/chunk {ea:.2f}")
+    raise SystemExit
 
 t0 = time.time()
 rng = np.random.default_rng(0)

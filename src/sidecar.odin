@@ -26,7 +26,8 @@ Sidecar :: struct {
 	// act regions (f32 units unless noted)
 	dx0, t1, t2, dqkv, dh, dout, cand, ring, sync: u32,
 	draft_p, commit_p: Pipeline,
-	cycle_cb: vk.CommandBuffer,
+	cycle_cbs: [MMV_T]vk.CommandBuffer, // draft-and-verify cycle per draft length C = 1..
+	acc_draft, acc_lookup: int,          // emitted tokens that came from accepted drafts / lookups
 	lookup_cb: vk.CommandBuffer, // same cycle without the drafter: drafts come from context n-gram lookup
 	single_cb: vk.CommandBuffer, // 1-token verify cycle (plain-decode speed): used when drafting does not pay
 	n_single:  int,
@@ -160,7 +161,8 @@ record_cycle :: proc(m: ^Model, cb: vk.CommandBuffer, C: u32, with_draft := true
 }
 
 // greedy generation with sidecar drafting; returns the tokens and the number of verify cycles
-spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynamic]i32, cycles: int) {
+// decode_s: seconds spent after the first generated token (same scope as llama.cpp's "eval time")
+spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynamic]i32, cycles: int, decode_s: f64) {
 	assert(m.sc != nil && len(prompt) >= 2)
 	model_reset(m)
 	model_prefill(m, prompt[:len(prompt) - 1], false)
@@ -174,10 +176,12 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 	if m.sc_gstart != m.pos - 1 || m.sc.C != C {
 		m.sc_gstart = m.pos - 1
 		m.sc.C = C
-		if m.sc.cycle_cb == nil do m.sc.cycle_cb = cmd_alloc(m.ctx)
+		for k in 1 ..= C {
+			if m.sc.cycle_cbs[k] == nil do m.sc.cycle_cbs[k] = cmd_alloc(m.ctx)
+			record_cycle(m, m.sc.cycle_cbs[k], k)
+		}
 		if m.sc.lookup_cb == nil do m.sc.lookup_cb = cmd_alloc(m.ctx)
 		if m.sc.single_cb == nil do m.sc.single_cb = cmd_alloc(m.ctx)
-		record_cycle(m, m.sc.cycle_cb, C)
 		record_cycle(m, m.sc.lookup_cb, C, false)
 		record_cycle(m, m.sc.single_cb, 0, false)
 	}
@@ -186,36 +190,47 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 	ctx_toks: [dynamic]i32
 	append(&ctx_toks, ..prompt)
 	append(&ctx_toks, last)
-	m.sc.n_lookup, m.sc.n_draft, m.sc.n_single = 0, 0, 0
-	// measured throughput per cycle kind (exponential averages of tokens and seconds); 0 draft, 1 lookup, 2 single
-	ema_tok := [3]f64{2, 2, 1}
-	ema_sec := [3]f64{0.006, 0.005, 0.004}
-	rate :: proc(t, s: [3]f64, k: int) -> f64 {return t[k] / s[k]}
-	since_probe := 0
+	m.sc.n_lookup, m.sc.n_draft, m.sc.n_single, m.sc.acc_draft, m.sc.acc_lookup = 0, 0, 0, 0, 0
+	t_dec := time.tick_now()
+	// cycle kinds: 1..C draft-and-verify with that draft length, LOOKUP (context n-gram drafts, length C), SINGLE.
+	// Each kind's throughput is measured as it runs (exponential averages of tokens and seconds); the best kind is
+	// used, and every 16 cycles the least recently used kind is probed so the estimates stay current.
+	LOOKUP :: 0
+	SINGLE :: MMV_T
+	ema_tok, ema_sec: [MMV_T + 1]f64
+	last_used: [MMV_T + 1]int
+	for k in 1 ..= int(C) {ema_tok[k] = f64(k + 1); ema_sec[k] = 0.004}
+	ema_tok[LOOKUP], ema_sec[LOOKUP] = f64(C + 1), 0.004
+	ema_tok[SINGLE], ema_sec[SINGLE] = 1, 0.004
 	for len(out) < G {
 		// prompt-lookup: the most recent earlier occurrence of the last 3 tokens proposes the next C tokens
 		lk := false
+		lookup: [MMV_T]i32
 		if m.sc.use_lookup && len(ctx_toks) > 4 {
 			L := len(ctx_toks)
 			for j := L - 2; j >= 2; j -= 1 {
 				if ctx_toks[j] == ctx_toks[L - 1] && ctx_toks[j - 1] == ctx_toks[L - 2] && ctx_toks[j - 2] == ctx_toks[L - 3] && j + int(C) < L {
-					for i in 0 ..< int(C) do (cast(^i32)&p[20 + 4 * i])^ = ctx_toks[j + 1 + i]
+					for i in 0 ..< int(C) do lookup[i] = ctx_toks[j + 1 + i]
 					lk = true
 					break
 				}
 			}
 		}
-		// choose the cycle kind with the best measured tokens/second; probe the drafter now and then
-		kind := lk ? 1 : 0
+		kind := lk ? LOOKUP : int(C)
 		if m.sc.adaptive {
-			if lk && rate(ema_tok, ema_sec, 1) < rate(ema_tok, ema_sec, 2) do kind = 0
-			if kind == 0 && rate(ema_tok, ema_sec, 0) < rate(ema_tok, ema_sec, 2) {
-				since_probe += 1
-				if since_probe < 32 do kind = 2; else do since_probe = 0
+			best := -1.0
+			for k in 0 ..= SINGLE {
+				ok := k == SINGLE || (k >= 1 && k <= int(C)) || (k == LOOKUP && lk)
+				if ok && ema_tok[k] / ema_sec[k] > best {best = ema_tok[k] / ema_sec[k]; kind = k}
+			}
+			if cycles % 16 == 15 {
+				oldest := cycles + 1
+				for k in 1 ..= SINGLE do if (k == SINGLE || k <= int(C)) && last_used[k] < oldest {oldest = last_used[k]; kind = k}
 			}
 		}
-		lk = kind == 1
-		Cc := kind == 2 ? 0 : C
+		last_used[kind] = cycles
+		Cc: u32 = kind == SINGLE ? 0 : (kind == LOOKUP ? C : u32(kind))
+		if kind == LOOKUP do for i in 0 ..< int(C) do (cast(^i32)&p[20 + 4 * i])^ = lookup[i]
 		(cast(^u32)&p[0])^ = m.pos
 		(cast(^u32)&p[4])^ = Cc + 1
 		(cast(^u32)&p[8])^ = m.pos + Cc + 1
@@ -223,15 +238,17 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 		(cast(^i32)&p[16])^ = last
 		tc := time.tick_now()
 		switch kind {
-		case 0: submit_wait(m.ctx, m.sc.cycle_cb); m.sc.n_draft += 1
-		case 1: submit_wait(m.ctx, m.sc.lookup_cb); m.sc.n_lookup += 1
-		case 2: submit_wait(m.ctx, m.sc.single_cb); m.sc.n_single += 1
+		case LOOKUP: submit_wait(m.ctx, m.sc.lookup_cb); m.sc.n_lookup += 1
+		case SINGLE: submit_wait(m.ctx, m.sc.single_cb); m.sc.n_single += 1
+		case: submit_wait(m.ctx, m.sc.cycle_cbs[kind]); m.sc.n_draft += 1
 		}
 		dt := time.duration_seconds(time.tick_since(tc))
 		drafts := ([^]i32)(&p[20])[:max(Cc, 1)]
 		res := ([^]i32)(m.io.mapped)[:Cc + 1]
 		n: u32 = 0
 		for n < Cc && drafts[n] == res[n] do n += 1
+		if kind == LOOKUP do m.sc.acc_lookup += int(n)
+		else if kind != SINGLE do m.sc.acc_draft += int(n)
 		ema_tok[kind] = 0.9 * ema_tok[kind] + 0.1 * f64(n + 1)
 		ema_sec[kind] = 0.9 * ema_sec[kind] + 0.1 * dt
 		for i in 0 ..< n do append(&out, drafts[i])
@@ -250,6 +267,7 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 	record_commit(m, cb)
 	cmd_end(cb)
 	submit_wait(m.ctx, cb)
+	decode_s = time.duration_seconds(time.tick_since(t_dec))
 	resize(&out, G)
 	return
 }

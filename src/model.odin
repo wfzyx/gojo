@@ -11,6 +11,7 @@ package gojo
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:os"
 import "core:time"
 import vk "vendor:vulkan"
 
@@ -358,7 +359,9 @@ model_vram_bytes :: proc(m: ^Model) -> int {
 
 // ---------------------------------------------------------------- pipelines
 
-SPV_MV_Q4 :: #load("../build/shaders/matvec_q4.spv")
+SPV_MV_Q4_F32 :: #load("../build/shaders/matvec_q4.spv")
+SPV_MV_Q4_H :: #load("../build/shaders/matvec_q4h.spv") // packed-f16 dot (default)
+MV_HALF := true
 SPV_MV_Q6 :: #load("../build/shaders/matvec_q6k.spv")
 SPV_EMBED :: #load("../build/shaders/embed_q6k.spv")
 SPV_ATTN_DEC :: #load("../build/shaders/attn_dec.spv")
@@ -368,6 +371,8 @@ SPV_ATTN_COMB :: #load("../build/shaders/attn_comb.spv")
 create_pipelines :: proc(m: ^Model) {
 	c := m.ctx
 	s := &m.sh
+	if os.get_env("GOJO_MVF32", context.temp_allocator) != "" do MV_HALF = false
+	SPV_MV_Q4 := MV_HALF ? SPV_MV_Q4_H : SPV_MV_Q4_F32
 	// spec: PRO, EPI, KMAX, RPW, KSPLIT  (rows per WG = (8 / KSPLIT) * RPW)
 	s.mv_q4_norm_conv = pipeline_create(c, "mv_q4_norm_conv", SPV_MV_Q4, {1, 2, 2048, 1, 1}, 32)
 	s.mv_q4_res_conv = pipeline_create(c, "mv_q4_res_conv", SPV_MV_Q4, {2, 2, 2048, 1, 1}, 32)

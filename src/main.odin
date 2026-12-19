@@ -89,6 +89,69 @@ main :: proc() {
 	case "spectest": cmd_spectest(&ctx, a)
 	case "specgen": cmd_specgen(&ctx, a)
 	case "featdump": cmd_featdump(&ctx, a)
+	case "ovh":
+		// dispatch-overhead experiment: the decode's weight-streaming phases, as separate dispatches vs one persistent kernel
+		m: Model
+		if !model_load(&m, &ctx, a.model, 512, 512) do return
+		Q4 :: proc(n, k: int) -> int {return n * k / 32 * 18}
+		sizes: [dynamic]int
+		for il in 0 ..< 24 {
+			if m.layers[il].is_attn {
+				append(&sizes, Q4(QKVG_N, 2048), 65536, 16384, Q4(2048, 2048))
+			} else {
+				append(&sizes, Q4(3 * 2048, 2048), Q4(2048, 2048))
+			}
+			append(&sizes, Q4(2 * N_FF, 2048), Q4(2048, N_FF))
+		}
+		append(&sizes, 128000 * 2048 / 256 * 210)
+		total4 := int(m.weights.size / 16)
+		tbl: [dynamic]u32
+		o, sum := 0, 0
+		for b in sizes {
+			n := b / 16
+			if o + n > total4 do o = 0
+			append(&tbl, u32(o), u32(n))
+			o += n
+			sum += b
+		}
+		p0 := pipeline_create(&ctx, "ovh0", #load("../build/shaders/ovh.spv"), {0}, 24)
+		p1 := pipeline_create(&ctx, "ovh1", #load("../build/shaders/ovh.spv"), {1}, 24)
+		tbl_off := m.act.scratch + 64
+		sync_ix := tbl_off + u32(len(tbl)) + 16
+		fmt.printfln("%d phases, %.1f MB, bandwidth floor at 440 GB/s: %.0f us", len(sizes), f64(sum) / 1e6, f64(sum) / 440e3)
+		for grid in ([]u32{46, 92, 184}) {
+			for mode in 0 ..< 2 {
+				best: f64 = 1e9
+				for _ in 0 ..< 5 {
+					cb := m.work_cb
+					cmd_begin(&ctx, cb, true)
+					vk.CmdUpdateBuffer(cb, m.acts.buf, vk.DeviceSize(tbl_off) * 4, vk.DeviceSize(len(tbl) * 4), raw_data(tbl))
+					vk.CmdFillBuffer(cb, m.acts.buf, vk.DeviceSize(sync_ix) * 4, 4, 0)
+					cmd_barrier(cb)
+					fb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.SHADER_READ, .SHADER_WRITE}}
+					vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &fb, 0, nil, 0, nil)
+					vk.CmdResetQueryPool(cb, ctx.query_pool, 0, 2)
+					vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, ctx.query_pool, 0)
+					if mode == 0 {
+						for i in 0 ..< len(sizes) {
+							push := [6]u32{tbl[2 * i], tbl[2 * i + 1], 0, 0, 0, m.act.scratch}
+							cmd_dispatch(cb, &ctx, p0, grid, 1, 1, push[:])
+							cmd_barrier(cb)
+						}
+					} else {
+						push := [6]u32{0, 0, tbl_off, u32(len(sizes)), sync_ix, m.act.scratch}
+						cmd_dispatch(cb, &ctx, p1, grid, 1, 1, push[:])
+					}
+					vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, ctx.query_pool, 1)
+					cmd_end(cb)
+					submit_wait(&ctx, cb)
+					ts: [2]u64
+					vk.GetQueryPoolResults(ctx.device, ctx.query_pool, 0, 2, 16, &ts[0], 8, {._64, .WAIT})
+					best = min(best, f64(ts[1] - ts[0]) * ctx.timestamp_ns * 1e-3)
+				}
+				fmt.printfln("grid %3d %s: %.0f us", grid, mode == 0 ? "separate dispatches" : "persistent + grid sync", best)
+			}
+		}
 	case "bw":
 		m: Model
 		if !model_load(&m, &ctx, a.model, 512, 512) do return
@@ -400,9 +463,24 @@ cmd_gendata :: proc(ctx: ^VkCtx, a: Args) {
 	if !model_load(&m, ctx, a.model, u32(P + G + 64), u32(a.ubatch)) do return
 	stride := (len(ids) - P) / ns
 	seq := make([]i32, P + G)
+	// GOJO_PROMPTS=1: the file holds fixed-length prompts (P tokens each), used in order.
+	// GOJO_PROMPTS=2: variable-length prompts [len, tokens...]; each record still totals P+G tokens.
+	pmode := os.get_env("GOJO_PROMPTS", context.temp_allocator)
+	if pmode == "1" do ns = min(ns, len(ids) / P)
+	vpos := 0
 	for s in 0 ..< ns {
-		start := s * stride + (seed * 7919) % max(stride - P, 1)
-		copy(seq, ids[start:][:P])
+		P := P
+		if pmode == "2" {
+			if vpos >= len(ids) do break
+			plen := int(ids[vpos])
+			copy(seq, ids[vpos + 1:][:plen])
+			vpos += 1 + plen
+			P = plen
+		} else {
+			start := pmode == "1" ? s * P : s * stride + (seed * 7919) % max(stride - P, 1)
+			copy(seq, ids[start:][:P])
+		}
+		G := len(seq) - P
 		model_reset(&m)
 		logits := model_prefill(&m, seq[:P], false)
 		for i in 0 ..< G {
@@ -515,6 +593,7 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	t0 := time.now()
 	for len(ref) < G {
 		b := i32(slice.max_index(logits)); append(&ref, b)
+		if len(ref) == 1 do t0 = time.now()
 		if DEBUG_GAP {
 			s2: f32 = -1e30
 			for v, j in logits do if i32(j) != b && v > s2 do s2 = v
@@ -525,8 +604,8 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	t_ref := time.duration_seconds(time.since(t0))
 	spec_generate(&m, prompt[:], 16, C) // warm-up
 	t1 := time.now()
-	out, cyc := spec_generate(&m, prompt[:], G, C)
-	t_spec := time.duration_seconds(time.since(t1))
+	out, cyc, t_spec := spec_generate(&m, prompt[:], G, C)
+	_ = t1
 	same := 0
 	for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
 	if DEBUG_GAP && same < G {
@@ -534,9 +613,10 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 		for g in gap[:same] do mg = min(mg, g)
 		fmt.printfln("first mismatch at %d: plain %d vs spec %d, plain top1-top2 gap there %.4f (smallest gap before it %.4f)", same, ref[same], out[same], gap[same], mg)
 	}
-	fmt.printfln("plain decode : %d tokens in %.3fs = %.1f t/s", G, t_ref, f64(G) / t_ref)
-	fmt.printfln("sidecar C=%d : %d tokens in %.3fs = %.1f t/s, %d cycles, %.2f tokens/cycle", C, G, t_spec, f64(G) / t_spec, cyc, f64(G) / f64(cyc))
-	fmt.printfln("identical to plain greedy for the first %d/%d tokens (cycles: %d drafted, %d prompt-lookup, %d single)", same, G, m.sc.n_draft, m.sc.n_lookup, m.sc.n_single)
+	// timed like llama.cpp's "eval time": the G-1 tokens after the first one
+	fmt.printfln("plain decode : %d tokens in %.3fs = %.1f t/s", G - 1, t_ref, f64(G - 1) / t_ref)
+	fmt.printfln("sidecar C=%d : %d tokens in %.3fs = %.1f t/s, %d cycles, %.2f tokens/cycle", C, G - 1, t_spec, f64(G - 1) / t_spec, cyc, f64(G) / f64(cyc))
+	fmt.printfln("identical to plain greedy for the first %d/%d tokens (cycles: %d drafted, %d prompt-lookup, %d single; tokens from accepted sidecar drafts %d, from lookup %d)", same, G, m.sc.n_draft, m.sc.n_lookup, m.sc.n_single, m.sc.acc_draft, m.sc.acc_lookup)
 	if DEBUG_GAP && same < G {
 		mg: f32 = 1e30
 		for g in gap[:same] do mg = min(mg, g)

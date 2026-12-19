@@ -13,5 +13,8 @@ done
 if [[ ! -f build/shaders/mm_cm2_dv.spv || shaders/mm_cm2.comp -nt build/shaders/mm_cm2_dv.spv ]]; then
   glslc --target-env=vulkan1.3 -O -Ishaders -DDECODE_VEC -o build/shaders/mm_cm2_dv.spv shaders/mm_cm2.comp
 fi
+if [[ ! -f build/shaders/matvec_q4h.spv || shaders/matvec_q4.comp -nt build/shaders/matvec_q4h.spv || shaders/prologue.glsl -nt build/shaders/matvec_q4h.spv ]]; then
+  glslc --target-env=vulkan1.3 -O -Ishaders -DHALF -o build/shaders/matvec_q4h.spv shaders/matvec_q4.comp
+fi
 odin build src -out:build/gojo -o:speed ${ODIN_FLAGS:-}
 echo "built build/gojo"
