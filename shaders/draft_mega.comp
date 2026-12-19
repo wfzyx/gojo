@@ -1,0 +1,271 @@
+#version 450
+#pragma use_vulkan_memory_model
+// PHOTON sidecar drafter, persistent megakernel: drafts NSTEP tokens in one dispatch.
+// One workgroup per SM; phases are separated by a grid barrier (monotonic atomic counter, zeroed before launch).
+// Step k consumes (latent of position p = pos-1+k, token at pos+k) and predicts the next latent + the draft token,
+// written to params.p_tokens[k + 1] (the verify pass reads it from there).
+// The network (see tools/train_sidecar.py):  x0 = fc([rms(h)*wh ; rms(e)*we]);  x1 = x0 + o(attn(rms(x0)*n1))
+// x2 = x1 + down(swiglu(gu(rms(x1)*n2)));  latent = rms(out(rms(x2)*n3)) * out_norm;  logits = latent . head^T
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+layout(binding = 0, std430) readonly buffer WU32 { uint w_u32[]; };
+layout(binding = 0, std430) readonly buffer WU4  { uvec4 w_u4[]; };
+layout(binding = 0, std430) readonly buffer WU2  { uvec2 w_u2[]; };
+layout(binding = 0, std430) readonly buffer WF16 { float16_t w_f16[]; };
+layout(binding = 0, std430) readonly buffer WF32 { float w_f32[]; };
+layout(binding = 1, std430) coherent buffer ACF  { float ac[]; };        // inter-workgroup data
+layout(binding = 1, std430) coherent buffer ACH  { float16_t ach[]; };
+layout(binding = 1, std430) coherent buffer ACU  { uint acu[]; };
+layout(binding = 3, std430) coherent buffer Params { uint p_pos; uint p_ntok; uint p_nkv; uint p_aux; uint p_tokens[]; };
+
+layout(push_constant) uniform PC {
+    uint cfg, dx0, t1, t2;          // cfg: u32 offset of the config table in weights; act offsets (f32 units)
+    uint dqkv, dh, dout, cand;      // dh in halves
+    uint ring, sync_ix, lat_in, nstep;   // ring: halves [64][2][D]; sync_ix: u32 index; lat_in: halves (xb rows)
+    uint gstart, pad0, pad1, pad2;  // first position with a valid drafter cache entry
+} pc;
+
+const uint MAXK = 4096, NBMAX = MAXK / 32, RING = 64;
+shared uvec4 xs[4 * NBMAX];       // matvec input, f16, [c][block] interleaved
+shared float fv[MAXK];
+shared float lat[2048];
+shared float red[8];
+shared float cand_v[8]; shared uint cand_i[8];
+shared uint s_tok;
+
+uint C(uint i) { return w_u32[pc.cfg + i]; }
+#define CD C(0)
+#define CFF C(1)
+#define CNE C(2)
+#define CV C(3)
+#define CWIN C(4)
+
+uint gen = 0;
+void grid_sync() {
+    barrier();
+    if (gl_LocalInvocationID.x == 0) {
+        gen++;
+        atomicAdd(acu[pc.sync_ix], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+        // bounded spin: if workgroups were ever not co-resident, drafts degrade (verification rejects them) instead of hanging
+        for (uint it = 0; it < 4000000u && atomicLoad(acu[pc.sync_ix], gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) < gl_NumWorkGroups.x * gen; it++) {}
+    }
+    barrier();
+}
+
+// fv[0..n) *= rsqrt(mean(fv^2) + eps) * w  (in place)
+void rms_fv(uint o, uint n, uint woff) {
+    float s = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 256) s += fv[o + i] * fv[o + i];
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = s;
+    barrier();
+    float t = 0.0;
+    [[unroll]] for (uint w = 0; w < 8; w++) t += red[w];
+    const float r = inversesqrt(t / float(n) + 1e-5);
+    barrier();
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 256) fv[o + i] *= r * w_f32[woff + i];
+    barrier();
+}
+
+// fv[0..K) -> xs (f16, interleaved)
+void pack_xs(uint K) {
+    const uint nb = K / 32;
+    for (uint e = gl_LocalInvocationID.x; e < 4 * nb; e += 256) {
+        const uint b = e % nb, c = e / nb, k = b * 32 + c * 8;
+        uvec4 v;
+        [[unroll]] for (uint j = 0; j < 4; j++) v[j] = packFloat2x16(f16vec2(fv[k + 2 * j], fv[k + 2 * j + 1]));
+        xs[c * NBMAX + b] = v;
+    }
+    barrier();
+}
+
+float dot_row(uint qs, uint dof, uint K, uint row) {
+    const uint nb = K / 32;
+    float s = 0.0;
+    for (uint b = gl_SubgroupInvocationID; b < nb; b += 32) {
+        const uvec4 q = w_u4[qs + row * nb + b];
+        const float d = float(w_f16[dof + row * nb + b]);
+        float t = 0.0;
+        [[unroll]] for (uint c = 0; c < 2; c++) {
+            const uvec4 xl = xs[c * NBMAX + b], xh = xs[(c + 2) * NBMAX + b];
+            [[unroll]] for (uint w = 0; w < 2; w++) {
+                const uint v = q[c * 2 + w];
+                const vec4 lo = vec4(v & 0xFu, (v >> 8) & 0xFu, (v >> 16) & 0xFu, (v >> 24) & 0xFu) - 8.0;
+                const vec4 hi = vec4((v >> 4) & 0xFu, (v >> 12) & 0xFu, (v >> 20) & 0xFu, v >> 28) - 8.0;
+                t += dot(lo, vec4(unpackFloat2x16(xl[w * 2]), unpackFloat2x16(xl[w * 2 + 1])));
+                t += dot(hi, vec4(unpackFloat2x16(xh[w * 2]), unpackFloat2x16(xh[w * 2 + 1])));
+            }
+        }
+        s += t * d;
+    }
+    return subgroupAdd(s);
+}
+
+// rows distributed over all warps of the grid; out f32
+void matvec(uint m, uint K, uint N, uint out_off) {
+    const uint nw = gl_NumWorkGroups.x * 8;
+    for (uint r = gl_WorkGroupID.x * 8 + gl_SubgroupID; r < N; r += nw) {
+        const float v = dot_row(C(5 + 2 * m), C(6 + 2 * m), K, r);
+        if (gl_SubgroupInvocationID == 0) ac[out_off + r] = v;
+    }
+}
+
+float sbyte(uint w, uint i) { return float(bitfieldExtract(int(w), int(i * 8), 8)); }
+// LFM3 embedding row (Q6_K SoA) of token -> fv[o .. o+2048)
+void embed_row(uint tok, uint o) {
+    const uint K = 2048, ql = C(26), qh = C(27), sc = C(28), dd = C(29);
+    for (uint g = gl_LocalInvocationID.x; g < K / 16; g += 256) {
+        const uint h = g >> 3, l0 = (g & 7) * 4, sb = h >> 1, hh = h & 1, is = l0 >> 4;
+        const uint base = sb * 256 + hh * 128 + l0;
+        const uint A = w_u32[ql + tok * (K / 8) + (sb * 128 + hh * 64 + l0) / 4];
+        const uint B = w_u32[ql + tok * (K / 8) + (sb * 128 + hh * 64 + 32 + l0) / 4];
+        const uint H = w_u32[qh + tok * (K / 16) + (sb * 64 + hh * 32 + l0) / 4];
+        const uvec2 S = w_u2[(sc + tok * (K / 64)) / 2 + sb * 2 + hh];
+        const float d = float(w_f16[dd + tok * (K / 256) + sb]);
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            const uint sh = 8 * j;
+            fv[o + base + j]      = d * sbyte(S.x, is)     * (float(((A >> sh) & 0xFu) | (((H >> sh) & 3u) << 4)) - 32.0);
+            fv[o + base + 32 + j] = d * sbyte(S.x, is + 2) * (float(((B >> sh) & 0xFu) | (((H >> (sh + 2)) & 3u) << 4)) - 32.0);
+            fv[o + base + 64 + j] = d * sbyte(S.y, is)     * (float(((A >> (sh + 4)) & 0xFu) | (((H >> (sh + 4)) & 3u) << 4)) - 32.0);
+            fv[o + base + 96 + j] = d * sbyte(S.y, is + 2) * (float(((B >> (sh + 4)) & 0xFu) | (((H >> (sh + 6)) & 3u) << 4)) - 32.0);
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint D = CD, FF = CFF, NE = CNE, V = CV, HD = 128, NH = D / HD;
+    // step-0 latent: the last committed position's LFM3 latent (verify row p_aux)
+    for (uint i = tid; i < NE; i += 256) lat[i] = float(ach[pc.lat_in + p_aux * NE + i]);
+    if (tid == 0) s_tok = p_tokens[0];
+    barrier();
+    for (uint k = 0; k < pc.nstep; k++) {
+        const uint p = p_pos - 1 + k;
+        // S0: input
+        for (uint i = tid; i < NE; i += 256) fv[i] = lat[i];
+        embed_row(s_tok, NE);
+        barrier();
+        rms_fv(0, NE, C(19));
+        rms_fv(NE, NE, C(20));
+        pack_xs(2 * NE);
+        matvec(0, 2 * NE, D, pc.dx0);                       // fc
+        grid_sync();
+        // S2: qkv
+        for (uint i = tid; i < D; i += 256) fv[i] = ac[pc.dx0 + i];
+        barrier();
+        rms_fv(0, D, C(21));
+        pack_xs(D);
+        matvec(1, D, 3 * D, pc.dqkv);
+        grid_sync();
+        // S3: windowed attention (every workgroup, redundantly; warp = head), then o-proj
+        if (warp < NH) {
+            const uint h = warp;
+            float q[4], kc[4], vc[4];
+            const float fr0 = pow(10000.0, -float(lane) / 64.0), fr1 = pow(10000.0, -float(lane + 32) / 64.0);
+            const float c0 = cos(float(p) * fr0), s0 = sin(float(p) * fr0), c1 = cos(float(p) * fr1), s1 = sin(float(p) * fr1);
+            [[unroll]] for (uint j = 0; j < 4; j++) {
+                q[j] = ac[pc.dqkv + h * HD + lane + 32 * j];
+                kc[j] = ac[pc.dqkv + D + h * HD + lane + 32 * j];
+                vc[j] = ac[pc.dqkv + 2 * D + h * HD + lane + 32 * j];
+            }
+            // NEOX: (j, j+64) pairs -> (q0,q2), (q1,q3)
+            float t0 = q[0] * c0 - q[2] * s0, t2 = q[2] * c0 + q[0] * s0, t1 = q[1] * c1 - q[3] * s1, t3 = q[3] * c1 + q[1] * s1;
+            q[0] = t0; q[1] = t1; q[2] = t2; q[3] = t3;
+            t0 = kc[0] * c0 - kc[2] * s0; t2 = kc[2] * c0 + kc[0] * s0; t1 = kc[1] * c1 - kc[3] * s1; t3 = kc[3] * c1 + kc[1] * s1;
+            kc[0] = t0; kc[1] = t1; kc[2] = t2; kc[3] = t3;
+            const float scale = inversesqrt(float(HD));
+            float m = (q[0] * kc[0] + q[1] * kc[1] + q[2] * kc[2] + q[3] * kc[3]);
+            m = subgroupAdd(m) * scale;
+            float l = 1.0, o[4] = {vc[0], vc[1], vc[2], vc[3]};
+            const uint lo = max(p + 1 > CWIN ? p + 1 - CWIN : 0u, pc.gstart);
+            for (uint j = lo; j < p; j++) {
+                const uint slot = (j % RING) * 2 * D + h * HD;
+                float s = 0.0;
+                [[unroll]] for (uint e = 0; e < 4; e++) s += q[e] * float(ach[pc.ring + slot + lane + 32 * e]);
+                s = subgroupAdd(s) * scale;
+                const float mn = max(m, s), a = exp(m - mn), b = exp(s - mn);
+                l = l * a + b;
+                [[unroll]] for (uint e = 0; e < 4; e++) o[e] = o[e] * a + b * float(ach[pc.ring + slot + D + lane + 32 * e]);
+                m = mn;
+            }
+            [[unroll]] for (uint e = 0; e < 4; e++) fv[h * HD + lane + 32 * e] = o[e] / l;
+            if (gl_WorkGroupID.x == 0) {
+                const uint slot = (p % RING) * 2 * D + h * HD;
+                [[unroll]] for (uint e = 0; e < 4; e++) {
+                    ach[pc.ring + slot + lane + 32 * e] = float16_t(kc[e]);
+                    ach[pc.ring + slot + D + lane + 32 * e] = float16_t(vc[e]);
+                }
+            }
+        }
+        barrier();
+        pack_xs(D);
+        matvec(2, D, D, pc.t1);                              // o
+        grid_sync();
+        // S4: x1 = x0 + t1 ; gate/up -> swiglu
+        for (uint i = tid; i < D; i += 256) fv[i] = ac[pc.dx0 + i] + ac[pc.t1 + i];
+        barrier();
+        rms_fv(0, D, C(22));
+        pack_xs(D);
+        {
+            const uint nw = gl_NumWorkGroups.x * 8;
+            for (uint r = gl_WorkGroupID.x * 8 + warp; r < FF; r += nw) {
+                const float g = dot_row(C(11), C(12), D, r), u = dot_row(C(11), C(12), D, r + FF);
+                if (lane == 0) ach[pc.dh + r] = float16_t(g / (1.0 + exp(-g)) * u);
+            }
+        }
+        grid_sync();
+        // S5: down
+        for (uint i = tid; i < FF; i += 256) fv[i] = float(ach[pc.dh + i]);
+        barrier();
+        pack_xs(FF);
+        matvec(4, FF, D, pc.t2);
+        grid_sync();
+        // S6: x2 = x1 + t2 ; out
+        for (uint i = tid; i < D; i += 256) fv[i] = ac[pc.dx0 + i] + ac[pc.t1 + i] + ac[pc.t2 + i];
+        barrier();
+        rms_fv(0, D, C(23));
+        pack_xs(D);
+        matvec(5, D, NE, pc.dout);
+        grid_sync();
+        // S7: latent = out_norm(out); head scores with argmax
+        for (uint i = tid; i < NE; i += 256) fv[i] = ac[pc.dout + i];
+        barrier();
+        rms_fv(0, NE, C(24));
+        for (uint i = tid; i < NE; i += 256) lat[i] = fv[i];
+        pack_xs(NE);
+        {
+            float bv = -3.0e38; uint bi = 0;
+            const uint nw = gl_NumWorkGroups.x * 8;
+            for (uint r = gl_WorkGroupID.x * 8 + warp; r < V; r += nw) {
+                const float v = dot_row(C(17), C(18), NE, r);
+                if (v > bv) { bv = v; bi = r; }
+            }
+            if (lane == 0) { cand_v[warp] = bv; cand_i[warp] = bi; }
+            barrier();
+            if (tid == 0) {
+                bv = cand_v[0]; bi = cand_i[0];
+                for (uint w = 1; w < 8; w++) if (cand_v[w] > bv || (cand_v[w] == bv && cand_i[w] < bi)) { bv = cand_v[w]; bi = cand_i[w]; }
+                ac[pc.cand + gl_WorkGroupID.x * 2] = bv;
+                acu[pc.cand + gl_WorkGroupID.x * 2 + 1] = bi;
+            }
+        }
+        grid_sync();
+        // S8: global argmax -> draft token
+        if (tid == 0) {
+            float bv = -3.0e38; uint bi = 0;
+            for (uint w = 0; w < gl_NumWorkGroups.x; w++) {
+                const float v = ac[pc.cand + w * 2]; const uint ix = acu[pc.cand + w * 2 + 1];
+                if (v > bv || (v == bv && ix < bi)) { bv = v; bi = ix; }
+            }
+            s_tok = w_u32[C(25) + bi];
+            if (gl_WorkGroupID.x == 0) p_tokens[k + 1] = s_tok;
+        }
+        barrier();
+    }
+}

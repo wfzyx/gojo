@@ -1,0 +1,23 @@
+#version 450
+// Reduce per-workgroup (max, index) LM-head candidates to the argmax token of each verified row.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint cand_off, nwg, T, out_io; } pc;   // writes io as u32 [row]
+shared float sv[256];
+shared uint si[256];
+void main() {
+    const uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x;
+    float bv = -3.0e38; uint bi = 0xFFFFFFFFu;
+    for (uint w = i; w < pc.nwg; w += 256) {
+        const float v = act[pc.cand_off + (w * pc.T + t) * 2];
+        const uint ix = floatBitsToUint(act[pc.cand_off + (w * pc.T + t) * 2 + 1]);
+        if (v > bv || (v == bv && ix < bi)) { bv = v; bi = ix; }
+    }
+    sv[i] = bv; si[i] = bi;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (i < s && (sv[i + s] > sv[i] || (sv[i + s] == sv[i] && si[i + s] < si[i]))) { sv[i] = sv[i + s]; si[i] = si[i + s]; }
+        barrier();
+    }
+    if (i == 0) io_f[pc.out_io + t] = uintBitsToFloat(si[0]);
+}

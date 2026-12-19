@@ -30,7 +30,7 @@ layout(binding = 3, std430) buffer Params {
     uint p_pos;       // position of first token in this step
     uint p_ntok;      // tokens in this step
     uint p_nkv;       // p_pos + p_ntok
-    uint p_pad0;
+    uint p_aux;       // spec decode: verify row of the last committed token
     int  p_tokens[];  // token ids for this step
 };
 

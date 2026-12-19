@@ -118,14 +118,14 @@ def run(H, Tk, unroll):
         for k in range(unroll):
             pred = model(feat.float(), emb.float(), args.win)          # [B, L-1, 2048]: latent of t+1
             p = pred[:, :-1]                                           # t in [0, L-2)
-            logits = p @ Ev.T.to(p.dtype)
             # score only positions whose target is in LFM3's generated region and inside the vocab
             valid = tgt_tok >= 0
             valid[:, :args.P - 2] = False
-            ce = F.cross_entropy(logits.float()[valid], tgt_tok[valid])
+            logits = p[valid] @ Ev.T.to(p.dtype)
+            ce = F.cross_entropy(logits.float(), tgt_tok[valid])
             reg = F.smooth_l1_loss(p.float(), H[:, 1:-1].float())
             losses.append(ce + 0.5 * reg)
-            accs.append((logits.argmax(-1)[valid] == tgt_tok[valid]).float().mean())
+            accs.append((logits.argmax(-1) == tgt_tok[valid]).float().mean())
             # next step: position t+1 now uses the predicted latent of t+1 (the drafter's own output)
             feat = torch.cat([H[:, :1], pred[:, :-1].to(H.dtype)], 1)
     return losses, accs

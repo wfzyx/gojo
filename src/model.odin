@@ -77,6 +77,7 @@ Act :: struct {
 	// batched
 	xb:       u32, // normalised input rows [M, 2048]
 	big:      u32, // [M, 15360] (gate|up) or [M, 6144] (bcx) or [M, 3088]
+	cand:     u32, // spec: LM-head argmax candidates [LMH_WG][MMV_T][2]
 	total:    u32,
 }
 
@@ -100,12 +101,13 @@ Model :: struct {
 	debug:        bool,
 	dump_hidden: bool,
 	spec:        bool, // chunk verification support (conv state history)
+	sc:          ^Sidecar,
+	sc_gstart:   u32,
 	verify:      bool, // record_batch in verify mode: keep per-token conv history, defer the state commit
 	all_logits:   bool,
 	dbg:          Buffer,
 }
 
-@(private = "file")
 align_up :: proc(x, a: int) -> int {return (x + a - 1) / a * a}
 
 // ---------------------------------------------------------------- loading
@@ -116,7 +118,6 @@ Packer :: struct {
 	off: int, // bytes
 }
 
-@(private = "file")
 pk_alloc :: proc(p: ^Packer, size: int) -> int {
 	o := align_up(p.off, 256)
 	p.off = o + size
@@ -238,6 +239,7 @@ load_weights :: proc(m: ^Model, p: ^Packer, dry: bool) {
 		}
 	}
 	m.tok_embd = pk_q6(p, T(g, "token_embd.weight"), dry)
+	if m.sc != nil do sidecar_pack(m, p, dry)
 }
 
 model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32) -> bool {
@@ -312,6 +314,8 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	a.scratch = A(&o, max(M * N_EMBD / 2, N_EMBD)) // f16 q [M, 16, 128]
 	a.xb = A(&o, M * N_EMBD / 2)                  // f16 normalised rows
 	a.big = A(&o, M * 3 * N_EMBD)                 // f32 [M, 6144] / [M, 3088]
+	if m.spec do a.cand = A(&o, LMH_WG * MMV_T * 2)
+	if m.sc != nil do sidecar_plan(m, &o)
 	ci: u32 = 0
 	for &L in m.layers {
 		if !L.is_attn {
@@ -325,6 +329,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	m.io = buffer_create(ctx, N_VOCAB * 4 * (m.all_logits ? int(ubatch) : 1), .Host)
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	create_pipelines(m)
+	if m.sc != nil do sidecar_pipelines(m)
 	if m.debug do m.dbg = buffer_create(ctx, 24 * N_EMBD * 4, .Host)
 	m.decode_cb = cmd_alloc(ctx)
 	m.work_cb = cmd_alloc(ctx)

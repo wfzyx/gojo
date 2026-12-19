@@ -24,6 +24,8 @@ Args :: struct {
 	tokens:   string,
 	device:   int,
 	decode_prefill: bool,
+	sidecar:  string,
+	chunk:    int,
 }
 
 usage :: proc() {
@@ -61,6 +63,8 @@ parse_args :: proc() -> (a: Args, ok: bool) {
 		case "--tokens": a.tokens = v; i += 1
 		case "--device": a.device = atoi(v); i += 1
 		case "--decode-prefill": a.decode_prefill = true
+		case "--sidecar": a.sidecar = v; i += 1
+		case "--chunk": a.chunk = atoi(v); i += 1
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
@@ -83,6 +87,7 @@ main :: proc() {
 	case "logits": cmd_logits(&ctx, a)
 	case "gendata": cmd_gendata(&ctx, a)
 	case "spectest": cmd_spectest(&ctx, a)
+	case "specgen": cmd_specgen(&ctx, a)
 	case "bw":
 		m: Model
 		if !model_load(&m, &ctx, a.model, 512, 512) do return
@@ -460,6 +465,18 @@ cmd_spectest :: proc(ctx: ^VkCtx, a: Args) {
 		for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
 		fmt.printfln("corrupt %.1f: %d cycles (%.2f tok/cycle), identical prefix %d/%d", corrupt, cyc, f32(G) / f32(cyc), same, G)
 	}
+	// verify cost by chunk size (wall clock incl. submit + commit)
+	for n in 1 ..= MMV_T {
+		toks: [MMV_T]i32; am: [MMV_T]i32
+		t0 := time.now()
+		R :: 20
+		for _ in 0 ..< R {
+			model_verify(&m, toks[:n], am[:n])
+			m.pos -= 0
+		}
+		fmt.printf("verify n=%d: %.2f ms  ", n, time.duration_milliseconds(time.since(t0)) / R)
+	}
+	fmt.println()
 	// plain decode path for comparison (different kernels: may diverge at near-ties)
 	model_reset(&m)
 	logits := model_prefill(&m, prompt[:], false)
@@ -471,4 +488,37 @@ cmd_spectest :: proc(ctx: ^VkCtx, a: Args) {
 	same := 0
 	for i in 0 ..< G do if dec[i] == ref[i] do same += 1; else do break
 	fmt.printfln("decode path agrees with verify path for the first %d/%d tokens", same, G)
+}
+
+// Greedy generation with the PHOTON sidecar: exactness vs plain decoding, and throughput.
+cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
+	m: Model
+	m.spec = true
+	sc, ok := sidecar_open(a.sidecar)
+	if !ok do return
+	m.sc = sc
+	if !model_load(&m, ctx, a.model, u32(a.n_ctx > 0 ? a.n_ctx : 4096), u32(a.ubatch)) do return
+	prompt: [dynamic]i32
+	for s in strings.split(a.tokens, ",") do append(&prompt, i32(atoi(s)))
+	G := a.n_gen
+	C := u32(a.chunk > 0 ? a.chunk : MMV_T - 1)
+	// plain greedy reference (single-token decode path)
+	model_reset(&m)
+	logits := model_prefill(&m, prompt[:], false)
+	ref: [dynamic]i32
+	t0 := time.now()
+	for len(ref) < G {
+		b := i32(slice.max_index(logits)); append(&ref, b)
+		if len(ref) < G do logits = model_decode(&m, b)
+	}
+	t_ref := time.duration_seconds(time.since(t0))
+	spec_generate(&m, prompt[:], 16, C) // warm-up
+	t1 := time.now()
+	out, cyc := spec_generate(&m, prompt[:], G, C)
+	t_spec := time.duration_seconds(time.since(t1))
+	same := 0
+	for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
+	fmt.printfln("plain decode : %d tokens in %.3fs = %.1f t/s", G, t_ref, f64(G) / t_ref)
+	fmt.printfln("sidecar C=%d : %d tokens in %.3fs = %.1f t/s, %d cycles, %.2f tokens/cycle", C, G, t_spec, f64(G) / t_spec, cyc, f64(G) / f64(cyc))
+	fmt.printfln("identical to plain greedy for the first %d/%d tokens", same, G)
 }

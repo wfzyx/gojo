@@ -10,6 +10,9 @@ SPV_RMSNORM_B :: #load("../build/shaders/rmsnorm_b.spv")
 SPV_MM_Q :: #load("../build/shaders/mm_q.spv")
 SPV_MM_CM2 :: #load("../build/shaders/mm_cm2.spv")
 SPV_MMV_Q4 :: #load("../build/shaders/mmv_q4.spv")
+SPV_MMV_Q6A :: #load("../build/shaders/mmv_q6_argmax.spv")
+SPV_ARGMAX :: #load("../build/shaders/argmax_final.spv")
+LMH_WG :: 184 // persistent workgroups of the verify LM head
 MMV_T :: 8 // max tokens per verify pass
 MMV_KC: u32 = 2048
 MMV_RPW: u32 = 2
@@ -42,7 +45,8 @@ Batched :: struct {
 	mm_f32_s:                       Pipeline,
 	cm2_f32, cm2_swiglu, cm2_f32_s, cm2_swiglu_s: Pipeline, // BM = 64 variant for narrow outputs
 	conv, qkrope, attn, attn2:       Pipeline,
-	mmv_f32, mmv_sw:                 [MMV_T + 1]Pipeline, // indexed by token count
+	mmv_f32, mmv_sw, lmh:            [MMV_T + 1]Pipeline, // indexed by token count
+	argmax:                          Pipeline,
 }
 bp: Batched
 
@@ -83,8 +87,10 @@ create_batched_pipelines :: proc(m: ^Model) {
 	if g := os.get_env("GOJO_MRPW", context.temp_allocator); g != "" do MMV_RPW = u32(atoi(g))
 	for t in u32(1) ..= MMV_T {
 		bp.mmv_f32[t] = pipeline_create(c, "mmv_f32", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
+		bp.lmh[t] = pipeline_create(c, "lmh_argmax", SPV_MMV_Q6A, {t, 2}, 32)
 		bp.mmv_sw[t] = pipeline_create(c, "mmv_sw", SPV_MMV_Q4, {t, 1, max(MMV_RPW / 2, 1)}, 32)
 	}
+	bp.argmax = pipeline_create(c, "argmax", SPV_ARGMAX, nil, 32)
 	bp.conv = pipeline_create(c, "conv_b", SPV_CONV_B, nil, 32)
 	bp.qkrope = pipeline_create(c, "qkrope_b", SPV_QKROPE_B, nil, 32)
 	bp.attn = pipeline_create(c, "attn_pre", SPV_ATTN_PRE, nil, 32)
@@ -97,7 +103,6 @@ create_batched_pipelines :: proc(m: ^Model) {
 	if ATTN_CM2 do bp.attn2 = pipeline_create(c, "attn_cm2", SPV_ATTN_CM2, ATTN_CFG[:], 0)
 }
 
-@(private = "file")
 gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logical: u32, M: u32, a_off, c_off, ldc: u32, pair := false) {
 	if M <= MMV_T {
 		sw := p.pipe == bp.mm_swiglu.pipe
@@ -128,7 +133,6 @@ gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logica
 	cmd_barrier(cb)
 }
 
-@(private = "file")
 norm_b :: proc(m: ^Model, cb: vk.CommandBuffer, mode: int, M: u32, in_off, delta_off, postw, prew, res_out, x_off: u32) {
 	push := [8]u32{in_off, delta_off, postw, prew, res_out, x_off, 0, f32w(m.eps)}
 	cmd_dispatch(cb, m.ctx, mode == 1 ? bp.norm1 : bp.norm2, M, 1, 1, push[:])
@@ -137,7 +141,6 @@ norm_b :: proc(m: ^Model, cb: vk.CommandBuffer, mode: int, M: u32, in_off, delta
 
 // Record the forward pass for `n` tokens (positions m.pos ..). Returns index of the residual buffer holding the
 // last materialised residual (the final post-ffn delta is still pending in act.ffn_out).
-@(private = "file")
 record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 	c := m.ctx
 	a := &m.act
@@ -271,22 +274,17 @@ model_verify :: proc(m: ^Model, toks: []i32, argmax: []i32) {
 	m.verify = false
 	E := m.tok_embd
 	norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[23].post_ffn_norm, m.output_norm, a.res[1 - cur], a.xb * 2)
-	push := [12]u32{n, E.N, E.K, a.xb * 2, E.K, a.logits, N_VOCAB, E.ql_off, E.d_off, E.qh_off, E.sc_off, 0}
-	cmd_dispatch(cb, c, bp.mm6, (E.N + GEMM_BN - 1) / GEMM_BN, 1, 1, push[:])
+	push := [12]u32{E.K, E.N, E.ql_off, E.qh_off, E.sc_off, E.d_off, a.xb * 2, a.cand, 0, n, 0, 0}
+	cmd_dispatch(cb, c, bp.lmh[n], LMH_WG, 1, 1, push[:])
 	cmd_barrier(cb)
-	region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.logits * 4), dstOffset = 0, size = vk.DeviceSize(n) * N_VOCAB * 4}
-	vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
-	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
-	vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+	pa := [4]u32{a.cand, LMH_WG, n, 0}
+	cmd_dispatch(cb, c, bp.argmax, n, 1, 1, pa[:])
+	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.SHADER_WRITE}, dstAccessMask = {.HOST_READ}}
+	vk.CmdPipelineBarrier(cb, {.COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
 	cmd_end(cb)
 	submit_wait(c, cb)
-	lg := ([^]f32)(m.io.mapped)
-	for r in 0 ..< int(n) {
-		row := lg[r * N_VOCAB:][:N_VOCAB]
-		best := 0
-		for v, i in row do if v > row[best] do best = i
-		argmax[r] = i32(best)
-	}
+	res := ([^]i32)(m.io.mapped)
+	for r in 0 ..< int(n) do argmax[r] = res[r]
 }
 
 // Keep the first n_keep verified tokens: conv states roll to the history entry of token n_keep-1.

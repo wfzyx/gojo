@@ -1,0 +1,87 @@
+#version 450
+// Multi-token LM head with fused argmax (chunk verification): for each of T token rows of x (f16 [T, 2048]),
+// scores every vocab row of the Q6_K embedding (repacked SoA) once per weight read, and reduces the argmax.
+// Persistent grid: each workgroup writes its (max, index) candidates per token; argmax_final reduces them.
+// Lane L owns 64 fixed x positions (as in matvec_q6k); x is staged in shared memory, lane-major (no conflicts).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint T = 8;
+layout(constant_id = 1) const uint RPW = 2;
+
+layout(push_constant) uniform PC {
+    uint K, N, ql_off, qh_off;   // K must be 2048
+    uint sc_off, d_off, x_off, cand_off;   // x_off in halves; cand_off: f32 units, [nwg][T][2] (value, index bits)
+    uint logits_off, M, pad0, pad1;        // logits_off != 0: also store f32 logits [t][N]
+} pc;
+
+shared uvec4 xs[T * 8 * 32];   // [t][j (q*2+w)][lane]
+shared float red_v[8][T];
+shared uint red_i[8][T];
+
+float sbyte(uint w, uint i) { return float(bitfieldExtract(int(w), int(i * 8), 8)); }
+vec4 nib_lo(uint v) { return vec4(v & 0xFu, (v >> 8) & 0xFu, (v >> 16) & 0xFu, (v >> 24) & 0xFu); }
+vec4 nib_hi(uint v) { return vec4((v >> 4) & 0xFu, (v >> 12) & 0xFu, (v >> 20) & 0xFu, v >> 28); }
+vec4 two(uint v, uint s) { return vec4((v >> s) & 3u, (v >> (s + 8)) & 3u, (v >> (s + 16)) & 3u, (v >> (s + 24)) & 3u); }
+uint lane_base(uint l) { const uint h = l >> 1; return (h >> 1) * 256 + (h & 1u) * 128 + (l & 1u) * 16; }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    for (uint e = gl_LocalInvocationID.x; e < T * 8 * 32; e += 256) {
+        const uint t = e / 256, j = (e / 32) & 7u, l = e & 31u;
+        const uint k = lane_base(l) + (j >> 1) * 32 + (j & 1u) * 8;
+        xs[e] = t < pc.M ? act_u4[(pc.x_off + t * 2048 + k) / 8] : uvec4(0);
+    }
+    barrier();
+    const uint h = lane >> 1, l0 = (lane & 1) * 16, sb = h >> 1, hh = h & 1, is = lane & 1;
+    float best_v[T]; uint best_i[T];
+    [[unroll]] for (uint t = 0; t < T; t++) { best_v[t] = -3.0e38; best_i[t] = 0xFFFFFFFFu; }
+    const uint stride = gl_NumWorkGroups.x * 8 * RPW;
+    for (uint row0 = (gl_WorkGroupID.x * 8 + warp) * RPW; row0 < pc.N; row0 += stride) {
+        float acc[RPW][T];
+        [[unroll]] for (uint r = 0; r < RPW; r++) {
+            const uint row = min(row0 + r, pc.N - 1);
+            const uvec4 A = w_u4[(pc.ql_off + row * (pc.K / 8)) / 4 + (sb * 128 + hh * 64 + l0) / 16];
+            const uvec4 B = w_u4[(pc.ql_off + row * (pc.K / 8)) / 4 + (sb * 128 + hh * 64 + 32 + l0) / 16];
+            const uvec4 H = w_u4[(pc.qh_off + row * (pc.K / 16)) / 4 + (sb * 64 + hh * 32 + l0) / 16];
+            const uvec2 S = w_u2[(pc.sc_off + row * (pc.K / 64)) / 2 + sb * 2 + hh];
+            const float d = float(w_f16[pc.d_off + row * (pc.K / 256) + sb]);
+            vec4 wv[16];
+            [[unroll]] for (uint w = 0; w < 4; w++) {
+                wv[w]      = nib_lo(A[w]) + two(H[w], 0) * 16.0 - 32.0;
+                wv[4 + w]  = nib_lo(B[w]) + two(H[w], 2) * 16.0 - 32.0;
+                wv[8 + w]  = nib_hi(A[w]) + two(H[w], 4) * 16.0 - 32.0;
+                wv[12 + w] = nib_hi(B[w]) + two(H[w], 6) * 16.0 - 32.0;
+            }
+            const vec4 sc = d * vec4(sbyte(S.x, is), sbyte(S.x, is + 2), sbyte(S.y, is), sbyte(S.y, is + 2));
+            [[unroll]] for (uint t = 0; t < T; t++) {
+                float s[4];
+                [[unroll]] for (uint q = 0; q < 4; q++) {
+                    const uvec4 x0 = xs[(t * 8 + q * 2) * 32 + lane], x1 = xs[(t * 8 + q * 2 + 1) * 32 + lane];
+                    s[q] = dot(wv[q * 4 + 0], vec4(unpackFloat2x16(x0.x), unpackFloat2x16(x0.y)))
+                         + dot(wv[q * 4 + 1], vec4(unpackFloat2x16(x0.z), unpackFloat2x16(x0.w)))
+                         + dot(wv[q * 4 + 2], vec4(unpackFloat2x16(x1.x), unpackFloat2x16(x1.y)))
+                         + dot(wv[q * 4 + 3], vec4(unpackFloat2x16(x1.z), unpackFloat2x16(x1.w)));
+                }
+                acc[r][t] = sc.x * s[0] + sc.y * s[1] + sc.z * s[2] + sc.w * s[3];
+            }
+        }
+        [[unroll]] for (uint r = 0; r < RPW; r++) {
+            const uint row = row0 + r;
+            [[unroll]] for (uint t = 0; t < T; t++) {
+                const float v = subgroupAdd(acc[r][t]);
+                if (row < pc.N && (v > best_v[t] || (v == best_v[t] && row < best_i[t]))) { best_v[t] = v; best_i[t] = row; }
+                if (pc.logits_off != 0 && lane == 0 && row < pc.N && t < pc.M) act[pc.logits_off + t * pc.N + row] = v;
+            }
+        }
+    }
+    // values are subgroup-uniform: lane 0 of each warp holds the warp's best per token
+    if (lane == 0) [[unroll]] for (uint t = 0; t < T; t++) { red_v[warp][t] = best_v[t]; red_i[warp][t] = best_i[t]; }
+    barrier();
+    if (gl_LocalInvocationID.x < T) {
+        const uint t = gl_LocalInvocationID.x;
+        float bv = red_v[0][t]; uint bi = red_i[0][t];
+        for (uint w = 1; w < 8; w++) if (red_v[w][t] > bv || (red_v[w][t] == bv && red_i[w][t] < bi)) { bv = red_v[w][t]; bi = red_i[w][t]; }
+        act[pc.cand_off + (gl_WorkGroupID.x * T + t) * 2] = bv;
+        act[pc.cand_off + (gl_WorkGroupID.x * T + t) * 2 + 1] = uintBitsToFloat(bi);
+    }
+}
