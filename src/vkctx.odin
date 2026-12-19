@@ -438,6 +438,7 @@ cmd_dispatch :: proc(cb: vk.CommandBuffer, ctx: ^VkCtx, p: Pipeline, gx, gy, gz:
 	vk.CmdDispatch(cb, gx, gy, gz)
 }
 
+SPIN_WAIT := true
 submit_wait :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer) {
 	cbv := cb
 	si := vk.SubmitInfo {
@@ -446,7 +447,10 @@ submit_wait :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer) {
 		pCommandBuffers    = &cbv,
 	}
 	check(vk.QueueSubmit(ctx.queue, 1, &si, ctx.fence))
-	check(vk.WaitForFences(ctx.device, 1, &ctx.fence, true, max(u64)))
+	if SPIN_WAIT {
+		// busy-poll: decode cycles are a few ms, and a blocking wait adds the OS wake-up latency to every one
+		for vk.GetFenceStatus(ctx.device, ctx.fence) == .NOT_READY {}
+	} else do check(vk.WaitForFences(ctx.device, 1, &ctx.fence, true, max(u64)))
 	check(vk.ResetFences(ctx.device, 1, &ctx.fence))
 }
 

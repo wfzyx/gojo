@@ -71,6 +71,7 @@ sidecar_pack :: proc(m: ^Model, p: ^Packer, dry: bool) {
 	T :: proc(sc: ^Sidecar, name: string) -> int {return sc.base + sc.tensors[name][0]}
 	cfg: [32]u32
 	cfg[0], cfg[1], cfg[2], cfg[3], cfg[4] = sc.d, sc.ff, N_EMBD, sc.vocab, sc.win
+	if g := os.get_env("GOJO_DRAFTV", context.temp_allocator); g != "" do cfg[3] = u32(atoi(g)) // timing experiments only
 	mats := [7]string{"fc", "qkv", "o", "gu", "down", "out", "head"}
 	for name, i in mats {
 		cfg[5 + 2 * i] = u32(T(sc, fmt.tprintf("%s.qs", name)) / 16)
@@ -141,6 +142,8 @@ record_commit :: proc(m: ^Model, cb: vk.CommandBuffer) {
 }
 
 // one spec-decode cycle, recorded once: commit previous chunk -> draft C tokens -> verify C+1 tokens
+CYCLE_TS := false // GOJO_CYCLETS=C: timestamp the draft dispatch of the C-step cycle
+CYCLE_TS_C: u32 = 1
 record_cycle :: proc(m: ^Model, cb: vk.CommandBuffer, C: u32, with_draft := true) {
 	sc := m.sc
 	c := m.ctx
@@ -153,9 +156,15 @@ record_cycle :: proc(m: ^Model, cb: vk.CommandBuffer, C: u32, with_draft := true
 	}
 	vk.CmdFillBuffer(cb, m.acts.buf, vk.DeviceSize(sc.sync) * 4, 256, 0)
 	cmd_barrier(cb)
+	ts := CYCLE_TS && C == CYCLE_TS_C
+	if ts {
+		vk.CmdResetQueryPool(cb, c.query_pool, 0, 2)
+		vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, c.query_pool, 0)
+	}
 	push := [16]u32{sc.cfg_off, sc.dx0, sc.t1, sc.t2, sc.dqkv, sc.dh, sc.dout, sc.cand, sc.ring, sc.sync, m.act.xb * 2, C, m.sc_gstart, 0, 0, 0}
 	cmd_dispatch(cb, c, sc.draft_p, DRAFT_WG, 1, 1, push[:])
 	cmd_barrier(cb)
+	if ts do vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, c.query_pool, 1)
 	record_verify(m, cb, C + 1)
 	cmd_end(cb)
 }
@@ -193,15 +202,15 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 	m.sc.n_lookup, m.sc.n_draft, m.sc.n_single, m.sc.acc_draft, m.sc.acc_lookup = 0, 0, 0, 0, 0
 	t_dec := time.tick_now()
 	// cycle kinds: 1..C draft-and-verify with that draft length, LOOKUP (context n-gram drafts, length C), SINGLE.
-	// Each kind's throughput is measured as it runs (exponential averages of tokens and seconds); the best kind is
-	// used, and every 16 cycles the least recently used kind is probed so the estimates stay current.
+	// Policy: per-position draft acceptance a_k (decayed counts) and measured cycle time per kind give the expected
+	// throughput of each draft length, (1 + sum_k a_1..a_k) / time(C); the best of that, single steps and (when the
+	// context offers a match) lookup is used. Every 32 cycles a full-length draft refreshes the deeper a_k.
 	LOOKUP :: 0
 	SINGLE :: MMV_T
-	ema_tok, ema_sec: [MMV_T + 1]f64
-	last_used: [MMV_T + 1]int
-	for k in 1 ..= int(C) {ema_tok[k] = f64(k + 1); ema_sec[k] = 0.004}
-	ema_tok[LOOKUP], ema_sec[LOOKUP] = f64(C + 1), 0.004
-	ema_tok[SINGLE], ema_sec[SINGLE] = 1, 0.004
+	t_kind: [MMV_T + 1]f64
+	for k in 0 ..= SINGLE do t_kind[k] = 0.0038 + 0.0004 * f64(k == SINGLE ? 0 : k)
+	acc_n, acc_d: [MMV_T + 1]f64
+	lk_tok, lk_sec := f64(C + 1), 0.004
 	for len(out) < G {
 		// prompt-lookup: the most recent earlier occurrence of the last 3 tokens proposes the next C tokens
 		lk := false
@@ -218,17 +227,17 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 		}
 		kind := lk ? LOOKUP : int(C)
 		if m.sc.adaptive {
-			best := -1.0
-			for k in 0 ..= SINGLE {
-				ok := k == SINGLE || (k >= 1 && k <= int(C)) || (k == LOOKUP && lk)
-				if ok && ema_tok[k] / ema_sec[k] > best {best = ema_tok[k] / ema_sec[k]; kind = k}
+			best := 1.0 / t_kind[SINGLE]
+			kind = SINGLE
+			expect, run := 1.0, 1.0
+			for k in 1 ..= int(C) {
+				run *= (acc_n[k] + 1) / (acc_d[k] + 2)
+				expect += run
+				if expect / t_kind[k] > best {best = expect / t_kind[k]; kind = k}
 			}
-			if cycles % 16 == 15 {
-				oldest := cycles + 1
-				for k in 1 ..= SINGLE do if (k == SINGLE || k <= int(C)) && last_used[k] < oldest {oldest = last_used[k]; kind = k}
-			}
+			if lk && lk_tok / lk_sec > best do kind = LOOKUP
+			if cycles % 32 == 31 do kind = int(C)
 		}
-		last_used[kind] = cycles
 		Cc: u32 = kind == SINGLE ? 0 : (kind == LOOKUP ? C : u32(kind))
 		if kind == LOOKUP do for i in 0 ..< int(C) do (cast(^i32)&p[20 + 4 * i])^ = lookup[i]
 		(cast(^u32)&p[0])^ = m.pos
@@ -247,10 +256,19 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 		res := ([^]i32)(m.io.mapped)[:Cc + 1]
 		n: u32 = 0
 		for n < Cc && drafts[n] == res[n] do n += 1
-		if kind == LOOKUP do m.sc.acc_lookup += int(n)
-		else if kind != SINGLE do m.sc.acc_draft += int(n)
-		ema_tok[kind] = 0.9 * ema_tok[kind] + 0.1 * f64(n + 1)
-		ema_sec[kind] = 0.9 * ema_sec[kind] + 0.1 * dt
+		if kind == LOOKUP {
+			m.sc.acc_lookup += int(n)
+			lk_tok = 0.9 * lk_tok + 0.1 * f64(n + 1)
+			lk_sec = 0.9 * lk_sec + 0.1 * dt
+		} else {
+			t_kind[kind] = 0.9 * t_kind[kind] + 0.1 * dt
+			if kind != SINGLE {
+				m.sc.acc_draft += int(n)
+				for k in 1 ..= int(C) {acc_n[k] *= 0.98; acc_d[k] *= 0.98}
+				for k in 1 ..= min(int(n) + 1, int(Cc)) do acc_d[k] += 1
+				for k in 1 ..= int(n) do acc_n[k] += 1
+			}
+		}
 		for i in 0 ..< n do append(&out, drafts[i])
 		append(&out, res[n])
 		for i in 0 ..< n do append(&ctx_toks, drafts[i])
@@ -259,6 +277,16 @@ spec_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32) -> (out: [dynami
 		keep_row = n
 		m.pos += n + 1
 		cycles += 1
+	}
+	if CYCLE_TS {
+		tsv: [2]u64
+		vk.GetQueryPoolResults(m.ctx.device, m.ctx.query_pool, 0, 2, 16, &tsv[0], 8, {._64, .WAIT})
+		fmt.eprintfln("draft kernel (C=%d, last cycle of that length): %.3f ms", CYCLE_TS_C, f64(tsv[1] - tsv[0]) * m.ctx.timestamp_ns * 1e-6)
+	}
+	if os.get_env("GOJO_SPECSTATS", context.temp_allocator) != "" {
+		fmt.eprintf("cycle ms: single %.2f", t_kind[SINGLE] * 1e3)
+		for k in 1 ..= int(C) do fmt.eprintf(" | C=%d %.2f (a_%d %.2f)", k, t_kind[k] * 1e3, k, (acc_n[k] + 1) / (acc_d[k] + 2))
+		fmt.eprintln()
 	}
 	// the final chunk's conv states are committed at the start of the next cycle; do it now
 	(cast(^u32)&p[12])^ = keep_row

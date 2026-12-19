@@ -580,6 +580,8 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	m.sc = sc
 	sc.use_lookup = os.get_env("GOJO_NOLOOKUP", context.temp_allocator) == ""
 	sc.adaptive = os.get_env("GOJO_NOADAPT", context.temp_allocator) == ""
+	if os.get_env("GOJO_NOSPIN", context.temp_allocator) != "" do SPIN_WAIT = false
+	if g := os.get_env("GOJO_CYCLETS", context.temp_allocator); g != "" {CYCLE_TS = true; CYCLE_TS_C = u32(atoi(g))}
 	if !model_load(&m, ctx, a.model, u32(a.n_ctx > 0 ? a.n_ctx : 4096), u32(a.ubatch)) do return
 	prompt: [dynamic]i32
 	for s in strings.split(a.tokens, ",") do append(&prompt, i32(atoi(s)))

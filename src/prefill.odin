@@ -19,6 +19,7 @@ MMV_T :: 8 // max tokens per verify pass
 MMV_KC: u32 = 2048
 MMV_RPW: u32 = 2
 NO_MMV := false
+MMV_RPW_SQ: u32 = 1 // rows per warp for the small N=2048 projections (more workgroups in flight)
 SPV_MM_CM2_DV :: #load("../build/shaders/mm_cm2_dv.spv")
 USE_CM2 := true
 CM2_WHICH: u32 = 3
@@ -50,6 +51,7 @@ Batched :: struct {
 	cm2_f32, cm2_swiglu, cm2_f32_s, cm2_swiglu_s: Pipeline, // BM = 64 variant for narrow outputs
 	conv, qkrope, attn, attn2:       Pipeline,
 	mmv_f32, mmv_sw, lmh:            [MMV_T + 1]Pipeline, // indexed by token count
+	mmv_dn, mmv_sq:                  [MMV_T + 1]Pipeline, // same kernel as mmv_f32, separate names for profiling: K=7680 down, N=2048 out-projections
 	argmax:                          Pipeline,
 	mmv_tc_f32, mmv_tc_sw:           Pipeline,
 }
@@ -91,6 +93,7 @@ create_batched_pipelines :: proc(m: ^Model) {
 	if g := os.get_env("GOJO_KC", context.temp_allocator); g != "" do MMV_KC = u32(atoi(g))
 	if g := os.get_env("GOJO_MRPW", context.temp_allocator); g != "" do MMV_RPW = u32(atoi(g))
 	if os.get_env("GOJO_NOMMV", context.temp_allocator) != "" do NO_MMV = true
+	if g := os.get_env("GOJO_SQRPW", context.temp_allocator); g != "" do MMV_RPW_SQ = u32(atoi(g))
 	if os.get_env("GOJO_MMVOLD", context.temp_allocator) != "" do MMV_OLD = true
 	tcu: u32 = 4
 	if g := os.get_env("GOJO_TCU", context.temp_allocator); g != "" do tcu = u32(atoi(g))
@@ -98,6 +101,8 @@ create_batched_pipelines :: proc(m: ^Model) {
 	bp.mmv_tc_sw = pipeline_create(c, "mmv_tc_sw", SPV_MMV_TC, {1, tcu}, 32)
 	for t in u32(1) ..= MMV_T {
 		bp.mmv_f32[t] = pipeline_create(c, "mmv_f32", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
+		bp.mmv_dn[t] = pipeline_create(c, "mmv_down", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
+		bp.mmv_sq[t] = pipeline_create(c, "mmv_2048x2048", SPV_MMV_Q4, {t, 0, MMV_RPW_SQ}, 32)
 		bp.lmh[t] = pipeline_create(c, "lmh_argmax", SPV_MMV_Q6A, {t, 2}, 32)
 		bp.mmv_sw[t] = pipeline_create(c, "mmv_sw", SPV_MMV_Q4, {t, 1, max(MMV_RPW / 2, 1)}, 32)
 	}
@@ -128,7 +133,10 @@ gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logica
 		assert(W.K % kc == 0)
 		pc := [12]u32{M, n_logical, W.K, a_off, W.K, c_off, ldc, W.qs_off, W.d_off, kc, 0, 0}
 		rows_per_wg: u32 = 8 * (sw ? max(MMV_RPW / 2, 1) : MMV_RPW)
-		cmd_dispatch(cb, m.ctx, sw ? bp.mmv_sw[M] : bp.mmv_f32[M], (n_logical + rows_per_wg - 1) / rows_per_wg, 1, 1, pc[:])
+		sq := !sw && W.K <= 2048 && n_logical == 2048
+		if sq do rows_per_wg = 8 * MMV_RPW_SQ
+		pp := sw ? bp.mmv_sw[M] : (W.K > 2048 ? bp.mmv_dn[M] : (sq ? bp.mmv_sq[M] : bp.mmv_f32[M]))
+		cmd_dispatch(cb, m.ctx, pp, (n_logical + rows_per_wg - 1) / rows_per_wg, 1, 1, pc[:])
 		cmd_barrier(cb)
 		return
 	}
@@ -182,7 +190,7 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 			norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[il - 1].post_ffn_norm, L.attn_norm, a.res[nxt], a.xb * 2)
 		}
 		cur = nxt
-		if m.feat_on || m.verify {
+		if m.feat_on {
 			for fl, fi in FEAT_LAYERS do if fl == il {
 				Mr := (m.ubatch + 127) / 128 * 128
 				fc := vk.BufferCopy{srcOffset = vk.DeviceSize(a.xb) * 4, dstOffset = vk.DeviceSize(a.feat + u32(fi) * Mr * N_EMBD) * 2, size = vk.DeviceSize(n) * N_EMBD * 2}

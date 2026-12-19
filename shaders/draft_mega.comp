@@ -107,12 +107,41 @@ float dot_row(uint qs, uint dof, uint K, uint row) {
     return subgroupAdd(s);
 }
 
+// 4 rows at once (r0 + i*stride, i < 4; rows >= N are clamped and their results ignored): all loads are issued
+// before any math so a warp keeps 4 DRAM requests in flight instead of 1.
+float dq_blk(uvec4 q, uint b) {
+    float t = 0.0;
+    [[unroll]] for (uint c = 0; c < 2; c++) {
+        const uvec4 xl = xs[c * NBMAX + b], xh = xs[(c + 2) * NBMAX + b];
+        [[unroll]] for (uint w = 0; w < 2; w++) {
+            const uint v = q[c * 2 + w];
+            const vec4 lo = vec4(v & 0xFu, (v >> 8) & 0xFu, (v >> 16) & 0xFu, (v >> 24) & 0xFu) - 8.0;
+            const vec4 hi = vec4((v >> 4) & 0xFu, (v >> 12) & 0xFu, (v >> 20) & 0xFu, v >> 28) - 8.0;
+            t += dot(lo, vec4(unpackFloat2x16(xl[w * 2]), unpackFloat2x16(xl[w * 2 + 1])));
+            t += dot(hi, vec4(unpackFloat2x16(xh[w * 2]), unpackFloat2x16(xh[w * 2 + 1])));
+        }
+    }
+    return t;
+}
+vec4 dot_rows4(uint qs, uint dof, uint K, uint r0, uint stride, uint N) {
+    const uint nb = K / 32;
+    uint row[4];
+    [[unroll]] for (uint i = 0; i < 4; i++) row[i] = min(r0 + i * stride, N - 1);
+    vec4 s = vec4(0.0);
+    for (uint b = gl_SubgroupInvocationID; b < nb; b += 32) {
+        uvec4 q[4]; float d[4];
+        [[unroll]] for (uint i = 0; i < 4; i++) { q[i] = w_u4[qs + row[i] * nb + b]; d[i] = float(w_f16[dof + row[i] * nb + b]); }
+        [[unroll]] for (uint i = 0; i < 4; i++) s[i] += dq_blk(q[i], b) * d[i];
+    }
+    return vec4(subgroupAdd(s.x), subgroupAdd(s.y), subgroupAdd(s.z), subgroupAdd(s.w));
+}
+
 // rows distributed over all warps of the grid; out f32
 void matvec(uint m, uint K, uint N, uint out_off) {
     const uint nw = gl_NumWorkGroups.x * 8;
-    for (uint r = gl_WorkGroupID.x * 8 + gl_SubgroupID; r < N; r += nw) {
-        const float v = dot_row(C(5 + 2 * m), C(6 + 2 * m), K, r);
-        if (gl_SubgroupInvocationID == 0) ac[out_off + r] = v;
+    for (uint r = gl_WorkGroupID.x * 8 + gl_SubgroupID; r < N; r += 4 * nw) {
+        const vec4 v = dot_rows4(C(5 + 2 * m), C(6 + 2 * m), K, r, nw, N);
+        if (gl_SubgroupInvocationID == 0) [[unroll]] for (uint i = 0; i < 4; i++) if (r + i * nw < N) ac[out_off + r + i * nw] = v[i];
     }
 }
 
@@ -242,9 +271,9 @@ void main() {
         {
             float bv = -3.0e38; uint bi = 0;
             const uint nw = gl_NumWorkGroups.x * 8;
-            for (uint r = gl_WorkGroupID.x * 8 + warp; r < V; r += nw) {
-                const float v = dot_row(C(17), C(18), NE, r);
-                if (v > bv) { bv = v; bi = r; }
+            for (uint r = gl_WorkGroupID.x * 8 + warp; r < V; r += 4 * nw) {
+                const vec4 v = dot_rows4(C(17), C(18), NE, r, nw, V);
+                [[unroll]] for (uint i = 0; i < 4; i++) if (r + i * nw < V && v[i] > bv) { bv = v[i]; bi = r + i * nw; }
             }
             if (lane == 0) { cand_v[warp] = bv; cand_i[warp] = bi; }
             barrier();

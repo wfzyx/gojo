@@ -29,6 +29,10 @@ ap.add_argument("--steps", type=int, default=6000)
 ap.add_argument("--lr", type=float, default=6e-4)
 ap.add_argument("--eval", type=int, default=64, help="held-out records")
 ap.add_argument("--plen", default="", help="int32 prompt length per record (default: --P for all)")
+ap.add_argument("--tf", default="", help="teacher-forced conversations: int32 [len, ids...] (latents from the PyTorch LFM3)")
+ap.add_argument("--tf-every", type=int, default=2, help="every Nth training step is a teacher-forced batch")
+ap.add_argument("--tf-len", type=int, default=512)
+ap.add_argument("--tf-bs", type=int, default=8)
 ap.add_argument("--evalonly", default="", help="checkpoint to evaluate instead of training")
 ap.add_argument("--fakeq4", action="store_true", help="with --evalonly: round-trip exported weights through Q4_0")
 args = ap.parse_args()
@@ -62,6 +66,26 @@ rd = GGUFReader(args.gguf)
 te = next(t for t in rd.tensors if t.name == "token_embd.weight")
 E = torch.from_numpy(dequantize(te.data, te.tensor_type).reshape(128000, NE).astype(np.float16)).to(dev)
 Ev = E[torch.from_numpy(vocab).to(dev)].contiguous()  # [V, 2048]
+
+# teacher-forced conversations: LFM3 latents computed on the fly; targets = LFM3's greedy choice at each position
+tf_convs = []
+if args.tf:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from lfm3_torch import LFM3
+    a = np.fromfile(args.tf, dtype=np.int32); i = 0
+    while i < len(a):
+        n = int(a[i]); c = a[i + 1:i + 1 + n]; i += 1 + n
+        if n >= args.tf_len: tf_convs.append(c[:args.tf_len].astype(np.int64))
+    print(f"teacher-forced: {len(tf_convs)} conversations of >= {args.tf_len} tokens", flush=True)
+    teacher = LFM3(args.gguf, args.llama, dev)
+IM_START, IM_END, ASSIST, NL = 124899, 124900, 63514, 207
+def assistant_mask(t):  # True for tokens inside an assistant turn (content and its <|im_end|>)
+    m = np.zeros(len(t), dtype=bool); on = False
+    for j in range(len(t)):
+        if on: m[j] = True
+        if t[j] == IM_END: on = False
+        if j >= 2 and t[j] == NL and t[j - 1] == ASSIST and t[j - 2] == IM_START: on = True
+    return m
 
 def rope(x, pos):  # x [B, T, H, hd]; NEOX
     hd = x.shape[-1]; half = hd // 2
@@ -108,25 +132,36 @@ opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weigh
 sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda st: min(1, (st + 1) / 200) * 0.5 * (1 + math.cos(math.pi * min(st, args.steps) / args.steps)))
 
 ntrain = nrec - args.eval
+remap_t = torch.from_numpy(remap).to(dev)
 def batch(ids):
     H = torch.from_numpy(np.stack([latents(i) for i in ids])).to(dev)          # [B, L, 2048] f16
     Tk = torch.from_numpy(toks[ids].astype(np.int64)).to(dev)                    # [B, L]
-    return H, Tk, torch.from_numpy(plen[ids]).to(dev)
+    Pl = torch.from_numpy(plen[ids]).to(dev)
+    tgt = remap_t[Tk[:, 2:]]                                                     # token t+2, t in [0, L-2)
+    ok = torch.arange(args.L - 2, device=dev)[None, :] >= (Pl[:, None] - 2)    # target inside the generated region
+    return H, Tk, tgt, ok
 
-def run(H, Tk, Pl, unroll):
+def tf_batch(rng):
+    sel = rng.integers(0, len(tf_convs), args.tf_bs)
+    Tk = torch.from_numpy(np.stack([tf_convs[i] for i in sel])).to(dev)
+    H = teacher.forward(Tk).to(torch.float16)                                    # [B, T, 2048]
+    greedy = torch.cat([(H[b] @ E.T).argmax(-1)[None] for b in range(len(sel))])  # LFM3's choice after each position
+    tgt = remap_t[greedy[:, 1:-1]]                                               # greedy token at t+2 (given h_{t+1})
+    ok = torch.from_numpy(np.stack([assistant_mask(tf_convs[i])[2:] for i in sel])).to(dev)
+    return H, Tk, tgt, ok
+
+def run(H, Tk, tgt_tok, ok, unroll):
     # step k: position t consumes (latent estimate of h_t, token t+1) and predicts h_{t+1}, token t+2.
     L = H.shape[1]
     emb = E[Tk[:, 1:]]                         # token t+1 for t in [0, L-1)
     feat = H[:, :-1]
-    tgt_tok = torch.from_numpy(remap).to(dev)[Tk[:, 2:]]   # token t+2, t in [0, L-2)
     losses, accs = [], []
     with torch.autocast("cuda", dtype=torch.bfloat16):
         for k in range(unroll):
             pred = model(feat.float(), emb.float(), args.win)          # [B, L-1, 2048]: latent of t+1
             p = pred[:, :-1]                                           # t in [0, L-2)
             # score only positions whose target is in LFM3's generated region and inside the vocab
-            valid = tgt_tok >= 0
-            valid &= torch.arange(valid.shape[1], device=dev)[None, :] >= (Pl[:, None] - 2)
+            valid = (tgt_tok >= 0) & ok
             logits = p[valid] @ Ev.T.to(p.dtype)
             ce = F.cross_entropy(logits.float(), tgt_tok[valid])
             reg = F.smooth_l1_loss(p.float(), H[:, 1:-1].float())
@@ -178,8 +213,11 @@ for st in range(args.steps + 1):
         acc, ea = evaluate()
         print(f"step {st} eval per-step acc {[round(a, 3) for a in acc]} expected accepted/chunk {ea:.2f} ({time.time() - t0:.0f}s)", flush=True)
     if st == args.steps: break
-    ids = rng.integers(0, ntrain, args.bs)
-    losses, accs = run(*batch(ids), args.unroll)
+    if tf_convs and st % args.tf_every == args.tf_every - 1:
+        losses, accs = run(*tf_batch(rng), args.unroll)
+    else:
+        ids = rng.integers(0, ntrain, args.bs)
+        losses, accs = run(*batch(ids), args.unroll)
     loss = sum(w * l for w, l in zip([1.0, 0.9, 0.8, 0.7, 0.6, 0.5][:len(losses)], losses))
     opt.zero_grad(set_to_none=True); loss.backward()
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
