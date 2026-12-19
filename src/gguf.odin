@@ -1,0 +1,220 @@
+package gojo
+
+// Minimal GGUF v3 reader: mmaps the file, parses metadata + tensor infos.
+// Tensor data stays in the mapping and is streamed straight into device memory.
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+
+GGML_Type :: enum u32 {
+	F32  = 0,
+	F16  = 1,
+	Q4_0 = 2,
+	Q4_1 = 3,
+	Q5_0 = 6,
+	Q5_1 = 7,
+	Q8_0 = 8,
+	Q8_1 = 9,
+	Q2_K = 10,
+	Q3_K = 11,
+	Q4_K = 12,
+	Q5_K = 13,
+	Q6_K = 14,
+	Q8_K = 15,
+	BF16 = 30,
+}
+
+ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
+	#partial switch t {
+	case .F32:  return 1, 4
+	case .F16:  return 1, 2
+	case .BF16: return 1, 2
+	case .Q4_0: return 32, 18
+	case .Q4_1: return 32, 20
+	case .Q5_0: return 32, 22
+	case .Q5_1: return 32, 24
+	case .Q8_0: return 32, 34
+	case .Q4_K: return 256, 144
+	case .Q5_K: return 256, 176
+	case .Q6_K: return 256, 210
+	}
+	fmt.panicf("unsupported ggml type %v", t)
+}
+
+GGUF_Value_Type :: enum u32 {
+	U8 = 0, I8 = 1, U16 = 2, I16 = 3, U32 = 4, I32 = 5, F32 = 6, BOOL = 7,
+	STRING = 8, ARRAY = 9, U64 = 10, I64 = 11, F64 = 12,
+}
+
+GGUF_Value :: union {
+	u64,
+	i64,
+	f64,
+	bool,
+	string,
+	[]GGUF_Value,
+}
+
+GGUF_Tensor :: struct {
+	name:   string,
+	dims:   [4]u64, // ne0 is the contiguous (row) dimension
+	n_dims: u32,
+	type:   GGML_Type,
+	offset: u64, // relative to data section
+	data:   []u8,
+}
+
+GGUF_File :: struct {
+	mapping:   []u8,
+	kv:        map[string]GGUF_Value,
+	tensors:   map[string]GGUF_Tensor,
+	alignment: u64,
+}
+
+@(private = "file")
+Reader :: struct {
+	buf: []u8,
+	pos: int,
+}
+
+@(private = "file")
+rd :: proc(r: ^Reader, $T: typeid) -> T {
+	v := (cast(^T)&r.buf[r.pos])^
+	r.pos += size_of(T)
+	return v
+}
+
+@(private = "file")
+rd_str :: proc(r: ^Reader) -> string {
+	n := int(rd(r, u64))
+	s := string(r.buf[r.pos:r.pos + n])
+	r.pos += n
+	return s
+}
+
+@(private = "file")
+rd_val :: proc(r: ^Reader, t: GGUF_Value_Type, keep_arrays: bool) -> GGUF_Value {
+	switch t {
+	case .U8:     return u64(rd(r, u8))
+	case .I8:     return i64(rd(r, i8))
+	case .U16:    return u64(rd(r, u16))
+	case .I16:    return i64(rd(r, i16))
+	case .U32:    return u64(rd(r, u32))
+	case .I32:    return i64(rd(r, i32))
+	case .U64:    return rd(r, u64)
+	case .I64:    return rd(r, i64)
+	case .F32:    return f64(rd(r, f32))
+	case .F64:    return rd(r, f64)
+	case .BOOL:   return rd(r, u8) != 0
+	case .STRING: return rd_str(r)
+	case .ARRAY:
+		at := GGUF_Value_Type(rd(r, u32))
+		n := int(rd(r, u64))
+		arr := make([]GGUF_Value, n)
+		for i in 0 ..< n do arr[i] = rd_val(r, at, keep_arrays)
+		return arr
+	}
+	panic("bad gguf value type")
+}
+
+gguf_open :: proc(path: string) -> (g: GGUF_File, ok: bool) {
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	fd := posix.open(cpath, {})
+	if fd < 0 {
+		fmt.eprintln("cannot open", path)
+		return
+	}
+	defer posix.close(fd)
+	st: posix.stat_t
+	posix.fstat(fd, &st)
+	size := int(st.st_size)
+	p := posix.mmap(nil, uint(size), {.READ}, {.PRIVATE}, fd, 0)
+	if p == posix.MAP_FAILED {
+		fmt.eprintln("mmap failed")
+		return
+	}
+	g.mapping = ([^]u8)(p)[:size]
+	r := Reader{buf = g.mapping}
+	magic := rd(&r, u32)
+	if magic != 0x46554747 {
+		fmt.eprintln("not a gguf file")
+		return
+	}
+	version := rd(&r, u32)
+	assert(version == 3)
+	n_tensors := int(rd(&r, u64))
+	n_kv := int(rd(&r, u64))
+	g.alignment = 32
+	for _ in 0 ..< n_kv {
+		k := rd_str(&r)
+		t := GGUF_Value_Type(rd(&r, u32))
+		g.kv[k] = rd_val(&r, t, true)
+	}
+	if a, has := g.kv["general.alignment"]; has do g.alignment = a.(u64)
+	infos := make([]GGUF_Tensor, n_tensors)
+	for i in 0 ..< n_tensors {
+		ti := &infos[i]
+		ti.name = rd_str(&r)
+		ti.n_dims = rd(&r, u32)
+		ti.dims = {1, 1, 1, 1}
+		for d in 0 ..< ti.n_dims do ti.dims[d] = rd(&r, u64)
+		ti.type = GGML_Type(rd(&r, u32))
+		ti.offset = rd(&r, u64)
+	}
+	data_start := (u64(r.pos) + g.alignment - 1) / g.alignment * g.alignment
+	for &ti in infos {
+		n := ti.dims[0] * ti.dims[1] * ti.dims[2] * ti.dims[3]
+		be, bb := ggml_block_size(ti.type)
+		nbytes := n / u64(be) * u64(bb)
+		start := data_start + ti.offset
+		ti.data = g.mapping[start:start + nbytes]
+		g.tensors[ti.name] = ti
+	}
+	delete(infos)
+	ok = true
+	return
+}
+
+gguf_close :: proc(g: ^GGUF_File) {
+	posix.munmap(raw_data(g.mapping), uint(len(g.mapping)))
+}
+
+gguf_u :: proc(g: ^GGUF_File, key: string) -> u64 {
+	v, ok := g.kv[key]
+	if !ok do fmt.panicf("missing gguf key %s", key)
+	#partial switch x in v {
+	case u64: return x
+	case i64: return u64(x)
+	}
+	fmt.panicf("gguf key %s not integer", key)
+}
+
+gguf_f :: proc(g: ^GGUF_File, key: string) -> f64 {
+	v, ok := g.kv[key]
+	if !ok do fmt.panicf("missing gguf key %s", key)
+	return v.(f64)
+}
+
+gguf_arr :: proc(g: ^GGUF_File, key: string) -> []GGUF_Value {
+	v, ok := g.kv[key]
+	if !ok do fmt.panicf("missing gguf key %s", key)
+	return v.([]GGUF_Value)
+}
+
+gguf_tensor :: proc(g: ^GGUF_File, name: string) -> ^GGUF_Tensor {
+	t, ok := &g.tensors[name]
+	if !ok do fmt.panicf("missing tensor %s", name)
+	return t
+}
+
+_ :: os
+
+gv_int :: proc(v: GGUF_Value) -> i64 {
+	#partial switch x in v {
+	case u64: return i64(x)
+	case i64: return x
+	}
+	panic("gguf value is not an integer")
+}

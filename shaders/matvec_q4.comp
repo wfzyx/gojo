@@ -1,0 +1,70 @@
+#version 450
+// y = W x for Q4_0 W (repacked: qs words row-major, f16 scales separate), single token.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint PRO = 0;   // see prologue.glsl
+layout(constant_id = 1) const uint EPI = 0;   // 0 store, 1 swiglu([gate;up]), 2 shortconv([b;c;x]), 3 add-to-out
+layout(constant_id = 2) const uint KMAX = 2048;
+layout(constant_id = 3) const uint RPW = 2;   // logical rows per subgroup
+
+layout(push_constant) uniform PC {
+    uint K, N, qs_off, d_off;
+    uint in_off, delta_off, postw_off, prew_off;
+    uint res_out_off, out_off, convw_off, state_off;
+    uint pad0, pad1, pad2; float eps;
+} pc;
+
+#include "prologue.glsl"
+
+const uint NDOT = EPI == 1 ? 2 : (EPI == 2 ? 3 : 1);
+
+void main() {
+    prologue(pc.K, pc.in_off, pc.delta_off, pc.postw_off, pc.prew_off, pc.res_out_off, pc.eps);
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * RPW;
+    if (row0 >= pc.N) return;
+    const uint wpr = pc.K / 8;   // u32 words per row
+    const uint nb = pc.K / 32;
+    float acc[RPW][NDOT];
+    [[unroll]] for (uint r = 0; r < RPW; r++) [[unroll]] for (uint j = 0; j < NDOT; j++) acc[r][j] = 0.0;
+
+    for (uint it = lane; it < wpr; it += 32) {
+        const uint b = it >> 2, w = it & 3;
+        const vec4 xl = xs[b * 8 + w];
+        const vec4 xh = xs[b * 8 + 4 + w];
+        [[unroll]] for (uint r = 0; r < RPW; r++) {
+            [[unroll]] for (uint j = 0; j < NDOT; j++) {
+                const uint row = min(row0 + r, pc.N - 1) + j * pc.N;
+                const uint q = w_u32[pc.qs_off * 4 + row * wpr + it];
+                const float d = float(w_f16[pc.d_off + row * nb + b]);
+                const vec4 lo = vec4(q & 0xFu, (q >> 8) & 0xFu, (q >> 16) & 0xFu, (q >> 24) & 0xFu) - 8.0;
+                const vec4 hi = vec4((q >> 4) & 0xFu, (q >> 12) & 0xFu, (q >> 20) & 0xFu, q >> 28) - 8.0;
+                acc[r][j] += d * (dot(lo, xl) + dot(hi, xh));
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < RPW; r++) {
+        float s[NDOT];
+        [[unroll]] for (uint j = 0; j < NDOT; j++) s[j] = subgroupAdd(acc[r][j]);
+        const uint row = row0 + r;
+        if (lane == 0 && row < pc.N) {
+            if (EPI == 0) {
+                act[pc.out_off + row] = s[0];
+            } else if (EPI == 1) {
+                act[pc.out_off + row] = silu(s[0]) * s[NDOT - 1];
+            } else if (EPI == 2) {
+                // b = s0, c = s1, x = s2 ; depthwise causal conv (L=7) over [state(6), b*x]
+                const float bx = s[0] * s[NDOT - 1];
+                const uint so = pc.state_off + row * 6;
+                float conv = bx * w_f32[pc.convw_off + row * 7 + 6];
+                float st[6];
+                [[unroll]] for (uint k = 0; k < 6; k++) { st[k] = act[so + k]; conv += st[k] * w_f32[pc.convw_off + row * 7 + k]; }
+                [[unroll]] for (uint k = 0; k < 5; k++) act[so + k] = st[k + 1];
+                act[so + 5] = bx;
+                act[pc.out_off + row] = s[NDOT > 1 ? 1 : 0] * conv;
+            } else {
+                act[pc.out_off + row] += s[0];
+            }
+        }
+    }
+}

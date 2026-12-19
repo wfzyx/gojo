@@ -1,0 +1,461 @@
+package gojo
+
+// Vulkan compute context.
+//
+// Design: a single descriptor set aliases every buffer the engine uses
+// (weights / activations / kv / params / host io); each dispatch addresses its
+// operands through push-constant offsets. This lets whole forward passes be
+// recorded once and replayed (the "static graph"): per-token state such as the
+// position lives in the params buffer, not in the command stream.
+
+import "base:runtime"
+import "core:dynlib"
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+import vk "vendor:vulkan"
+
+BIND_WEIGHTS :: 0
+BIND_ACT     :: 1
+BIND_KV      :: 2
+BIND_PARAMS  :: 3
+BIND_IO      :: 4
+NUM_BINDINGS :: 5
+
+PUSH_SIZE :: 128
+
+Buffer :: struct {
+	buf:    vk.Buffer,
+	mem:    vk.DeviceMemory,
+	size:   int,
+	mapped: [^]u8,
+}
+
+Pipeline :: struct {
+	pipe: vk.Pipeline,
+	name: string,
+}
+
+VkCtx :: struct {
+	lib:            dynlib.Library,
+	instance:       vk.Instance,
+	phys:           vk.PhysicalDevice,
+	device:         vk.Device,
+	queue:          vk.Queue,
+	qfi:            u32,
+	cmd_pool:       vk.CommandPool,
+	mem_props:      vk.PhysicalDeviceMemoryProperties,
+	props:          vk.PhysicalDeviceProperties,
+	desc_layout:    vk.DescriptorSetLayout,
+	pipe_layout:    vk.PipelineLayout,
+	desc_pool:      vk.DescriptorPool,
+	desc_set:       vk.DescriptorSet,
+	fence:          vk.Fence,
+	query_pool:     vk.QueryPool,
+	timestamp_ns:   f64,
+	subgroup_size:  u32,
+	coopmat:        bool,
+	device_name:    string,
+	allocated:      int, // bytes of device memory we allocated
+}
+
+@(private = "file")
+check :: proc(r: vk.Result, loc := #caller_location) {
+	if r != .SUCCESS do fmt.panicf("vulkan error %v at %v", r, loc)
+}
+
+vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
+	lib, ok := dynlib.load_library("libvulkan.so.1")
+	if !ok do panic("cannot load libvulkan.so.1")
+	ctx.lib = lib
+	gipa, found := dynlib.symbol_address(lib, "vkGetInstanceProcAddr")
+	if !found do panic("no vkGetInstanceProcAddr")
+	vk.load_proc_addresses_global(gipa)
+
+	app := vk.ApplicationInfo {
+		sType            = .APPLICATION_INFO,
+		pApplicationName = "gojo",
+		apiVersion       = vk.API_VERSION_1_3,
+	}
+	ici := vk.InstanceCreateInfo {
+		sType            = .INSTANCE_CREATE_INFO,
+		pApplicationInfo = &app,
+	}
+	check(vk.CreateInstance(&ici, nil, &ctx.instance))
+	vk.load_proc_addresses_instance(ctx.instance)
+
+	n: u32
+	vk.EnumeratePhysicalDevices(ctx.instance, &n, nil)
+	devs := make([]vk.PhysicalDevice, n, context.temp_allocator)
+	vk.EnumeratePhysicalDevices(ctx.instance, &n, raw_data(devs))
+	chosen := -1
+	for d, i in devs {
+		p: vk.PhysicalDeviceProperties
+		vk.GetPhysicalDeviceProperties(d, &p)
+		if want_device >= 0 {
+			if i == want_device do chosen = i
+		} else if p.deviceType == .DISCRETE_GPU && chosen < 0 {
+			chosen = i
+		}
+	}
+	if chosen < 0 do chosen = 0
+	ctx.phys = devs[chosen]
+	vk.GetPhysicalDeviceProperties(ctx.phys, &ctx.props)
+	vk.GetPhysicalDeviceMemoryProperties(ctx.phys, &ctx.mem_props)
+	ctx.device_name = strings.clone_from_cstring(cstring(&ctx.props.deviceName[0]))
+	ctx.timestamp_ns = f64(ctx.props.limits.timestampPeriod)
+
+	// queue family with compute
+	nq: u32
+	vk.GetPhysicalDeviceQueueFamilyProperties(ctx.phys, &nq, nil)
+	qf := make([]vk.QueueFamilyProperties, nq, context.temp_allocator)
+	vk.GetPhysicalDeviceQueueFamilyProperties(ctx.phys, &nq, raw_data(qf))
+	ctx.qfi = max(u32)
+	for q, i in qf {
+		if .COMPUTE in q.queueFlags && .GRAPHICS in q.queueFlags {ctx.qfi = u32(i); break}
+	}
+	if ctx.qfi == max(u32) {
+		for q, i in qf do if .COMPUTE in q.queueFlags {ctx.qfi = u32(i); break}
+	}
+
+	// extensions
+	ne: u32
+	vk.EnumerateDeviceExtensionProperties(ctx.phys, nil, &ne, nil)
+	exts := make([]vk.ExtensionProperties, ne, context.temp_allocator)
+	vk.EnumerateDeviceExtensionProperties(ctx.phys, nil, &ne, raw_data(exts))
+	has_ext :: proc(exts: []vk.ExtensionProperties, name: string) -> bool {
+		for &e in exts {
+			if string(cstring(&e.extensionName[0])) == name do return true
+		}
+		return false
+	}
+	enabled: [dynamic]cstring
+	defer delete(enabled)
+	if has_ext(exts, "VK_KHR_cooperative_matrix") {
+		append(&enabled, "VK_KHR_cooperative_matrix")
+		ctx.coopmat = true
+	}
+
+	sub := vk.PhysicalDeviceSubgroupProperties{sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES}
+	p2 := vk.PhysicalDeviceProperties2{sType = .PHYSICAL_DEVICE_PROPERTIES_2, pNext = &sub}
+	vk.GetPhysicalDeviceProperties2(ctx.phys, &p2)
+	ctx.subgroup_size = sub.subgroupSize
+
+	cm_feat := vk.PhysicalDeviceCooperativeMatrixFeaturesKHR{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, cooperativeMatrix = true}
+	f13 := vk.PhysicalDeviceVulkan13Features{sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, subgroupSizeControl = true, computeFullSubgroups = true, synchronization2 = true, maintenance4 = true}
+	if ctx.coopmat do f13.pNext = &cm_feat
+	f12 := vk.PhysicalDeviceVulkan12Features{sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, pNext = &f13, shaderFloat16 = true, shaderInt8 = true, storageBuffer8BitAccess = true, uniformAndStorageBuffer8BitAccess = true, vulkanMemoryModel = true, vulkanMemoryModelDeviceScope = true, hostQueryReset = true}
+	f11 := vk.PhysicalDeviceVulkan11Features{sType = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, pNext = &f12, storageBuffer16BitAccess = true, uniformAndStorageBuffer16BitAccess = true}
+	feats := vk.PhysicalDeviceFeatures2{sType = .PHYSICAL_DEVICE_FEATURES_2, pNext = &f11}
+	feats.features.shaderInt16 = true
+	feats.features.shaderInt64 = true
+
+	prio: f32 = 1
+	qci := vk.DeviceQueueCreateInfo {
+		sType            = .DEVICE_QUEUE_CREATE_INFO,
+		queueFamilyIndex = ctx.qfi,
+		queueCount       = 1,
+		pQueuePriorities = &prio,
+	}
+	dci := vk.DeviceCreateInfo {
+		sType                   = .DEVICE_CREATE_INFO,
+		pNext                   = &feats,
+		queueCreateInfoCount    = 1,
+		pQueueCreateInfos       = &qci,
+		enabledExtensionCount   = u32(len(enabled)),
+		ppEnabledExtensionNames = raw_data(enabled),
+	}
+	check(vk.CreateDevice(ctx.phys, &dci, nil, &ctx.device))
+	vk.load_proc_addresses_device(ctx.device)
+	vk.GetDeviceQueue(ctx.device, ctx.qfi, 0, &ctx.queue)
+
+	cpi := vk.CommandPoolCreateInfo {
+		sType            = .COMMAND_POOL_CREATE_INFO,
+		flags            = {.RESET_COMMAND_BUFFER},
+		queueFamilyIndex = ctx.qfi,
+	}
+	check(vk.CreateCommandPool(ctx.device, &cpi, nil, &ctx.cmd_pool))
+
+	fci := vk.FenceCreateInfo{sType = .FENCE_CREATE_INFO}
+	check(vk.CreateFence(ctx.device, &fci, nil, &ctx.fence))
+
+	// descriptor layout: NUM_BINDINGS storage buffers
+	binds: [NUM_BINDINGS]vk.DescriptorSetLayoutBinding
+	for i in 0 ..< NUM_BINDINGS {
+		binds[i] = {binding = u32(i), descriptorType = .STORAGE_BUFFER, descriptorCount = 1, stageFlags = {.COMPUTE}}
+	}
+	dli := vk.DescriptorSetLayoutCreateInfo {
+		sType        = .DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		bindingCount = NUM_BINDINGS,
+		pBindings    = &binds[0],
+	}
+	check(vk.CreateDescriptorSetLayout(ctx.device, &dli, nil, &ctx.desc_layout))
+	pcr := vk.PushConstantRange{stageFlags = {.COMPUTE}, size = PUSH_SIZE}
+	pli := vk.PipelineLayoutCreateInfo {
+		sType                  = .PIPELINE_LAYOUT_CREATE_INFO,
+		setLayoutCount         = 1,
+		pSetLayouts            = &ctx.desc_layout,
+		pushConstantRangeCount = 1,
+		pPushConstantRanges    = &pcr,
+	}
+	check(vk.CreatePipelineLayout(ctx.device, &pli, nil, &ctx.pipe_layout))
+	ps := vk.DescriptorPoolSize{type = .STORAGE_BUFFER, descriptorCount = NUM_BINDINGS}
+	dpi := vk.DescriptorPoolCreateInfo {
+		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
+		maxSets       = 1,
+		poolSizeCount = 1,
+		pPoolSizes    = &ps,
+	}
+	check(vk.CreateDescriptorPool(ctx.device, &dpi, nil, &ctx.desc_pool))
+	dsai := vk.DescriptorSetAllocateInfo {
+		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
+		descriptorPool     = ctx.desc_pool,
+		descriptorSetCount = 1,
+		pSetLayouts        = &ctx.desc_layout,
+	}
+	check(vk.AllocateDescriptorSets(ctx.device, &dsai, &ctx.desc_set))
+
+	qpi := vk.QueryPoolCreateInfo{sType = .QUERY_POOL_CREATE_INFO, queryType = .TIMESTAMP, queryCount = 1024}
+	check(vk.CreateQueryPool(ctx.device, &qpi, nil, &ctx.query_pool))
+}
+
+@(private = "file")
+find_mem :: proc(ctx: ^VkCtx, bits: u32, want: vk.MemoryPropertyFlags, avoid: vk.MemoryPropertyFlags = {}) -> (u32, bool) {
+	for i in 0 ..< ctx.mem_props.memoryTypeCount {
+		if bits & (1 << i) == 0 do continue
+		f := ctx.mem_props.memoryTypes[i].propertyFlags
+		if f & want == want && f & avoid == {} do return i, true
+	}
+	return 0, false
+}
+
+Mem_Kind :: enum {
+	Device,       // device local, not host visible
+	Host,         // host visible + coherent (cached if possible) for readback / upload
+	Device_Host,  // device local + host visible (ReBAR) if available, else Host
+}
+
+buffer_create :: proc(ctx: ^VkCtx, size: int, kind: Mem_Kind) -> (b: Buffer) {
+	b.size = size
+	bci := vk.BufferCreateInfo {
+		sType       = .BUFFER_CREATE_INFO,
+		size        = vk.DeviceSize(max(size, 16)),
+		usage       = {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST},
+		sharingMode = .EXCLUSIVE,
+	}
+	check(vk.CreateBuffer(ctx.device, &bci, nil, &b.buf))
+	req: vk.MemoryRequirements
+	vk.GetBufferMemoryRequirements(ctx.device, b.buf, &req)
+	idx: u32
+	ok: bool
+	switch kind {
+	case .Device:
+		idx, ok = find_mem(ctx, req.memoryTypeBits, {.DEVICE_LOCAL}, {.HOST_VISIBLE})
+		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.DEVICE_LOCAL})
+	case .Host:
+		idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED})
+		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT})
+	case .Device_Host:
+		idx, ok = find_mem(ctx, req.memoryTypeBits, {.DEVICE_LOCAL, .HOST_VISIBLE, .HOST_COHERENT})
+		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT})
+	}
+	assert(ok, "no suitable memory type")
+	mai := vk.MemoryAllocateInfo {
+		sType           = .MEMORY_ALLOCATE_INFO,
+		allocationSize  = req.size,
+		memoryTypeIndex = idx,
+	}
+	check(vk.AllocateMemory(ctx.device, &mai, nil, &b.mem))
+	check(vk.BindBufferMemory(ctx.device, b.buf, b.mem, 0))
+	if .DEVICE_LOCAL in ctx.mem_props.memoryTypes[idx].propertyFlags do ctx.allocated += int(req.size)
+	if .HOST_VISIBLE in ctx.mem_props.memoryTypes[idx].propertyFlags {
+		p: rawptr
+		check(vk.MapMemory(ctx.device, b.mem, 0, vk.DeviceSize(vk.WHOLE_SIZE), {}, &p))
+		b.mapped = ([^]u8)(p)
+	}
+	return
+}
+
+buffer_destroy :: proc(ctx: ^VkCtx, b: ^Buffer) {
+	if b.buf == 0 do return
+	vk.DestroyBuffer(ctx.device, b.buf, nil)
+	vk.FreeMemory(ctx.device, b.mem, nil)
+	b^ = {}
+}
+
+vk_bind_buffers :: proc(ctx: ^VkCtx, bufs: [NUM_BINDINGS]^Buffer) {
+	infos: [NUM_BINDINGS]vk.DescriptorBufferInfo
+	writes: [NUM_BINDINGS]vk.WriteDescriptorSet
+	for i in 0 ..< NUM_BINDINGS {
+		infos[i] = {buffer = bufs[i].buf, offset = 0, range = vk.DeviceSize(vk.WHOLE_SIZE)}
+		writes[i] = {
+			sType           = .WRITE_DESCRIPTOR_SET,
+			dstSet          = ctx.desc_set,
+			dstBinding      = u32(i),
+			descriptorCount = 1,
+			descriptorType  = .STORAGE_BUFFER,
+			pBufferInfo     = &infos[i],
+		}
+	}
+	vk.UpdateDescriptorSets(ctx.device, NUM_BINDINGS, &writes[0], 0, nil)
+}
+
+pipeline_create :: proc(ctx: ^VkCtx, name: string, spirv: []u8, spec: []u32 = nil, req_subgroup: u32 = 0) -> Pipeline {
+	smci := vk.ShaderModuleCreateInfo {
+		sType    = .SHADER_MODULE_CREATE_INFO,
+		codeSize = len(spirv),
+		pCode    = cast(^u32)raw_data(spirv),
+	}
+	sm: vk.ShaderModule
+	check(vk.CreateShaderModule(ctx.device, &smci, nil, &sm))
+	defer vk.DestroyShaderModule(ctx.device, sm, nil)
+
+	entries := make([]vk.SpecializationMapEntry, len(spec), context.temp_allocator)
+	for i in 0 ..< len(spec) do entries[i] = {constantID = u32(i), offset = u32(i * 4), size = 4}
+	si := vk.SpecializationInfo {
+		mapEntryCount = u32(len(spec)),
+		pMapEntries   = raw_data(entries),
+		dataSize      = len(spec) * 4,
+		pData         = raw_data(spec),
+	}
+	rss := vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo {
+		sType                = .PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+		requiredSubgroupSize = req_subgroup,
+	}
+	stage := vk.PipelineShaderStageCreateInfo {
+		sType               = .PIPELINE_SHADER_STAGE_CREATE_INFO,
+		stage               = {.COMPUTE},
+		module              = sm,
+		pName               = "main",
+		pSpecializationInfo = len(spec) > 0 ? &si : nil,
+	}
+	if req_subgroup != 0 {
+		stage.pNext = &rss
+		stage.flags = {.REQUIRE_FULL_SUBGROUPS}
+	}
+	cpci := vk.ComputePipelineCreateInfo {
+		sType  = .COMPUTE_PIPELINE_CREATE_INFO,
+		stage  = stage,
+		layout = ctx.pipe_layout,
+	}
+	p: vk.Pipeline
+	check(vk.CreateComputePipelines(ctx.device, 0, 1, &cpci, nil, &p))
+	return {pipe = p, name = name}
+}
+
+cmd_alloc :: proc(ctx: ^VkCtx) -> vk.CommandBuffer {
+	cbai := vk.CommandBufferAllocateInfo {
+		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+		commandPool        = ctx.cmd_pool,
+		level              = .PRIMARY,
+		commandBufferCount = 1,
+	}
+	cb: vk.CommandBuffer
+	check(vk.AllocateCommandBuffers(ctx.device, &cbai, &cb))
+	return cb
+}
+
+cmd_begin :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer, one_time: bool) {
+	vk.ResetCommandBuffer(cb, {})
+	bi := vk.CommandBufferBeginInfo {
+		sType = .COMMAND_BUFFER_BEGIN_INFO,
+		flags = one_time ? {.ONE_TIME_SUBMIT} : {},
+	}
+	check(vk.BeginCommandBuffer(cb, &bi))
+	vk.CmdBindDescriptorSets(cb, .COMPUTE, ctx.pipe_layout, 0, 1, &ctx.desc_set, 0, nil)
+}
+
+cmd_end :: proc(cb: vk.CommandBuffer) {
+	check(vk.EndCommandBuffer(cb))
+}
+
+cmd_barrier :: proc(cb: vk.CommandBuffer) {
+	mb := vk.MemoryBarrier2 {
+		sType         = .MEMORY_BARRIER_2,
+		srcStageMask  = {.COMPUTE_SHADER, .TRANSFER},
+		srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE},
+		dstStageMask  = {.COMPUTE_SHADER, .TRANSFER},
+		dstAccessMask = {.SHADER_READ, .SHADER_WRITE, .TRANSFER_READ},
+	}
+	di := vk.DependencyInfo {
+		sType              = .DEPENDENCY_INFO,
+		memoryBarrierCount = 1,
+		pMemoryBarriers    = &mb,
+	}
+	vk.CmdPipelineBarrier2(cb, &di)
+}
+
+// push constants are raw u32 words
+cmd_dispatch :: proc(cb: vk.CommandBuffer, ctx: ^VkCtx, p: Pipeline, gx, gy, gz: u32, push: []u32) {
+	assert(len(push) * 4 <= PUSH_SIZE)
+	vk.CmdBindPipeline(cb, .COMPUTE, p.pipe)
+	if len(push) > 0 do vk.CmdPushConstants(cb, ctx.pipe_layout, {.COMPUTE}, 0, u32(len(push) * 4), raw_data(push))
+	vk.CmdDispatch(cb, gx, gy, gz)
+}
+
+submit_wait :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer) {
+	cbv := cb
+	si := vk.SubmitInfo {
+		sType              = .SUBMIT_INFO,
+		commandBufferCount = 1,
+		pCommandBuffers    = &cbv,
+	}
+	check(vk.QueueSubmit(ctx.queue, 1, &si, ctx.fence))
+	check(vk.WaitForFences(ctx.device, 1, &ctx.fence, true, max(u64)))
+	check(vk.ResetFences(ctx.device, 1, &ctx.fence))
+}
+
+// Upload host bytes to a device buffer via a staging buffer (chunked).
+Uploader :: struct {
+	staging: Buffer,
+	cb:      vk.CommandBuffer,
+	used:    int,
+	pending: [dynamic]vk.BufferCopy,
+	dst:     vk.Buffer,
+}
+
+uploader_init :: proc(ctx: ^VkCtx, u: ^Uploader, size: int) {
+	u.staging = buffer_create(ctx, size, .Host)
+	u.cb = cmd_alloc(ctx)
+}
+
+uploader_flush :: proc(ctx: ^VkCtx, u: ^Uploader) {
+	if len(u.pending) == 0 do return
+	cmd_begin(ctx, u.cb, true)
+	vk.CmdCopyBuffer(u.cb, u.staging.buf, u.dst, u32(len(u.pending)), raw_data(u.pending))
+	cmd_end(u.cb)
+	submit_wait(ctx, u.cb)
+	clear(&u.pending)
+	u.used = 0
+}
+
+// returns a host pointer of `size` bytes that will land at dst+dst_off on next flush
+uploader_alloc :: proc(ctx: ^VkCtx, u: ^Uploader, dst: ^Buffer, dst_off: int, size: int) -> []u8 {
+	assert(size <= u.staging.size)
+	if u.dst != dst.buf || u.used + size > u.staging.size {
+		uploader_flush(ctx, u)
+		u.dst = dst.buf
+	}
+	off := u.used
+	u.used += (size + 15) &~ 15
+	append(&u.pending, vk.BufferCopy{srcOffset = vk.DeviceSize(off), dstOffset = vk.DeviceSize(dst_off), size = vk.DeviceSize(size)})
+	return u.staging.mapped[off:off + size]
+}
+
+// Make sure the next allocations totalling `size` bytes (for `dst`) are served without an intermediate flush.
+uploader_reserve :: proc(ctx: ^VkCtx, u: ^Uploader, dst: ^Buffer, size: int) {
+	if u.dst != dst.buf || u.used + size + 64 > u.staging.size {
+		uploader_flush(ctx, u)
+		u.dst = dst.buf
+	}
+}
+
+uploader_destroy :: proc(ctx: ^VkCtx, u: ^Uploader) {
+	uploader_flush(ctx, u)
+	buffer_destroy(ctx, &u.staging)
+	vk.FreeCommandBuffers(ctx.device, ctx.cmd_pool, 1, &u.cb)
+	delete(u.pending)
+}
+
+_ :: mem
+_ :: runtime
