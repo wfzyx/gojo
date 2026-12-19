@@ -1,0 +1,92 @@
+#version 450
+// NV_cooperative_matrix2 GEMM (workgroup-scope tensor-core tiles, driver-staged loads).
+//   D^T tile [BM weight rows x BN tokens] = W[rows, K] (Q4_0 repacked, decoded on load) x X^T[K, tokens] (f16)
+// fp16 accumulation within UNROLL K, promoted into fp32. EPI 0: store f32 C[token, n]; EPI 1: swiglu -> f16 H[token, n]
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_NV_cooperative_matrix2 : enable
+#extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint NT = 256;
+layout(constant_id = 1) const uint BM = 128;
+layout(constant_id = 2) const uint BN = 128;
+layout(constant_id = 3) const uint BK = 32;
+layout(constant_id = 4) const uint EPI = 0;
+layout(constant_id = 5) const uint UNROLL = 8;   // k-steps per fp16 accumulation run
+
+struct BlkQ4 { uint qs[4]; };
+layout(binding = 0, std430) readonly buffer WQ { BlkQ4 wq[]; };
+layout(binding = 0, std430) readonly buffer WF16 { float16_t w_f16[]; };
+layout(binding = 1, std430) buffer AH { float16_t act_h[]; };
+layout(binding = 1, std430) buffer AF { float act[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer decodeBufQ4 { BlkQ4 block; };
+
+layout(push_constant) uniform PC {
+    uint N, M, K, qs_off;      // N = logical weight rows (gate rows for swiglu), qs_off in 16-byte block units
+    uint d_off, b_off, ldb, c_off;
+    uint ldc, nrows_total, pad0, pad1;
+} pc;
+
+float16_t decodeQ4(const in decodeBufQ4 bl, const in uint blockCoords[2], const in uint coordInBlock[2]) {
+    const float16_t d = w_f16[pc.d_off + blockCoords[0] * (pc.K / 32) + blockCoords[1]];
+    const uint idx = coordInBlock[1];
+    const uint w = bl.block.qs[(idx & 15u) >> 2];
+    const uint q = (w >> (((idx & 3u) << 3) + ((idx >> 4) << 2))) & 0xFu;
+    return (float16_t(q) - float16_t(8.0)) * d;
+}
+
+#define CA  coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA>
+#define CB  coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB>
+#define C16 coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>
+#define C32 coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>
+
+float silu(float x) { return x / (1.0 + exp(-x)); }
+
+void main() {
+    const uint row0 = gl_WorkGroupID.x * BM;   // weight rows
+    const uint tok0 = gl_WorkGroupID.y * BN;   // tokens
+    tensorLayoutNV<2> LA = createTensorLayoutNV(2);
+    LA = setTensorLayoutBlockSizeNV(LA, 1, 32);
+    LA = setTensorLayoutDimensionNV(LA, pc.nrows_total, pc.K);
+    LA = setTensorLayoutStrideNV(LA, pc.K / 32, 1);
+    tensorLayoutNV<2> LB = createTensorLayoutNV(2);
+    LB = setTensorLayoutDimensionNV(LB, pc.M, pc.K);
+    LB = setTensorLayoutStrideNV(LB, pc.ldb & ~7u, 1);
+    tensorViewNV<2, false, 1, 0> TV = createTensorViewNV(2, false, 1, 0);
+
+    C32 acc = C32(0.0);
+    C32 acc_u = C32(0.0);
+    const uint nk = pc.K / BK;
+    for (uint k0 = 0; k0 < nk; k0 += UNROLL) {
+        C16 s = C16(0.0);
+        C16 su = C16(0.0);
+        const uint kend = min(k0 + UNROLL, nk);
+        for (uint kt = k0; kt < kend; kt++) {
+            CA a; CB b;
+            coopMatLoadTensorNV(b, act_h, pc.b_off & ~7u, sliceTensorLayoutNV(LB, tok0, BN, kt * BK, BK), TV);
+            coopMatLoadTensorNV(a, wq, pc.qs_off, sliceTensorLayoutNV(LA, row0, BM, kt * BK, BK), decodeQ4);
+            s = coopMatMulAdd(a, b, s);
+            if (EPI == 1) {
+                CA au;
+                coopMatLoadTensorNV(au, wq, pc.qs_off, sliceTensorLayoutNV(LA, pc.N + row0, BM, kt * BK, BK), decodeQ4);
+                su = coopMatMulAdd(au, b, su);
+            }
+        }
+        acc += C32(s);
+        if (EPI == 1) acc_u += C32(su);
+    }
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> LD = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    LD = setTensorLayoutDimensionNV(LD, pc.M, pc.N);
+    LD = setTensorLayoutStrideNV(LD, pc.ldc & ~3u, 1);
+    if (EPI == 0) {
+        coopMatStoreTensorNV(acc, act, pc.c_off, sliceTensorLayoutNV(LD, tok0, BN, row0, BM), TV);
+    } else {
+        for (int i = 0; i < acc.length(); i++) acc[i] = silu(acc[i]) * acc_u[i];
+        coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> h = coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(acc);
+        coopMatStoreTensorNV(h, act_h, pc.c_off, sliceTensorLayoutNV(LD, tok0, BN, row0, BM), TV);
+    }
+}

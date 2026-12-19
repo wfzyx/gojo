@@ -2,10 +2,19 @@ package gojo
 
 // Batched (prefill) forward pass: tensor-core GEMMs over ubatches of tokens.
 
+import "core:os"
 import vk "vendor:vulkan"
 
 SPV_RMSNORM_B :: #load("../build/shaders/rmsnorm_b.spv")
 SPV_MM_Q :: #load("../build/shaders/mm_q.spv")
+SPV_MM_CM2 :: #load("../build/shaders/mm_cm2.spv")
+USE_CM2 := true
+CM2_WHICH: u32 = 3
+CM2_BM: u32 = 128
+CM2_BN: u32 = 128
+CM2_NT: u32 = 256
+CM2_UNROLL: u32 = 8
+
 SPV_CONV_B :: #load("../build/shaders/conv_b.spv")
 SPV_QKROPE_B :: #load("../build/shaders/qkrope_b.spv")
 SPV_ATTN_PRE :: #load("../build/shaders/attn_pre.spv")
@@ -17,7 +26,8 @@ LM_ROWS :: 128 // rows per LM-head GEMM chunk when all logits are requested
 Batched :: struct {
 	norm1, norm2:                    Pipeline,
 	mm_f32, mm_f16, mm_swiglu, mm6: Pipeline,
-	mm_f32_s:                       Pipeline, // BM = 64 variant for narrow outputs
+	mm_f32_s:                       Pipeline,
+	cm2_f32, cm2_swiglu:            Pipeline, // BM = 64 variant for narrow outputs
 	conv, qkrope, attn:              Pipeline,
 }
 bp: Batched
@@ -28,6 +38,8 @@ SMALL_BM_N: u32 = 2048 // use BM=64 tiles when N <= this
 
 create_batched_pipelines :: proc(m: ^Model) {
 	c := m.ctx
+	if g := os.get_env("GOJO_NOCM2", context.temp_allocator); g != "" do USE_CM2 = false
+	if g := os.get_env("GOJO_CM2W", context.temp_allocator); g != "" do CM2_WHICH = u32(atoi(g))
 	bp.norm1 = pipeline_create(c, "rmsnorm_b1", SPV_RMSNORM_B, {1}, 32)
 	bp.norm2 = pipeline_create(c, "rmsnorm_b2", SPV_RMSNORM_B, {2}, 32)
 	// spec: EPI, ACC16, WARPS_M, WQ6, FM, NT, FN
@@ -36,6 +48,10 @@ create_batched_pipelines :: proc(m: ^Model) {
 	bp.mm_f16 = pipeline_create(c, "mm_f16", SPV_MM_Q, {1, MM_ACC16, 2, 0, 4, 128, 4}, 32)
 	bp.mm_swiglu = pipeline_create(c, "mm_swiglu", SPV_MM_Q, {2, MM_ACC16, 2, 0, 4, 128, 4}, 32)
 	bp.mm6 = pipeline_create(c, "mm_q6", SPV_MM_Q, {0, MM_ACC16, 2, 1, 4, 128, 4}, 32)
+	if c.coopmat2 && USE_CM2 {
+		bp.cm2_f32 = pipeline_create(c, "cm2_f32", SPV_MM_CM2, {CM2_NT, CM2_BM, CM2_BN, 32, 0, CM2_UNROLL}, 0)
+		bp.cm2_swiglu = pipeline_create(c, "cm2_swiglu", SPV_MM_CM2, {CM2_NT, CM2_BM, CM2_BN, 32, 1, CM2_UNROLL}, 0)
+	} else do USE_CM2 = false
 	bp.conv = pipeline_create(c, "conv_b", SPV_CONV_B, nil, 32)
 	bp.qkrope = pipeline_create(c, "qkrope_b", SPV_QKROPE_B, nil, 32)
 	bp.attn = pipeline_create(c, "attn_pre", SPV_ATTN_PRE, nil, 32)
@@ -43,6 +59,13 @@ create_batched_pipelines :: proc(m: ^Model) {
 
 @(private = "file")
 gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logical: u32, M: u32, a_off, c_off, ldc: u32, pair := false) {
+	if USE_CM2 && ((CM2_WHICH & 1 != 0 && p.pipe == bp.mm_f32.pipe) || (CM2_WHICH & 2 != 0 && p.pipe == bp.mm_swiglu.pipe)) {
+		sw := p.pipe == bp.mm_swiglu.pipe
+		pc := [12]u32{n_logical, M, W.K, W.qs_off, W.d_off, a_off, W.K, c_off, ldc, sw ? 2 * n_logical : n_logical, 0, 0}
+		cmd_dispatch(cb, m.ctx, sw ? bp.cm2_swiglu : bp.cm2_f32, (n_logical + CM2_BM - 1) / CM2_BM, (M + CM2_BN - 1) / CM2_BN, 1, pc[:])
+		cmd_barrier(cb)
+		return
+	}
 	push := [12]u32{M, n_logical, W.K, a_off, W.K, c_off, ldc, W.qs_off, W.d_off, 0, 0, 0}
 	ncols := pair ? 2 * n_logical : n_logical
 	pp := p

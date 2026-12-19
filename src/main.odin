@@ -108,6 +108,10 @@ main :: proc() {
 		if g := os.get_env("GOJO_ACC16", context.temp_allocator); g != "" do MM_ACC16 = u32(atoi(g))
 		if g := os.get_env("GOJO_PROMO", context.temp_allocator); g != "" do ACC16_PROMO = u32(atoi(g))
 		if g := os.get_env("GOJO_SMALLN", context.temp_allocator); g != "" do SMALL_BM_N = u32(atoi(g))
+		if g := os.get_env("GOJO_CM2", context.temp_allocator); g != "" {
+			f := strings.split(g, ",", context.temp_allocator)
+			CM2_NT = u32(atoi(f[0])); CM2_BM = u32(atoi(f[1])); CM2_BN = u32(atoi(f[2])); CM2_UNROLL = u32(atoi(f[3]))
+		}
 		m: Model
 		if !model_load(&m, &ctx, a.model, u32(a.n_ctx > 0 ? a.n_ctx : 4096), u32(a.ubatch)) do return
 		toks := make([]i32, a.n_prompt)

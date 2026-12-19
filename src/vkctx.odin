@@ -56,6 +56,7 @@ VkCtx :: struct {
 	subgroup_size:  u32,
 	coopmat:        bool,
 	coopmat_f16acc: bool,
+	coopmat2:       bool,
 	coopmat_f32acc: bool,
 	device_name:    string,
 	allocated:      int, // bytes of device memory we allocated
@@ -137,6 +138,10 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 		append(&enabled, "VK_KHR_cooperative_matrix")
 		ctx.coopmat = true
 	}
+	if ctx.coopmat && has_ext(exts, "VK_NV_cooperative_matrix2") && #config(GOJO_CM2, true) {
+		append(&enabled, "VK_NV_cooperative_matrix2")
+		ctx.coopmat2 = true
+	}
 
 	sub := vk.PhysicalDeviceSubgroupProperties{sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES}
 	p2 := vk.PhysicalDeviceProperties2{sType = .PHYSICAL_DEVICE_PROPERTIES_2, pNext = &sub}
@@ -158,9 +163,11 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 	}
 
 	cm_feat := vk.PhysicalDeviceCooperativeMatrixFeaturesKHR{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, cooperativeMatrix = true}
+	cm2_feat := vk.PhysicalDeviceCooperativeMatrix2FeaturesNV{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV, cooperativeMatrixWorkgroupScope = true, cooperativeMatrixFlexibleDimensions = true, cooperativeMatrixReductions = true, cooperativeMatrixConversions = true, cooperativeMatrixPerElementOperations = true, cooperativeMatrixTensorAddressing = true, cooperativeMatrixBlockLoads = true}
+	if ctx.coopmat2 do cm_feat.pNext = &cm2_feat
 	f13 := vk.PhysicalDeviceVulkan13Features{sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, subgroupSizeControl = true, computeFullSubgroups = true, synchronization2 = true, maintenance4 = true}
 	if ctx.coopmat do f13.pNext = &cm_feat
-	f12 := vk.PhysicalDeviceVulkan12Features{sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, pNext = &f13, shaderFloat16 = true, shaderInt8 = true, storageBuffer8BitAccess = true, uniformAndStorageBuffer8BitAccess = true, vulkanMemoryModel = true, vulkanMemoryModelDeviceScope = true, hostQueryReset = true}
+	f12 := vk.PhysicalDeviceVulkan12Features{sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, pNext = &f13, shaderFloat16 = true, shaderInt8 = true, storageBuffer8BitAccess = true, uniformAndStorageBuffer8BitAccess = true, vulkanMemoryModel = true, vulkanMemoryModelDeviceScope = true, hostQueryReset = true, bufferDeviceAddress = true}
 	f11 := vk.PhysicalDeviceVulkan11Features{sType = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, pNext = &f12, storageBuffer16BitAccess = true, uniformAndStorageBuffer16BitAccess = true}
 	feats := vk.PhysicalDeviceFeatures2{sType = .PHYSICAL_DEVICE_FEATURES_2, pNext = &f11}
 	feats.features.shaderInt16 = true
@@ -256,7 +263,7 @@ buffer_create :: proc(ctx: ^VkCtx, size: int, kind: Mem_Kind) -> (b: Buffer) {
 	bci := vk.BufferCreateInfo {
 		sType       = .BUFFER_CREATE_INFO,
 		size        = vk.DeviceSize(max(size, 16)),
-		usage       = {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST},
+		usage       = ctx.coopmat2 ? {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST, .SHADER_DEVICE_ADDRESS} : {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST},
 		sharingMode = .EXCLUSIVE,
 	}
 	check(vk.CreateBuffer(ctx.device, &bci, nil, &b.buf))
@@ -281,6 +288,8 @@ buffer_create :: proc(ctx: ^VkCtx, size: int, kind: Mem_Kind) -> (b: Buffer) {
 		allocationSize  = req.size,
 		memoryTypeIndex = idx,
 	}
+	mafi := vk.MemoryAllocateFlagsInfo{sType = .MEMORY_ALLOCATE_FLAGS_INFO, flags = {.DEVICE_ADDRESS}}
+	if ctx.coopmat2 do mai.pNext = &mafi
 	check(vk.AllocateMemory(ctx.device, &mai, nil, &b.mem))
 	check(vk.BindBufferMemory(ctx.device, b.buf, b.mem, 0))
 	if .DEVICE_LOCAL in ctx.mem_props.memoryTypes[idx].propertyFlags do ctx.allocated += int(req.size)
