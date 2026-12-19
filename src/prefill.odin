@@ -13,7 +13,7 @@ SPV_MMV_Q4 :: #load("../build/shaders/mmv_q4.spv")
 SPV_MMV_TC :: #load("../build/shaders/mmv_tc.spv")
 SPV_ATTN_VF :: #load("../build/shaders/attn_vf.spv")
 VF_ATTN := true // verify: split-K attention over the key range (instead of the prefill flash-attention kernel)
-MMV_OLD := true
+TC_MIN: u32 = 4 // verify passes of at least this many tokens use the tensor-core matvec (flat in the token count)
 SPV_MMV_Q6A :: #load("../build/shaders/mmv_q6_argmax.spv")
 SPV_ARGMAX :: #load("../build/shaders/argmax_final.spv")
 LMH_WG :: 184 // persistent workgroups of the verify LM head
@@ -56,7 +56,7 @@ Batched :: struct {
 	mmv_f32, mmv_sw, lmh:            [MMV_T + 1]Pipeline, // indexed by token count
 	mmv_dn, mmv_sq, mmv_conv:        [MMV_T + 1]Pipeline, // same kernel as mmv_f32, separate names for profiling: K=7680 down, N=2048 out-projections
 	argmax:                          Pipeline,
-	mmv_tc_f32, mmv_tc_sw:           Pipeline,
+	mmv_tc_f32, mmv_tc_sw, mmv_tc_conv: Pipeline,
 	attn_vf:                         Pipeline,
 }
 bp: Batched
@@ -101,11 +101,10 @@ create_batched_pipelines :: proc(m: ^Model) {
 	if os.get_env("GOJO_NOVFATTN", context.temp_allocator) != "" do VF_ATTN = false
 	bp.attn_vf = pipeline_create(c, "attn_vf", SPV_ATTN_VF, nil, 32)
 	if g := os.get_env("GOJO_SQRPW", context.temp_allocator); g != "" do MMV_RPW_SQ = u32(atoi(g))
-	if os.get_env("GOJO_MMVOLD", context.temp_allocator) != "" do MMV_OLD = true
-	tcu: u32 = 4
-	if g := os.get_env("GOJO_TCU", context.temp_allocator); g != "" do tcu = u32(atoi(g))
-	bp.mmv_tc_f32 = pipeline_create(c, "mmv_tc_f32", SPV_MMV_TC, {0, tcu}, 32)
-	bp.mmv_tc_sw = pipeline_create(c, "mmv_tc_sw", SPV_MMV_TC, {1, tcu}, 32)
+	if g := os.get_env("GOJO_TCMIN", context.temp_allocator); g != "" do TC_MIN = u32(atoi(g))
+	bp.mmv_tc_conv = pipeline_create(c, "mmv_tc_conv", SPV_MMV_TC, {2, 4}, 32)
+	bp.mmv_tc_f32 = pipeline_create(c, "mmv_tc_f32", SPV_MMV_TC, {0, 4}, 32)
+	bp.mmv_tc_sw = pipeline_create(c, "mmv_tc_sw", SPV_MMV_TC, {1, 4}, 32)
 	for t in u32(1) ..= MMV_T {
 		bp.mmv_f32[t] = pipeline_create(c, "mmv_f32", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
 		bp.mmv_dn[t] = pipeline_create(c, "mmv_down", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
@@ -128,7 +127,7 @@ create_batched_pipelines :: proc(m: ^Model) {
 }
 
 gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logical: u32, M: u32, a_off, c_off, ldc: u32, pair := false) {
-	if M <= MMV_T && !NO_MMV && !MMV_OLD {
+	if M <= MMV_T && !NO_MMV && M >= TC_MIN {
 		sw := p.pipe == bp.mm_swiglu.pipe
 		pc := [12]u32{M, n_logical, W.K, a_off, W.K, c_off, ldc, W.qs_off, W.d_off, 0, 0, 0}
 		cmd_dispatch(cb, m.ctx, sw ? bp.mmv_tc_sw : bp.mmv_tc_f32, (n_logical + 15) / 16, 1, 1, pc[:])
@@ -210,7 +209,8 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 			// in_proj with the short conv in its epilogue (writes y f16 and per-token conv history directly)
 			W := L.in_proj
 			pc := [16]u32{n, N_EMBD, W.K, a.xb * 2, W.K, a.mid * 2, N_EMBD, W.qs_off, W.d_off, W.K, 0, 0, L.conv_w, L.state_off, L.hist_off, 0}
-			cmd_dispatch(cb, c, bp.mmv_conv[n], N_EMBD / 8, 1, 1, pc[:])
+			if n >= TC_MIN do cmd_dispatch(cb, c, bp.mmv_tc_conv, N_EMBD / 16, 1, 1, pc[:])
+			else do cmd_dispatch(cb, c, bp.mmv_conv[n], N_EMBD / 8, 1, 1, pc[:])
 			cmd_barrier(cb)
 			gemm_q4(m, cb, bp.mm_f32, L.out_proj, N_EMBD, n, a.mid * 2, a.op_out, N_EMBD)
 		} else if !L.is_attn {

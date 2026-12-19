@@ -175,6 +175,32 @@ main :: proc() {
 			dt := f64(ts[1] - ts[0]) * ctx.timestamp_ns * 1e-9
 			fmt.printfln("grid %5d: %.1f GB/s", grid, 10 * f64(m.weights.size) / dt / 1e9)
 		}
+	case "cmprobe":
+		// debug: print the cooperative-matrix fragment layout (which element of A / B each lane holds)
+		m: Model
+		if !model_load(&m, &ctx, a.model, 512, 512) do return
+		pp := pipeline_create(&ctx, "cmprobe", #load("../build/shaders/cmprobe.spv"), nil, 32)
+		cb := m.work_cb
+		cmd_begin(&ctx, cb, true)
+		push := [1]u32{m.act.scratch}
+		cmd_dispatch(cb, &ctx, pp, 1, 1, 1, push[:])
+		cmd_barrier(cb)
+		region := vk.BufferCopy{srcOffset = vk.DeviceSize(m.act.scratch * 4), dstOffset = 0, size = 2048 * 4}
+		vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
+		hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
+		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+		cmd_end(cb)
+		submit_wait(&ctx, cb)
+		r := ([^]f32)(m.io.mapped)
+		n := int(r[32 * 16])
+		fmt.printfln("A length %d", n)
+		for l in 0 ..< 32 {
+			fmt.printf("A lane %2d:", l)
+			for i in 0 ..< n do fmt.printf(" (%d,%d)", int(r[l * 16 + i]) / 16, int(r[l * 16 + i]) % 16)
+			fmt.printf("   B:")
+			for i in 0 ..< 4 do fmt.printf(" (k%d,n%d)", int(r[1024 + l * 16 + i]) / 8, int(r[1024 + l * 16 + i]) % 8)
+			fmt.println()
+		}
 	case "profv":
 		// profile one verify pass of -p tokens (1..8) after a short context
 		m: Model
