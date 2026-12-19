@@ -45,7 +45,7 @@ parse_args :: proc() -> (a: Args, ok: bool) {
 	a.n_gen = 128
 	a.reps = 5
 	a.n_ctx = 0
-	a.ubatch = 512
+	a.ubatch = 1024 // prefill batch: +3% over 512 at 4k context, +46 MiB activations
 	a.chunks = -1
 	a.device = -1
 	for i := 2; i < len(args); i += 1 {

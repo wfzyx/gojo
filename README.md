@@ -65,12 +65,17 @@ runs single-token cycles. On text that repeats its context, it runs drafter and 
 
 | | gojo | llama.cpp |
 |---|---|---|
-| Prefill pp512 | 10.6k t/s | 9.6–9.9k t/s |
-| Prefill pp4096 (3 alternating runs) | 9.58–9.75k t/s | 9.17–9.57k t/s |
+| Prefill pp512 (3 alternating runs) | 10.10–10.33k t/s | 9.36–10.04k t/s |
+| Prefill pp4096 (3 alternating runs, 1024-token batches) | 9.44–9.86k t/s | 8.99–9.37k t/s |
 | Decode tg64 (bench, plain decoding) | 258–262 t/s | 213–218 t/s |
 | Decode, 6 chat prompts, 256 tokens (eval time of the 255 tokens after the first, both engines) | 333–377 t/s (PHOTON engine, drafter tf2, adaptive) | 205–213 t/s (llama-completion, greedy, --ignore-eos) |
-| Peak VRAM, 4096 context | 1166 MiB with the tf2 sidecar (1107 MiB without) | 1322–1330 MiB |
+| Peak VRAM, 4096 context | 1218 MiB with the tf2 sidecar (1153 MiB without) | 1322–1330 MiB |
+| Decode, same 6 chat prompts, PHOTON drafter only (prompt lookup off) | 332–371 t/s (plain decoding on the same runs: 252–256 t/s) | 205–213 t/s |
 | KLD vs BF16 (wikitext, 40×512) | 0.1992 | 0.1994 |
+
+Prefill gojo led in every alternating pair (pp512 by 1–8%, pp4096 by 1–5%). Both engines' prefill matmuls run at
+about 35 TFLOPS, roughly this GPU's tensor-core peak, so the lead comes from the work around them. The drafter-only
+row shows what the PHOTON sidecar contributes by itself: +30–45% over plain decoding.
 
 The speculative path emits only tokens the LFM3 check picks as its greedy choice. In one of 6 chat runs it differed
 from gojo's plain decoding path at token 197, where the top two logits were 0.0014 apart. The batched check sums in a
