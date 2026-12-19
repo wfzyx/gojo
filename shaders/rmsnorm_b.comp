@@ -1,0 +1,34 @@
+#version 450
+// Batched residual update + RMSNorm, one workgroup per token row (n_embd = 2048).
+//  MODE 1: x = rmsnorm(r) * w_pre                       -> f16
+//  MODE 2: r' = r + rmsnorm(d) * w_post (stored), x = rmsnorm(r') * w_pre -> f16
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 2;
+layout(push_constant) uniform PC { uint in_off, delta_off, postw_off, prew_off, res_out_off, x_off, row_base; float eps; } pc;
+shared float red[8];
+float wsum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0; i < 8; i++) t += red[i];
+    barrier();
+    return t;
+}
+void main() {
+    const uint row = gl_WorkGroupID.x + pc.row_base, t = gl_LocalInvocationID.x;
+    const uint o4 = row * 512;  // vec4 index of row start (2048 / 4)
+    vec4 r0 = act4[pc.in_off / 4 + o4 + t], r1 = act4[pc.in_off / 4 + o4 + 256 + t];
+    if (MODE == 2) {
+        const vec4 d0 = act4[pc.delta_off / 4 + o4 + t], d1 = act4[pc.delta_off / 4 + o4 + 256 + t];
+        const float sd = inversesqrt(wsum(dot(d0, d0) + dot(d1, d1)) / 2048.0 + pc.eps);
+        r0 += (d0 * sd) * w_f4[pc.postw_off / 4 + t];
+        r1 += (d1 * sd) * w_f4[pc.postw_off / 4 + 256 + t];
+        act4[pc.res_out_off / 4 + o4 + t] = r0;
+        act4[pc.res_out_off / 4 + o4 + 256 + t] = r1;
+    }
+    const float s = inversesqrt(wsum(dot(r0, r0) + dot(r1, r1)) / 2048.0 + pc.eps);
+    act_h4[pc.x_off / 4 + o4 + t] = f16vec4((r0 * s) * w_f4[pc.prew_off / 4 + t]);
+    act_h4[pc.x_off / 4 + o4 + 256 + t] = f16vec4((r1 * s) * w_f4[pc.prew_off / 4 + 256 + t]);
+}

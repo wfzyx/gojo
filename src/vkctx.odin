@@ -55,6 +55,8 @@ VkCtx :: struct {
 	timestamp_ns:   f64,
 	subgroup_size:  u32,
 	coopmat:        bool,
+	coopmat_f16acc: bool,
+	coopmat_f32acc: bool,
 	device_name:    string,
 	allocated:      int, // bytes of device memory we allocated
 }
@@ -140,6 +142,20 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 	p2 := vk.PhysicalDeviceProperties2{sType = .PHYSICAL_DEVICE_PROPERTIES_2, pNext = &sub}
 	vk.GetPhysicalDeviceProperties2(ctx.phys, &p2)
 	ctx.subgroup_size = sub.subgroupSize
+	if ctx.coopmat && vk.GetPhysicalDeviceCooperativeMatrixPropertiesKHR != nil {
+		ncm: u32
+		vk.GetPhysicalDeviceCooperativeMatrixPropertiesKHR(ctx.phys, &ncm, nil)
+		cms := make([]vk.CooperativeMatrixPropertiesKHR, ncm, context.temp_allocator)
+		for &c in cms do c.sType = .COOPERATIVE_MATRIX_PROPERTIES_KHR
+		vk.GetPhysicalDeviceCooperativeMatrixPropertiesKHR(ctx.phys, &ncm, raw_data(cms))
+		for c in cms {
+			if c.AType == .FLOAT16 && c.MSize == 16 && c.NSize == 16 && c.KSize == 16 {
+				if c.CType == .FLOAT16 do ctx.coopmat_f16acc = true
+				if c.CType == .FLOAT32 do ctx.coopmat_f32acc = true
+			}
+			if ODIN_DEBUG || #config(GOJO_LIST_CM, false) do fmt.eprintfln("coopmat %dx%dx%d A=%v B=%v C=%v R=%v", c.MSize, c.NSize, c.KSize, c.AType, c.BType, c.CType, c.ResultType)
+		}
+	}
 
 	cm_feat := vk.PhysicalDeviceCooperativeMatrixFeaturesKHR{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, cooperativeMatrix = true}
 	f13 := vk.PhysicalDeviceVulkan13Features{sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, subgroupSizeControl = true, computeFullSubgroups = true, synchronization2 = true, maintenance4 = true}
@@ -386,8 +402,20 @@ cmd_barrier :: proc(cb: vk.CommandBuffer) {
 }
 
 // push constants are raw u32 words
+Prof :: struct {
+	enabled: bool,
+	n:       u32,
+	names:   [1024]string,
+}
+prof: Prof
+
 cmd_dispatch :: proc(cb: vk.CommandBuffer, ctx: ^VkCtx, p: Pipeline, gx, gy, gz: u32, push: []u32) {
 	assert(len(push) * 4 <= PUSH_SIZE)
+	defer if prof.enabled && prof.n < 1023 {
+		vk.CmdWriteTimestamp(cb, {.COMPUTE_SHADER}, ctx.query_pool, prof.n)
+		prof.names[prof.n] = p.name
+		prof.n += 1
+	}
 	vk.CmdBindPipeline(cb, .COMPUTE, p.pipe)
 	if len(push) > 0 do vk.CmdPushConstants(cb, ctx.pipe_layout, {.COMPUTE}, 0, u32(len(push) * 4), raw_data(push))
 	vk.CmdDispatch(cb, gx, gy, gz)

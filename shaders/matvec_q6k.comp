@@ -1,14 +1,15 @@
 #version 450
-// y = W x for Q6_K W (repacked SoA per row: ql | qh | scales | d), single token. Used for the LM head.
+// y = W x for Q6_K W (repacked SoA per row: ql | qh | scales | d), single token (LM head, K = 2048).
+// Lane L owns 64 fixed x values (one 16-byte qh chunk): per row it streams 3 x 16B + scales.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint PRO = 2;
 layout(constant_id = 1) const uint EPI = 0;
 layout(constant_id = 2) const uint KMAX = 2048;
-layout(constant_id = 3) const uint RPW = 2;
+layout(constant_id = 3) const uint RPW = 4;
 
 layout(push_constant) uniform PC {
-    uint K, N, ql_off, qh_off;          // ql/qh offsets in u32 words
+    uint K, N, ql_off, qh_off;          // u32 word offsets
     uint in_off, delta_off, postw_off, prew_off;
     uint res_out_off, out_off, sc_off, d_off; // sc in u32 words, d in f16 units
     uint pad0, pad1, pad2; float eps;
@@ -17,51 +18,42 @@ layout(push_constant) uniform PC {
 #include "prologue.glsl"
 
 float sbyte(uint w, uint i) { return float(bitfieldExtract(int(w), int(i * 8), 8)); }
+vec4 nib_lo(uint v) { return vec4(v & 0xFu, (v >> 8) & 0xFu, (v >> 16) & 0xFu, (v >> 24) & 0xFu); }
+vec4 nib_hi(uint v) { return vec4((v >> 4) & 0xFu, (v >> 12) & 0xFu, (v >> 20) & 0xFu, v >> 28); }
+vec4 two(uint v, uint s) { return vec4((v >> s) & 3u, (v >> (s + 8)) & 3u, (v >> (s + 16)) & 3u, (v >> (s + 24)) & 3u); }
 
 void main() {
     prologue(pc.K, pc.in_off, pc.delta_off, pc.postw_off, pc.prew_off, pc.res_out_off, pc.eps);
     const uint lane = gl_SubgroupInvocationID;
+    const uint h = lane >> 1, l0 = (lane & 1) * 16;
+    const uint sb = h >> 1, hh = h & 1;
+    const uint base = sb * 256 + hh * 128 + l0;
+    // x registers: 4 quarters (l, l+32, l+64, l+96) x 16 values
+    vec4 x[16];
+    [[unroll]] for (uint q = 0; q < 4; q++) [[unroll]] for (uint w = 0; w < 4; w++) x[q * 4 + w] = xs[(base + q * 32) / 4 + w];
     const uint row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * RPW;
-    if (row0 >= pc.N) return;
-    const uint ngroups = pc.K / 16;
+    const uint is = lane & 1;
     float acc[RPW];
-    [[unroll]] for (uint r = 0; r < RPW; r++) acc[r] = 0.0;
-    for (uint g = lane; g < ngroups; g += 32) {
-        const uint h = g >> 3, l0 = (g & 7) * 4;
-        const uint sb = h >> 1, hh = h & 1;
-        const uint base = sb * 256 + hh * 128 + l0;
-        const vec4 x1 = xs[(base) / 4], x2 = xs[(base + 32) / 4], x3 = xs[(base + 64) / 4], x4 = xs[(base + 96) / 4];
-        const uint is = l0 >> 4;
-        [[unroll]] for (uint r = 0; r < RPW; r++) {
-            const uint row = min(row0 + r, pc.N - 1);
-            const uint qlrow = row * (pc.K / 8);   // words
-            const uint qhrow = row * (pc.K / 16);
-            const uint A = w_u32[pc.ql_off + qlrow + (sb * 128 + hh * 64 + l0) / 4];
-            const uint B = w_u32[pc.ql_off + qlrow + (sb * 128 + hh * 64 + 32 + l0) / 4];
-            const uint H = w_u32[pc.qh_off + qhrow + (sb * 64 + hh * 32 + l0) / 4];
-            const uvec2 S = w_u2[(pc.sc_off + row * (pc.K / 64)) / 2 + sb * 2 + hh];
-            const float d = float(w_f16[pc.d_off + row * (pc.K / 256) + sb]);
-            const float s0 = sbyte(S.x, is);
-            const float s1 = sbyte(S.x, is + 2);
-            const float s2 = sbyte(S.y, is + 0);
-            const float s3 = sbyte(S.y, is + 2);
-            const vec4 a_lo = vec4(A & 0xFu, (A >> 8) & 0xFu, (A >> 16) & 0xFu, (A >> 24) & 0xFu);
-            const vec4 a_hi = vec4((A >> 4) & 0xFu, (A >> 12) & 0xFu, (A >> 20) & 0xFu, A >> 28);
-            const vec4 b_lo = vec4(B & 0xFu, (B >> 8) & 0xFu, (B >> 16) & 0xFu, (B >> 24) & 0xFu);
-            const vec4 b_hi = vec4((B >> 4) & 0xFu, (B >> 12) & 0xFu, (B >> 20) & 0xFu, B >> 28);
-            const vec4 h0 = vec4(H & 3u, (H >> 8) & 3u, (H >> 16) & 3u, (H >> 24) & 3u);
-            const vec4 h1 = vec4((H >> 2) & 3u, (H >> 10) & 3u, (H >> 18) & 3u, (H >> 26) & 3u);
-            const vec4 h2 = vec4((H >> 4) & 3u, (H >> 12) & 3u, (H >> 20) & 3u, (H >> 28) & 3u);
-            const vec4 h3 = vec4((H >> 6) & 3u, (H >> 14) & 3u, (H >> 22) & 3u, (H >> 30) & 3u);
-            const vec4 q1 = a_lo + h0 * 16.0 - 32.0;
-            const vec4 q2 = b_lo + h1 * 16.0 - 32.0;
-            const vec4 q3 = a_hi + h2 * 16.0 - 32.0;
-            const vec4 q4 = b_hi + h3 * 16.0 - 32.0;
-            acc[r] += d * (s0 * dot(q1, x1) + s1 * dot(q2, x2) + s2 * dot(q3, x3) + s3 * dot(q4, x4));
-        }
-    }
     [[unroll]] for (uint r = 0; r < RPW; r++) {
-        const float s = subgroupAdd(acc[r]);
-        if (lane == 0 && row0 + r < pc.N) act[pc.out_off + row0 + r] = s;
+        const uint row = min(row0 + r, pc.N - 1);
+        const uvec4 A = w_u4[(pc.ql_off + row * (pc.K / 8)) / 4 + (sb * 128 + hh * 64 + l0) / 16];
+        const uvec4 B = w_u4[(pc.ql_off + row * (pc.K / 8)) / 4 + (sb * 128 + hh * 64 + 32 + l0) / 16];
+        const uvec4 H = w_u4[(pc.qh_off + row * (pc.K / 16)) / 4 + (sb * 64 + hh * 32 + l0) / 16];
+        const uvec2 S = w_u2[(pc.sc_off + row * (pc.K / 64)) / 2 + sb * 2 + hh];
+        const float d = float(w_f16[pc.d_off + row * (pc.K / 256) + sb]);
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        [[unroll]] for (uint w = 0; w < 4; w++) {
+            s0 += dot(nib_lo(A[w]) + two(H[w], 0) * 16.0 - 32.0, x[w]);
+            s1 += dot(nib_lo(B[w]) + two(H[w], 2) * 16.0 - 32.0, x[4 + w]);
+            s2 += dot(nib_hi(A[w]) + two(H[w], 4) * 16.0 - 32.0, x[8 + w]);
+            s3 += dot(nib_hi(B[w]) + two(H[w], 6) * 16.0 - 32.0, x[12 + w]);
+        }
+        acc[r] = d * (sbyte(S.x, is) * s0 + sbyte(S.x, is + 2) * s1 + sbyte(S.y, is) * s2 + sbyte(S.y, is + 2) * s3);
+    }
+    [[unroll]] for (uint r = 0; r < RPW; r++) acc[r] = subgroupAdd(acc[r]);
+    if (lane < RPW) {
+        float v = 0.0;
+        [[unroll]] for (uint r = 0; r < RPW; r++) if (lane == r) v = acc[r];
+        if (row0 + lane < pc.N) act[pc.out_off + row0 + lane] = v;
     }
 }

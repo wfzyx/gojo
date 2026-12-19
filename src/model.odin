@@ -22,6 +22,9 @@ HD :: 128
 N_VOCAB :: 128000
 QKVG_N :: N_EMBD + 2 * N_KV * HD + N_HEAD // 3088
 ATT_SPLITS :: 16
+MV_GRID: u32 = 92
+RPW_SWIGLU: u32 = 1
+RPW_DOWN: u32 = 2
 
 Q4Mat :: struct {
 	qs_off: u32, // uvec4 units
@@ -94,6 +97,7 @@ Model :: struct {
 	work_cb:      vk.CommandBuffer,
 	pos:          u32,
 	debug:        bool,
+	all_logits:   bool,
 	dbg:          Buffer,
 }
 
@@ -287,23 +291,23 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	}
 	m.kvbuf = buffer_create(ctx, int(kvo) * 2, .Device)
 
-	// activation plan (f32 units)
-	M := ubatch
+	// activation plan (f32 units); rows padded to the GEMM tile so tensor-core tiles never read out of bounds
+	M := (ubatch + 127) / 128 * 128
 	a := &m.act
 	o: u32 = 0
 	A :: proc(o: ^u32, n: u32) -> u32 {r := o^; o^ += (n + 63) &~ 63; return r}
 	a.res[0] = A(&o, M * N_EMBD)
 	a.res[1] = A(&o, M * N_EMBD)
 	a.op_out = A(&o, M * N_EMBD)
-	a.mid = A(&o, M * N_EMBD)
-	a.qkvg = A(&o, M * QKVG_N)
-	a.ffn_h = A(&o, M * N_FF)
+	a.mid = A(&o, M * N_EMBD / 2 + N_EMBD)      // f16 [M, 2048] (decode uses it as f32 [2048])
+	a.qkvg = A(&o, QKVG_N)
+	a.ffn_h = A(&o, max(M * N_FF / 2, N_FF))      // f16 [M, 7680] (decode: f32 [7680])
 	a.ffn_out = A(&o, M * N_EMBD)
-	a.part = A(&o, max(N_HEAD * ATT_SPLITS * 132, M * N_HEAD * 132))
-	a.logits = A(&o, N_VOCAB)
-	a.scratch = A(&o, M * N_EMBD)
-	a.xb = A(&o, M * N_EMBD)
-	a.big = A(&o, M * 2 * N_FF)
+	a.part = A(&o, N_HEAD * ATT_SPLITS * 132)
+	a.logits = A(&o, N_VOCAB * (m.all_logits ? LM_ROWS : 1))
+	a.scratch = A(&o, max(M * N_EMBD / 2, N_EMBD)) // f16 q [M, 16, 128]
+	a.xb = A(&o, M * N_EMBD / 2)                  // f16 normalised rows
+	a.big = A(&o, M * 3 * N_EMBD)                 // f32 [M, 6144] / [M, 3088]
 	ci: u32 = 0
 	for &L in m.layers {
 		if !L.is_attn {L.state_off = A(&o, N_EMBD * 6); ci += 1}
@@ -311,7 +315,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	a.total = o
 	m.acts = buffer_create(ctx, int(o) * 4, .Device)
 	m.params = buffer_create(ctx, 16 + int(ubatch) * 4 + 4096, .Device_Host)
-	m.io = buffer_create(ctx, N_VOCAB * 4 * int(max(ubatch, 1)), .Host)
+	m.io = buffer_create(ctx, N_VOCAB * 4 * (m.all_logits ? int(ubatch) : 1), .Host)
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	create_pipelines(m)
 	if m.debug do m.dbg = buffer_create(ctx, 24 * N_EMBD * 4, .Host)
@@ -349,15 +353,15 @@ SPV_ATTN_COMB :: #load("../build/shaders/attn_comb.spv")
 create_pipelines :: proc(m: ^Model) {
 	c := m.ctx
 	s := &m.sh
-	// spec: PRO, EPI, KMAX, RPW
-	s.mv_q4_norm_conv = pipeline_create(c, "mv_q4_norm_conv", SPV_MV_Q4, {1, 2, 2048, 1}, 32)
-	s.mv_q4_res_conv = pipeline_create(c, "mv_q4_res_conv", SPV_MV_Q4, {2, 2, 2048, 1}, 32)
-	s.mv_q4_norm = pipeline_create(c, "mv_q4_norm", SPV_MV_Q4, {1, 0, 2048, 2}, 32)
-	s.mv_q4_res = pipeline_create(c, "mv_q4_res", SPV_MV_Q4, {2, 0, 2048, 2}, 32)
-	s.mv_q4_copy = pipeline_create(c, "mv_q4_copy", SPV_MV_Q4, {0, 0, 2048, 2}, 32)
-	s.mv_q4_res_swiglu = pipeline_create(c, "mv_q4_res_swiglu", SPV_MV_Q4, {2, 1, 2048, 1}, 32)
-	s.mv_q4_copy_k7680 = pipeline_create(c, "mv_q4_copy_k7680", SPV_MV_Q4, {0, 0, 7680, 2}, 32)
-	s.mv_q6_res = pipeline_create(c, "mv_q6_res", SPV_MV_Q6, {2, 0, 2048, 2}, 32)
+	// spec: PRO, EPI, KMAX, RPW, KSPLIT  (rows per WG = (8 / KSPLIT) * RPW)
+	s.mv_q4_norm_conv = pipeline_create(c, "mv_q4_norm_conv", SPV_MV_Q4, {1, 2, 2048, 1, 1}, 32)
+	s.mv_q4_res_conv = pipeline_create(c, "mv_q4_res_conv", SPV_MV_Q4, {2, 2, 2048, 1, 1}, 32)
+	s.mv_q4_norm = pipeline_create(c, "mv_q4_norm", SPV_MV_Q4, {1, 0, 2048, 2, 1}, 32)
+	s.mv_q4_res = pipeline_create(c, "mv_q4_res", SPV_MV_Q4, {2, 0, 2048, 2, 1}, 32)
+	s.mv_q4_copy = pipeline_create(c, "mv_q4_copy", SPV_MV_Q4, {0, 0, 2048, 2, 1}, 32)
+	s.mv_q4_res_swiglu = pipeline_create(c, "mv_q4_res_swiglu", SPV_MV_Q4, {2, 1, 2048, RPW_SWIGLU, 1}, 32)
+	s.mv_q4_copy_k7680 = pipeline_create(c, "mv_q4_copy_k7680", SPV_MV_Q4, {0, 0, 7680, RPW_DOWN, 4}, 32)
+	s.mv_q6_res = pipeline_create(c, "mv_q6_res", SPV_MV_Q6, {2, 0, 2048, 4}, 32)
 	s.embed = pipeline_create(c, "embed", SPV_EMBED, nil, 32)
 	s.attn_dec = pipeline_create(c, "attn_dec", SPV_ATTN_DEC, nil, 32)
 	s.attn_comb = pipeline_create(c, "attn_comb", SPV_ATTN_COMB, nil, 32)
@@ -369,10 +373,10 @@ create_pipelines :: proc(m: ^Model) {
 f32w :: proc(f: f32) -> u32 {return transmute(u32)f}
 
 @(private = "file")
-mv_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, logical_n: u32, rpw: u32, in_off, delta_off, postw, prew, res_out, out_off: u32, convw: u32 = 0, state: u32 = 0) {
+mv_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, logical_n: u32, rows_per_wg: u32, in_off, delta_off, postw, prew, res_out, out_off: u32, convw: u32 = 0, state: u32 = 0) {
 	push := [16]u32{W.K, logical_n, W.qs_off, W.d_off, in_off, delta_off, postw, prew, res_out, out_off, convw, state, 0, 0, 0, f32w(m.eps)}
-	rows_per_wg := 8 * rpw
-	cmd_dispatch(cb, m.ctx, p, (logical_n + rows_per_wg - 1) / rows_per_wg, 1, 1, push[:])
+	tiles := (logical_n + rows_per_wg - 1) / rows_per_wg
+	cmd_dispatch(cb, m.ctx, p, min(tiles, MV_GRID), 1, 1, push[:])
 	cmd_barrier(cb)
 }
 
@@ -381,6 +385,12 @@ record_decode :: proc(m: ^Model, cb: vk.CommandBuffer) {
 	c := m.ctx
 	a := &m.act
 	cmd_begin(c, cb, false)
+	if prof.enabled {
+		vk.CmdResetQueryPool(cb, c.query_pool, 0, 1024)
+		vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, c.query_pool, 0)
+		prof.names[0] = "start"
+		prof.n = 1
+	}
 	// embedding -> res[0]
 	{
 		E := m.tok_embd
@@ -397,11 +407,11 @@ record_decode :: proc(m: ^Model, cb: vk.CommandBuffer) {
 		nxt := 1 - cur
 		if !L.is_attn {
 			p := first ? m.sh.mv_q4_norm_conv : m.sh.mv_q4_res_conv
-			mv_q4(m, cb, p, L.in_proj, N_EMBD, 1, a.res[cur], a.ffn_out, prev_post, L.attn_norm, a.res[nxt], a.mid, L.conv_w, L.state_off)
-			mv_q4(m, cb, m.sh.mv_q4_copy, L.out_proj, N_EMBD, 2, a.mid, 0, 0, 0, 0, a.op_out)
+			mv_q4(m, cb, p, L.in_proj, N_EMBD, 8, a.res[cur], a.ffn_out, prev_post, L.attn_norm, a.res[nxt], a.mid, L.conv_w, L.state_off)
+			mv_q4(m, cb, m.sh.mv_q4_copy, L.out_proj, N_EMBD, 16, a.mid, 0, 0, 0, 0, a.op_out)
 		} else {
 			p := first ? m.sh.mv_q4_norm : m.sh.mv_q4_res
-			mv_q4(m, cb, p, L.qkvg, QKVG_N, 2, a.res[cur], a.ffn_out, prev_post, L.attn_norm, a.res[nxt], a.qkvg)
+			mv_q4(m, cb, p, L.qkvg, QKVG_N, 16, a.res[cur], a.ffn_out, prev_post, L.attn_norm, a.res[nxt], a.qkvg)
 			base: f32 = L.is_swa ? 10000.0 : 1000000.0
 			ff: u32 = L.is_swa ? 0xFFFFFFFF : m.rope_freqs
 			win: u32 = L.is_swa ? m.swa_window : 0
@@ -411,7 +421,7 @@ record_decode :: proc(m: ^Model, cb: vk.CommandBuffer) {
 			pc := [7]u32{a.part, ATT_SPLITS, a.qkvg + 3072, a.mid, 0, 0, 0}
 			cmd_dispatch(cb, c, m.sh.attn_comb, N_HEAD, 1, 1, pc[:])
 			cmd_barrier(cb)
-			mv_q4(m, cb, m.sh.mv_q4_copy, L.wo, N_EMBD, 2, a.mid, 0, 0, 0, 0, a.op_out)
+			mv_q4(m, cb, m.sh.mv_q4_copy, L.wo, N_EMBD, 16, a.mid, 0, 0, 0, 0, a.op_out)
 		}
 		if m.debug && !first do dbg_copy(m, cb, a.res[nxt], u32(il - 1))
 		if first {
@@ -421,15 +431,15 @@ record_decode :: proc(m: ^Model, cb: vk.CommandBuffer) {
 		cur = nxt
 		// ---- FFN: residual += post_attn_norm(op_out); h = silu(gate)*up
 		nxt = 1 - cur
-		mv_q4(m, cb, m.sh.mv_q4_res_swiglu, L.gateup, N_FF, 1, a.res[cur], a.op_out, L.post_attn_norm, L.ffn_norm, a.res[nxt], a.ffn_h)
+		mv_q4(m, cb, m.sh.mv_q4_res_swiglu, L.gateup, N_FF, 8 * RPW_SWIGLU, a.res[cur], a.op_out, L.post_attn_norm, L.ffn_norm, a.res[nxt], a.ffn_h)
 		cur = nxt
-		mv_q4(m, cb, m.sh.mv_q4_copy_k7680, L.down, N_EMBD, 2, a.ffn_h, 0, 0, 0, 0, a.ffn_out)
+		mv_q4(m, cb, m.sh.mv_q4_copy_k7680, L.down, N_EMBD, 2 * RPW_DOWN, a.ffn_h, 0, 0, 0, 0, a.ffn_out)
 	}
 	// LM head: residual += post_ffn_norm(ffn_out); logits = W_emb . rmsnorm(residual)
 	{
 		E := m.tok_embd
 		push := [16]u32{E.K, E.N, E.ql_off, E.qh_off, a.res[cur], a.ffn_out, m.layers[23].post_ffn_norm, m.output_norm, a.scratch, a.logits, E.sc_off, E.d_off, 0, 0, 0, f32w(m.eps)}
-		cmd_dispatch(cb, c, m.sh.mv_q6_res, (E.N + 15) / 16, 1, 1, push[:])
+		cmd_dispatch(cb, c, m.sh.mv_q6_res, (E.N + 31) / 32, 1, 1, push[:])
 		cmd_barrier(cb)
 		if m.debug do dbg_copy(m, cb, a.scratch, 23)
 	}
@@ -461,4 +471,22 @@ model_decode :: proc(m: ^Model, tok: i32) -> []f32 {
 	submit_wait(m.ctx, m.decode_cb)
 	m.pos += 1
 	return ([^]f32)(m.io.mapped)[:N_VOCAB]
+}
+
+prof_report :: proc(m: ^Model) {
+	n := prof.n
+	ts := make([]u64, n, context.temp_allocator)
+	vk.GetQueryPoolResults(m.ctx.device, m.ctx.query_pool, 0, n, int(n) * 8, raw_data(ts), 8, {._64, .WAIT})
+	totals: map[string]f64
+	counts: map[string]int
+	defer delete(totals)
+	defer delete(counts)
+	for i in 1 ..< n {
+		dt := f64(ts[i] - ts[i - 1]) * m.ctx.timestamp_ns / 1000.0
+		totals[prof.names[i]] += dt
+		counts[prof.names[i]] += 1
+	}
+	total := f64(ts[n - 1] - ts[0]) * m.ctx.timestamp_ns / 1000.0
+	fmt.printfln("GPU time per token: %.1f us over %d dispatches", total, n - 1)
+	for k, v in totals do fmt.printfln("  %-22s %8.1f us  (%d)", k, v, counts[k])
 }

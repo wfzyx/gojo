@@ -1,0 +1,23 @@
+#version 450
+// Batched LFM short conv: bcx f32 [M, 6144] = [b | c | x] -> y f16 [M, 2048]; one thread per channel.
+// Causal depthwise conv (L=7) over [state(6), b*x], rolling state updated after the last token.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint bcx_off, y_off, convw_off, state_off, ntok; } pc;
+void main() {
+    const uint ch = gl_GlobalInvocationID.x;
+    float w[7];
+    [[unroll]] for (uint k = 0; k < 7; k++) w[k] = w_f32[pc.convw_off + ch * 7 + k];
+    float s[6];
+    [[unroll]] for (uint k = 0; k < 6; k++) s[k] = act[pc.state_off + ch * 6 + k];
+    for (uint t = 0; t < pc.ntok; t++) {
+        const uint o = pc.bcx_off + t * 6144;
+        const float bx = act[o + ch] * act[o + 4096 + ch];
+        float conv = bx * w[6];
+        [[unroll]] for (uint k = 0; k < 6; k++) conv += s[k] * w[k];
+        act_h[pc.y_off + t * 2048 + ch] = float16_t(act[o + 2048 + ch] * conv);
+        [[unroll]] for (uint k = 0; k < 5; k++) s[k] = s[k + 1];
+        s[5] = bx;
+    }
+    [[unroll]] for (uint k = 0; k < 6; k++) act[pc.state_off + ch * 6 + k] = s[k];
+}

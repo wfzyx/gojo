@@ -1,0 +1,36 @@
+#version 450
+// Batched q/k RMS norm + NEOX rope + KV-cache write. Workgroup (token, head): heads 0..15 = q, 16..19 = k, 20..23 = v.
+// q is stored f16 pre-scaled by 1/sqrt(d) into q_out [M, 16, 128].
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint qkv_off, qn_off, kn_off, ff_off;
+    uint k_off, v_off, cap, q_out;
+    float base, eps, scale, pad;
+} pc;
+#include "rope.glsl"
+shared float v_sh[128];
+shared float red[4];
+void main() {
+    const uint tok = gl_WorkGroupID.x, hd = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    const uint pos = p_pos + tok;
+    const uint slot = pos % pc.cap;
+    const uint row = pc.qkv_off + tok * 3088;
+    if (hd >= 20) {
+        const uint h = hd - 20;
+        kv[pc.v_off + (slot * 4 + h) * 128 + t] = float16_t(act[row + 2560 + h * 128 + t]);
+        return;
+    }
+    const bool isq = hd < 16;
+    const float x = act[row + (isq ? hd * 128 : 2048 + (hd - 16) * 128) + t];
+    float ss = subgroupAdd(x * x);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
+    barrier();
+    ss = red[0] + red[1] + red[2] + red[3];
+    const float n = x * inversesqrt(ss / 128.0 + pc.eps) * w_f32[(isq ? pc.qn_off : pc.kn_off) + t];
+    v_sh[t] = n;
+    barrier();
+    const float r = rope_apply(n, v_sh[t ^ 64u], t, pos, pc.base, pc.ff_off);
+    if (isq) act_h[pc.q_out + (tok * 16 + hd) * 128 + t] = float16_t(r * pc.scale);
+    else kv[pc.k_off + (slot * 4 + (hd - 16)) * 128 + t] = float16_t(r);
+}

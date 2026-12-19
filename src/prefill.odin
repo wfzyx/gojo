@@ -1,12 +1,154 @@
 package gojo
 
-create_batched_pipelines :: proc(m: ^Model) {}
+// Batched (prefill) forward pass: tensor-core GEMMs over ubatches of tokens.
 
+import vk "vendor:vulkan"
+
+SPV_RMSNORM_B :: #load("../build/shaders/rmsnorm_b.spv")
+SPV_MM_Q :: #load("../build/shaders/mm_q.spv")
+SPV_CONV_B :: #load("../build/shaders/conv_b.spv")
+SPV_QKROPE_B :: #load("../build/shaders/qkrope_b.spv")
+SPV_ATTN_PRE :: #load("../build/shaders/attn_pre.spv")
+
+GEMM_BM :: 128
+GEMM_BN :: 128
+LM_ROWS :: 128 // rows per LM-head GEMM chunk when all logits are requested
+
+Batched :: struct {
+	norm1, norm2:                    Pipeline,
+	mm_f32, mm_f16, mm_swiglu, mm6: Pipeline,
+	conv, qkrope, attn:              Pipeline,
+}
+bp: Batched
+
+ACC16_PROMO: u32 = 4
+
+create_batched_pipelines :: proc(m: ^Model) {
+	c := m.ctx
+	bp.norm1 = pipeline_create(c, "rmsnorm_b1", SPV_RMSNORM_B, {1}, 32)
+	bp.norm2 = pipeline_create(c, "rmsnorm_b2", SPV_RMSNORM_B, {2}, 32)
+	// spec: EPI, ACC16, PROMO, WQ6
+	bp.mm_f32 = pipeline_create(c, "mm_f32", SPV_MM_Q, {0, 1, ACC16_PROMO, 0}, 32)
+	bp.mm_f16 = pipeline_create(c, "mm_f16", SPV_MM_Q, {1, 1, ACC16_PROMO, 0}, 32)
+	bp.mm_swiglu = pipeline_create(c, "mm_swiglu", SPV_MM_Q, {2, 1, ACC16_PROMO, 0}, 32)
+	bp.mm6 = pipeline_create(c, "mm_q6", SPV_MM_Q, {0, 1, ACC16_PROMO, 1}, 32)
+	bp.conv = pipeline_create(c, "conv_b", SPV_CONV_B, nil, 32)
+	bp.qkrope = pipeline_create(c, "qkrope_b", SPV_QKROPE_B, nil, 32)
+	bp.attn = pipeline_create(c, "attn_pre", SPV_ATTN_PRE, nil, 32)
+}
+
+@(private = "file")
+gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logical: u32, M: u32, a_off, c_off, ldc: u32, pair := false) {
+	push := [12]u32{M, n_logical, W.K, a_off, W.K, c_off, ldc, W.qs_off, W.d_off, 0, 0, 0}
+	ncols := pair ? 2 * n_logical : n_logical
+	cmd_dispatch(cb, m.ctx, p, (ncols + GEMM_BN - 1) / GEMM_BN, (M + GEMM_BM - 1) / GEMM_BM, 1, push[:])
+	cmd_barrier(cb)
+}
+
+@(private = "file")
+norm_b :: proc(m: ^Model, cb: vk.CommandBuffer, mode: int, M: u32, in_off, delta_off, postw, prew, res_out, x_off: u32) {
+	push := [8]u32{in_off, delta_off, postw, prew, res_out, x_off, 0, f32w(m.eps)}
+	cmd_dispatch(cb, m.ctx, mode == 1 ? bp.norm1 : bp.norm2, M, 1, 1, push[:])
+	cmd_barrier(cb)
+}
+
+// Record the forward pass for `n` tokens (positions m.pos ..). Returns index of the residual buffer holding the
+// last materialised residual (the final post-ffn delta is still pending in act.ffn_out).
+@(private = "file")
+record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
+	c := m.ctx
+	a := &m.act
+	// embeddings -> res[0]
+	{
+		E := m.tok_embd
+		push := [7]u32{E.K, E.ql_off, E.qh_off, E.sc_off, E.d_off, a.res[0], 0}
+		cmd_dispatch(cb, c, m.sh.embed, n, 1, 1, push[:])
+		cmd_barrier(cb)
+	}
+	cur := 0
+	for il in 0 ..< 24 {
+		L := &m.layers[il]
+		first := il == 0
+		nxt := 1 - cur
+		// operator input: x = norm(residual (+ pending ffn delta))
+		if first {
+			norm_b(m, cb, 1, n, a.res[cur], 0, 0, L.attn_norm, 0, a.xb * 2)
+			nxt = cur
+		} else {
+			norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[il - 1].post_ffn_norm, L.attn_norm, a.res[nxt], a.xb * 2)
+		}
+		cur = nxt
+		if !L.is_attn {
+			gemm_q4(m, cb, bp.mm_f32, L.in_proj, 3 * N_EMBD, n, a.xb * 2, a.big, 3 * N_EMBD)
+			push := [5]u32{a.big, a.mid * 2, L.conv_w, L.state_off, n}
+			cmd_dispatch(cb, c, bp.conv, N_EMBD / 128, 1, 1, push[:])
+			cmd_barrier(cb)
+			gemm_q4(m, cb, bp.mm_f32, L.out_proj, N_EMBD, n, a.mid * 2, a.op_out, N_EMBD)
+		} else {
+			gemm_q4(m, cb, bp.mm_f32, L.qkvg, QKVG_N, n, a.xb * 2, a.big, QKVG_N)
+			base: f32 = L.is_swa ? 10000.0 : 1000000.0
+			ff: u32 = L.is_swa ? 0xFFFFFFFF : m.rope_freqs
+			win: u32 = L.is_swa ? m.swa_window : 0
+			{
+				push := [12]u32{a.big, L.q_norm, L.k_norm, ff, L.k_off, L.v_off, L.cap, a.scratch * 2, f32w(base), f32w(m.eps), f32w(1.0 / 11.313708498984761), 0}
+				cmd_dispatch(cb, c, bp.qkrope, n, 24, 1, push[:])
+				cmd_barrier(cb)
+			}
+			{
+				push := [8]u32{a.scratch * 2, L.k_off, L.v_off, L.cap, win, a.mid * 2, a.big + 3072, n}
+				cmd_dispatch(cb, c, bp.attn, (n + 63) / 64, N_HEAD, 1, push[:])
+				cmd_barrier(cb)
+			}
+			gemm_q4(m, cb, bp.mm_f32, L.wo, N_EMBD, n, a.mid * 2, a.op_out, N_EMBD)
+		}
+		// FFN
+		nxt = 1 - cur
+		norm_b(m, cb, 2, n, a.res[cur], a.op_out, L.post_attn_norm, L.ffn_norm, a.res[nxt], a.xb * 2)
+		cur = nxt
+		gemm_q4(m, cb, bp.mm_swiglu, L.gateup, N_FF, n, a.xb * 2, a.ffn_h * 2, N_FF, pair = true)
+		gemm_q4(m, cb, bp.mm_f32, L.down, N_EMBD, n, a.ffn_h * 2, a.ffn_out, N_EMBD)
+	}
+	return cur
+}
+
+// Process `toks` (any length) starting at m.pos. Returns logits of the last token, or of every token.
 model_prefill :: proc(m: ^Model, toks: []i32, all_logits: bool) -> []f32 {
+	c := m.ctx
+	a := &m.act
 	out: [dynamic]f32
-	for t in toks {
-		l := model_decode(m, t)
-		if all_logits do append(&out, ..l)
+	if all_logits do reserve(&out, len(toks) * N_VOCAB)
+	for start := 0; start < len(toks); start += int(m.ubatch) {
+		n := u32(min(int(m.ubatch), len(toks) - start))
+		params_set(m, m.pos, toks[start:][:n])
+		cb := m.work_cb
+		cmd_begin(c, cb, true)
+		cur := record_batch(m, cb, n)
+		E := m.tok_embd
+		if !all_logits {
+			// LM head on the last row only (fused residual update + final norm in the matvec prologue)
+			push := [16]u32{E.K, E.N, E.ql_off, E.qh_off, a.res[cur] + (n - 1) * N_EMBD, a.ffn_out + (n - 1) * N_EMBD, m.layers[23].post_ffn_norm, m.output_norm, a.scratch, a.logits, E.sc_off, E.d_off, 0, 0, 0, f32w(m.eps)}
+			cmd_dispatch(cb, c, m.sh.mv_q6_res, (E.N + 31) / 32, 1, 1, push[:])
+			cmd_barrier(cb)
+			region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.logits * 4), dstOffset = 0, size = N_VOCAB * 4}
+			vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
+		} else {
+			norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[23].post_ffn_norm, m.output_norm, a.res[1 - cur], a.xb * 2)
+			for r0: u32 = 0; r0 < n; r0 += LM_ROWS {
+				rows := min(LM_ROWS, n - r0)
+				push := [12]u32{rows, E.N, E.K, a.xb * 2 + r0 * N_EMBD, E.K, a.logits, N_VOCAB, E.ql_off, E.d_off, E.qh_off, E.sc_off, 0}
+				cmd_dispatch(cb, c, bp.mm6, (E.N + GEMM_BN - 1) / GEMM_BN, (rows + GEMM_BM - 1) / GEMM_BM, 1, push[:])
+				cmd_barrier(cb)
+				region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.logits * 4), dstOffset = vk.DeviceSize(r0) * N_VOCAB * 4, size = vk.DeviceSize(rows) * N_VOCAB * 4}
+				vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
+				cmd_barrier(cb)
+			}
+		}
+		hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
+		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+		cmd_end(cb)
+		submit_wait(c, cb)
+		m.pos += n
+		if all_logits do append(&out, ..([^]f32)(m.io.mapped)[:int(n) * N_VOCAB])
 	}
 	if all_logits do return out[:]
 	return ([^]f32)(m.io.mapped)[:N_VOCAB]

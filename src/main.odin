@@ -9,6 +9,7 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import "base:intrinsics"
+import vk "vendor:vulkan"
 
 Args :: struct {
 	cmd:      string,
@@ -80,6 +81,38 @@ main :: proc() {
 	case "mem":   cmd_mem(&ctx, a)
 	case "dbg":   cmd_dbg(&ctx, a)
 	case "logits": cmd_logits(&ctx, a)
+	case "bw":
+		m: Model
+		if !model_load(&m, &ctx, a.model, 512, 512) do return
+		spv := #load("../build/shaders/bwtest.spv")
+		p := pipeline_create(&ctx, "bw", spv, nil, 32)
+		n4 := u32(m.weights.size / 16)
+		for grid in ([]u32{46, 92, 184, 368, 736, 1472}) {
+			cb := m.work_cb
+			cmd_begin(&ctx, cb, true)
+			vk.CmdResetQueryPool(cb, ctx.query_pool, 0, 2)
+			vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, ctx.query_pool, 0)
+			for _ in 0 ..< 10 {
+				push := [2]u32{n4, m.act.scratch}
+				cmd_dispatch(cb, &ctx, p, grid, 1, 1, push[:])
+			}
+			vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, ctx.query_pool, 1)
+			cmd_end(cb)
+			submit_wait(&ctx, cb)
+			ts: [2]u64
+			vk.GetQueryPoolResults(ctx.device, ctx.query_pool, 0, 2, 16, &ts[0], 8, {._64, .WAIT})
+			dt := f64(ts[1] - ts[0]) * ctx.timestamp_ns * 1e-9
+			fmt.printfln("grid %5d: %.1f GB/s", grid, 10 * f64(m.weights.size) / dt / 1e9)
+		}
+	case "prof":
+		prof.enabled = true
+		if g := os.get_env("GOJO_GRID", context.temp_allocator); g != "" do MV_GRID = u32(atoi(g))
+		if g := os.get_env("GOJO_RS", context.temp_allocator); g != "" do RPW_SWIGLU = u32(atoi(g))
+		if g := os.get_env("GOJO_RD", context.temp_allocator); g != "" do RPW_DOWN = u32(atoi(g))
+		m: Model
+		if !model_load(&m, &ctx, a.model, u32(a.n_ctx > 0 ? a.n_ctx : 4096), u32(a.ubatch)) do return
+		for i in 0 ..< max(a.n_prompt, 1) do model_decode(&m, 1)
+		prof_report(&m)
 	case: usage(); os.exit(1)
 	}
 }
@@ -244,6 +277,7 @@ cmd_kld :: proc(ctx: ^VkCtx, a: Args) {
 	per_chunk := (n_ctx - 1 - first) * nv
 	if a.chunks >= 0 do n_chunk = min(n_chunk, a.chunks)
 	m: Model
+	m.all_logits = true
 	if !model_load(&m, ctx, a.model, u32(n_ctx), u32(min(a.ubatch, n_ctx))) do return
 	st: KLD_Stats
 	t0 := time.tick_now()
@@ -317,6 +351,7 @@ mem_copy :: proc(dst: rawptr, src: rawptr, n: int) {
 // write raw f32 logits [T, vocab] for the given tokens to -f
 cmd_logits :: proc(ctx: ^VkCtx, a: Args) {
 	m: Model
+	m.all_logits = true
 	if !model_load(&m, ctx, a.model, 4096, u32(a.ubatch)) do return
 	toks: [dynamic]i32
 	for s in strings.split(a.tokens, ",") do append(&toks, i32(atoi(s)))
