@@ -111,7 +111,7 @@ create_batched_pipelines :: proc(m: ^Model) {
 		bp.mmv_dn[t] = pipeline_create(c, "mmv_down", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
 		bp.mmv_sq[t] = pipeline_create(c, "mmv_2048x2048", SPV_MMV_Q4, {t, 0, MMV_RPW_SQ}, 32)
 		bp.mmv_conv[t] = pipeline_create(c, "mmv_conv", SPV_MMV_Q4, {t, 2, 1}, 32)
-		bp.lmh[t] = pipeline_create(c, "lmh_argmax", SPV_MMV_Q6A, {t, 2}, 32)
+		bp.lmh[t] = pipeline_create(c, "lmh_argmax", SPV_MMV_Q6A, {t, t >= 7 ? 1 : 2}, 32) // RPW 2 spills at T >= 7
 		bp.mmv_sw[t] = pipeline_create(c, "mmv_sw", SPV_MMV_Q4, {t, 1, max(MMV_RPW / 2, 1)}, 32)
 	}
 	bp.argmax = pipeline_create(c, "argmax", SPV_ARGMAX, nil, 32)
