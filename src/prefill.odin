@@ -26,7 +26,7 @@ SPV_QKROPE_B :: #load("../build/shaders/qkrope_b.spv")
 SPV_ATTN_PRE :: #load("../build/shaders/attn_pre.spv")
 SPV_ATTN_CM2 :: #load("../build/shaders/attn_cm2.spv")
 ATTN_CM2 := true
-ATTN_CFG: [3]u32 = {128, 64, 64}
+ATTN_CFG: [4]u32 = {128, 64, 16, 1}
 
 GEMM_BM :: 128
 GEMM_BN :: 128
@@ -80,7 +80,7 @@ create_batched_pipelines :: proc(m: ^Model) {
 	if os.get_env("GOJO_NOATTN2", context.temp_allocator) != "" do ATTN_CM2 = false
 	if g := os.get_env("GOJO_ATTN2", context.temp_allocator); g != "" {
 		f := strings.split(g, ",", context.temp_allocator)
-		for i in 0 ..< 3 do ATTN_CFG[i] = u32(atoi(f[i]))
+		for i in 0 ..< 4 do ATTN_CFG[i] = u32(atoi(f[i]))
 	}
 	ATTN_CM2 = ATTN_CM2 && c.coopmat2
 	if ATTN_CM2 do bp.attn2 = pipeline_create(c, "attn_cm2", SPV_ATTN_CM2, ATTN_CFG[:], 0)
@@ -161,7 +161,7 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 			}
 			{
 				push := [8]u32{a.scratch * 2, L.k_off, L.v_off, L.cap, win, a.mid * 2, a.big + 3072, n}
-				if ATTN_CM2 do cmd_dispatch(cb, c, bp.attn2, (n + ATTN_CFG[1] - 1) / ATTN_CFG[1], N_HEAD, 1, push[:])
+				if ATTN_CM2 do cmd_dispatch(cb, c, bp.attn2, (n + ATTN_CFG[1] / (ATTN_CFG[3] == 1 ? 4 : 1) - 1) / (ATTN_CFG[1] / (ATTN_CFG[3] == 1 ? 4 : 1)), ATTN_CFG[3] == 1 ? N_KV : N_HEAD, 1, push[:])
 				else do cmd_dispatch(cb, c, bp.attn, (n + 15) / 16, N_KV, 1, push[:])
 				cmd_barrier(cb)
 			}

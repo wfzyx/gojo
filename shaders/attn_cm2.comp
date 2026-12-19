@@ -14,6 +14,8 @@ layout(local_size_x_id = 0) in;
 layout(constant_id = 0) const uint NT = 128;
 layout(constant_id = 1) const uint Br = 64;
 layout(constant_id = 2) const uint Bc = 64;
+layout(constant_id = 3) const uint FOLD = 0;    // 1: rows = (token, head-in-group) for the 4 query heads of one KV head
+const uint G = FOLD == 1 ? 4 : 1;               // rows per token
 const uint D = 128;
 
 layout(binding = 1, std430) buffer AF { float act[]; };
@@ -36,27 +38,36 @@ float Max(const in uint r, const in uint c, const in float a, const in float b) 
 
 // mask: key position kp0 + col vs query position qp0 + row
 float maskS(const in uint r, const in uint c, const in float e, const in uint qp0, const in uint kp0, const in uint win) {
-    const uint qp = qp0 + r, kp = kp0 + c;
+    const uint qp = qp0 + r / G, kp = kp0 + c;
     const bool ok = kp <= qp && (win == 0 || qp - kp < win);
     return ok ? e : NEG;
 }
 float zeroMasked(const in uint r, const in uint c, const in float e, const in uint qp0, const in uint kp0, const in uint win) {
-    const uint qp = qp0 + r, kp = kp0 + c;
+    const uint qp = qp0 + r / G, kp = kp0 + c;
     const bool ok = kp <= qp && (win == 0 || qp - kp < win);
     return ok ? e : 0.0;
 }
 float gateMul(const in uint r, const in uint c, const in float e, const in uint tok0, const in uint qh) {
-    const uint tok = min(tok0 + r, pc.ntok - 1);
-    const float g = act[pc.gate_off + tok * 3088 + qh];
+    const uint tok = min(tok0 + r / G, pc.ntok - 1);
+    const float g = act[pc.gate_off + tok * 3088 + qh + (FOLD == 1 ? r % G : 0)];
     return e / (1.0 + exp(-g));
+}
+float16_t foldLoadQ(const in uint r, const in uint c, const in float16_t e, const in uint tok0, const in uint h) {
+    const uint tok = tok0 + r / G;
+    return tok < pc.ntok ? act_h[pc.q_off + tok * 2048 + (h * 4 + r % G) * D + c] : float16_t(0.0);
+}
+float foldStore(const in uint r, const in uint c, const in float e, const in uint tok0, const in uint h) {
+    const uint tok = tok0 + r / G;
+    if (tok < pc.ntok) act_h[pc.out_off + tok * 2048 + (h * 4 + r % G) * D + c] = float16_t(e);
+    return e;
 }
 
 void main() {
-    const uint qh = gl_WorkGroupID.y, h = qh >> 2;
-    const uint tok0 = gl_WorkGroupID.x * Br;
+    const uint qh = FOLD == 1 ? gl_WorkGroupID.y * 4 : gl_WorkGroupID.y, h = qh >> 2;
+    const uint tok0 = gl_WorkGroupID.x * (Br / G);
     const uint p0 = p_pos;
     const uint qp0 = p0 + tok0;
-    const uint qlast = p0 + min(tok0 + Br, pc.ntok) - 1;
+    const uint qlast = p0 + min(tok0 + Br / G, pc.ntok) - 1;
     uint klo = pc.window > 0 && qp0 + 1 > pc.window ? qp0 + 1 - pc.window : 0;
     klo -= klo % Bc;
     const uint khi = qlast + 1;
@@ -70,7 +81,11 @@ void main() {
     tensorViewNV<2, false, 1, 0> TV = createTensorViewNV(2, false, 1, 0);
 
     coopmat<float16_t, gl_ScopeWorkgroup, Br, D, gl_MatrixUseA> Q;
-    coopMatLoadTensorNV(Q, act_h, pc.q_off + qh * D, sliceTensorLayoutNV(LQ, tok0, Br, 0, D));
+    if (FOLD == 1) {
+        coopmat<float16_t, gl_ScopeWorkgroup, Br, D, gl_MatrixUseAccumulator> Qa = coopmat<float16_t, gl_ScopeWorkgroup, Br, D, gl_MatrixUseAccumulator>(0.0);
+        coopMatPerElementNV(Qa, Qa, foldLoadQ, tok0, h);
+        Q = coopmat<float16_t, gl_ScopeWorkgroup, Br, D, gl_MatrixUseA>(Qa);
+    } else coopMatLoadTensorNV(Q, act_h, pc.q_off + qh * D, sliceTensorLayoutNV(LQ, tok0, Br, 0, D));
 
     ACC(Br, D) O = ACC(Br, D)(0.0);
     ACC(Br, Bc) M = ACC(Br, Bc)(NEG);
@@ -111,6 +126,7 @@ void main() {
     coopMatReduceNV(Ld, L, gl_CooperativeMatrixReduceRowNV, smearReduce);
     O /= Ld;
     coopMatPerElementNV(O, O, gateMul, tok0, qh);
+    if (FOLD == 1) { coopMatPerElementNV(O, O, foldStore, tok0, h); return; }
     coopmat<float16_t, gl_ScopeWorkgroup, Br, D, gl_MatrixUseAccumulator> Oh = coopmat<float16_t, gl_ScopeWorkgroup, Br, D, gl_MatrixUseAccumulator>(O);
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> LO = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
     LO = setTensorLayoutDimensionNV(LO, pc.ntok, D);
