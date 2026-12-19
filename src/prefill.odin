@@ -17,21 +17,25 @@ LM_ROWS :: 128 // rows per LM-head GEMM chunk when all logits are requested
 Batched :: struct {
 	norm1, norm2:                    Pipeline,
 	mm_f32, mm_f16, mm_swiglu, mm6: Pipeline,
+	mm_f32_s:                       Pipeline, // BM = 64 variant for narrow outputs
 	conv, qkrope, attn:              Pipeline,
 }
 bp: Batched
 
 ACC16_PROMO: u32 = 4
+MM_ACC16: u32 = 1
+SMALL_BM_N: u32 = 2048 // use BM=64 tiles when N <= this
 
 create_batched_pipelines :: proc(m: ^Model) {
 	c := m.ctx
 	bp.norm1 = pipeline_create(c, "rmsnorm_b1", SPV_RMSNORM_B, {1}, 32)
 	bp.norm2 = pipeline_create(c, "rmsnorm_b2", SPV_RMSNORM_B, {2}, 32)
-	// spec: EPI, ACC16, PROMO, WQ6
-	bp.mm_f32 = pipeline_create(c, "mm_f32", SPV_MM_Q, {0, 1, ACC16_PROMO, 0}, 32)
-	bp.mm_f16 = pipeline_create(c, "mm_f16", SPV_MM_Q, {1, 1, ACC16_PROMO, 0}, 32)
-	bp.mm_swiglu = pipeline_create(c, "mm_swiglu", SPV_MM_Q, {2, 1, ACC16_PROMO, 0}, 32)
-	bp.mm6 = pipeline_create(c, "mm_q6", SPV_MM_Q, {0, 1, ACC16_PROMO, 1}, 32)
+	// spec: EPI, ACC16, WARPS_M, WQ6, FM, NT, FN
+	bp.mm_f32 = pipeline_create(c, "mm_f32", SPV_MM_Q, {0, MM_ACC16, 2, 0, 4, 128, 4}, 32)
+	bp.mm_f32_s = pipeline_create(c, "mm_f32_s", SPV_MM_Q, {0, MM_ACC16, 2, 0, 2, 128, 4}, 32)
+	bp.mm_f16 = pipeline_create(c, "mm_f16", SPV_MM_Q, {1, MM_ACC16, 2, 0, 4, 128, 4}, 32)
+	bp.mm_swiglu = pipeline_create(c, "mm_swiglu", SPV_MM_Q, {2, MM_ACC16, 2, 0, 4, 128, 4}, 32)
+	bp.mm6 = pipeline_create(c, "mm_q6", SPV_MM_Q, {0, MM_ACC16, 2, 1, 4, 128, 4}, 32)
 	bp.conv = pipeline_create(c, "conv_b", SPV_CONV_B, nil, 32)
 	bp.qkrope = pipeline_create(c, "qkrope_b", SPV_QKROPE_B, nil, 32)
 	bp.attn = pipeline_create(c, "attn_pre", SPV_ATTN_PRE, nil, 32)
@@ -41,7 +45,10 @@ create_batched_pipelines :: proc(m: ^Model) {
 gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logical: u32, M: u32, a_off, c_off, ldc: u32, pair := false) {
 	push := [12]u32{M, n_logical, W.K, a_off, W.K, c_off, ldc, W.qs_off, W.d_off, 0, 0, 0}
 	ncols := pair ? 2 * n_logical : n_logical
-	cmd_dispatch(cb, m.ctx, p, (ncols + GEMM_BN - 1) / GEMM_BN, (M + GEMM_BM - 1) / GEMM_BM, 1, push[:])
+	pp := p
+	bm: u32 = GEMM_BM
+	if p.pipe == bp.mm_f32.pipe && ncols <= SMALL_BM_N {pp = bp.mm_f32_s; bm = 64}
+	cmd_dispatch(cb, m.ctx, pp, (ncols + GEMM_BN - 1) / GEMM_BN, (M + bm - 1) / bm, 1, push[:])
 	cmd_barrier(cb)
 }
 
@@ -81,7 +88,10 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 		if !L.is_attn {
 			gemm_q4(m, cb, bp.mm_f32, L.in_proj, 3 * N_EMBD, n, a.xb * 2, a.big, 3 * N_EMBD)
 			push := [5]u32{a.big, a.mid * 2, L.conv_w, L.state_off, n}
-			cmd_dispatch(cb, c, bp.conv, N_EMBD / 128, 1, 1, push[:])
+			cmd_dispatch(cb, c, bp.conv, n * N_EMBD / 256, 1, 1, push[:])
+			cmd_barrier(cb)
+			sc := vk.BufferCopy{srcOffset = vk.DeviceSize(L.state_off + 6 * N_EMBD) * 4, dstOffset = vk.DeviceSize(L.state_off) * 4, size = 6 * N_EMBD * 4}
+			vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &sc)
 			cmd_barrier(cb)
 			gemm_q4(m, cb, bp.mm_f32, L.out_proj, N_EMBD, n, a.mid * 2, a.op_out, N_EMBD)
 		} else {
@@ -122,6 +132,12 @@ model_prefill :: proc(m: ^Model, toks: []i32, all_logits: bool) -> []f32 {
 		params_set(m, m.pos, toks[start:][:n])
 		cb := m.work_cb
 		cmd_begin(c, cb, true)
+		if prof.enabled {
+			vk.CmdResetQueryPool(cb, c.query_pool, 0, 1024)
+			vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, c.query_pool, 0)
+			prof.names[0] = "start"
+			prof.n = 1
+		}
 		cur := record_batch(m, cb, n)
 		E := m.tok_embd
 		if !all_logits {

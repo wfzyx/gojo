@@ -310,7 +310,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	a.big = A(&o, M * 3 * N_EMBD)                 // f32 [M, 6144] / [M, 3088]
 	ci: u32 = 0
 	for &L in m.layers {
-		if !L.is_attn {L.state_off = A(&o, N_EMBD * 6); ci += 1}
+		if !L.is_attn {L.state_off = A(&o, N_EMBD * 6 * 2); ci += 1}
 	}
 	a.total = o
 	m.acts = buffer_create(ctx, int(o) * 4, .Device)

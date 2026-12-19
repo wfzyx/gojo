@@ -1,23 +1,25 @@
 #version 450
-// Batched LFM short conv: bcx f32 [M, 6144] = [b | c | x] -> y f16 [M, 2048]; one thread per channel.
-// Causal depthwise conv (L=7) over [state(6), b*x], rolling state updated after the last token.
+// Batched LFM short conv: bcx f32 [M, 6144] = [b | c | x] -> y f16 [M, 2048]. One thread per (token, channel).
+// Causal depthwise conv (L=7) over [state(6), b*x]; threads owning the last 6 tokens roll the state.
 #include "common.glsl"
-layout(local_size_x = 128) in;
+layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint bcx_off, y_off, convw_off, state_off, ntok; } pc;
 void main() {
-    const uint ch = gl_GlobalInvocationID.x;
-    float w[7];
-    [[unroll]] for (uint k = 0; k < 7; k++) w[k] = w_f32[pc.convw_off + ch * 7 + k];
-    float s[6];
-    [[unroll]] for (uint k = 0; k < 6; k++) s[k] = act[pc.state_off + ch * 6 + k];
-    for (uint t = 0; t < pc.ntok; t++) {
-        const uint o = pc.bcx_off + t * 6144;
-        const float bx = act[o + ch] * act[o + 4096 + ch];
-        float conv = bx * w[6];
-        [[unroll]] for (uint k = 0; k < 6; k++) conv += s[k] * w[k];
-        act_h[pc.y_off + t * 2048 + ch] = float16_t(act[o + 2048 + ch] * conv);
-        [[unroll]] for (uint k = 0; k < 5; k++) s[k] = s[k + 1];
-        s[5] = bx;
+    const uint ch = gl_GlobalInvocationID.x & 2047u, t = gl_GlobalInvocationID.x >> 11;
+    if (t >= pc.ntok) return;
+    float conv = 0.0;
+    float win[7];
+    [[unroll]] for (uint k = 0; k < 7; k++) {
+        const int tt = int(t) - 6 + int(k);
+        float v;
+        if (tt >= 0) { const uint o = pc.bcx_off + uint(tt) * 6144; v = act[o + ch] * act[o + 4096 + ch]; }
+        else v = act[pc.state_off + ch * 6 + uint(6 + tt)];
+        win[k] = v;
+        conv += v * w_f32[pc.convw_off + ch * 7 + k];
     }
-    [[unroll]] for (uint k = 0; k < 6; k++) act[pc.state_off + ch * 6 + k] = s[k];
+    act_h[pc.y_off + t * 2048 + ch] = float16_t(act[pc.bcx_off + t * 6144 + 2048 + ch] * conv);
+    // new state goes to the second slot (copied back by the host-recorded transfer) so no reader races it
+    if (t == pc.ntok - 1) {
+        [[unroll]] for (uint k = 0; k < 6; k++) act[pc.state_off + 6 * 2048 + ch * 6 + k] = win[k + 1];
+    }
 }

@@ -104,6 +104,19 @@ main :: proc() {
 			dt := f64(ts[1] - ts[0]) * ctx.timestamp_ns * 1e-9
 			fmt.printfln("grid %5d: %.1f GB/s", grid, 10 * f64(m.weights.size) / dt / 1e9)
 		}
+	case "profp":
+		if g := os.get_env("GOJO_ACC16", context.temp_allocator); g != "" do MM_ACC16 = u32(atoi(g))
+		if g := os.get_env("GOJO_PROMO", context.temp_allocator); g != "" do ACC16_PROMO = u32(atoi(g))
+		if g := os.get_env("GOJO_SMALLN", context.temp_allocator); g != "" do SMALL_BM_N = u32(atoi(g))
+		m: Model
+		if !model_load(&m, &ctx, a.model, u32(a.n_ctx > 0 ? a.n_ctx : 4096), u32(a.ubatch)) do return
+		toks := make([]i32, a.n_prompt)
+		for &t in toks do t = 1000
+		model_prefill(&m, toks, false)
+		model_reset(&m)
+		prof.enabled = true
+		model_prefill(&m, toks, false)
+		prof_report(&m)
 	case "prof":
 		prof.enabled = true
 		if g := os.get_env("GOJO_GRID", context.temp_allocator); g != "" do MV_GRID = u32(atoi(g))
