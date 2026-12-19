@@ -7,18 +7,20 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint T = 8;      // tokens (pipeline per token count)
-layout(constant_id = 1) const uint EPI = 0;    // 0: f32 store, 1: swiglu (rows r and r+N) -> f16
+layout(constant_id = 1) const uint EPI = 0;    // 0: f32 store, 1: swiglu (rows r and r+N) -> f16,
+                                               // 2: LFM short conv over rows [b r | c r+N | x r+2N] -> f16 (verify)
 layout(constant_id = 2) const uint RPW = 2;    // logical rows per warp
 
 layout(push_constant) uniform PC {
     uint M, N, K, a_off;          // a_off in halves
     uint lda, c_off, ldc, qs_off; // c_off: f32 elements (EPI 0) / halves (EPI 1); qs_off in uvec4 units
     uint d_off, kc, pad0, pad1;   // kc: K chunk (multiple of 32, <= 2048, divides K)
+    uint convw_off, state_off, hist_off, pad2;   // EPI 2: conv weights [N][7], state [N][6], per-token post-states
 } pc;
 
 const uint NBMAX = 64;                       // blocks per chunk
 shared uvec4 xs[T * 4 * NBMAX];              // [t][c][b]: uvec4 c (8 halves) of block b
-const uint NR = EPI == 1 ? 2 : 1;
+const uint NR = EPI == 1 ? 2 : (EPI == 2 ? 3 : 1);
 
 f16vec2 nib2(uint a, uint b) { return unpackFloat2x16(a | (b << 16) | 0x64006400u) - f16vec2(float16_t(1032.0)); }
 
@@ -70,6 +72,32 @@ void main() {
                 }
             }
         }
+    }
+    if (EPI == 2) {
+        // causal depthwise conv (L=7) over [state(6), b*x of tokens 0..t]; one lane per channel row
+        [[unroll]] for (uint i = 0; i < RPW; i++) {
+            const uint ch = r0 + i;
+            float bx[T], cc[T];
+            [[unroll]] for (uint t = 0; t < T; t++) {
+                bx[t] = subgroupAdd(acc[i][0][t]) * subgroupAdd(acc[i][NR - 1][t]);
+                cc[t] = subgroupAdd(acc[i][NR > 1 ? 1 : 0][t]);
+            }
+            if (lane == 0 && ch < pc.N) {
+                float win[7], w7[7];
+                [[unroll]] for (uint k = 0; k < 6; k++) win[k] = act[pc.state_off + ch * 6 + k];
+                [[unroll]] for (uint k = 0; k < 7; k++) w7[k] = w_f32[pc.convw_off + ch * 7 + k];
+                [[unroll]] for (uint t = 0; t < T; t++) {
+                    if (t < pc.M) {
+                        win[6] = bx[t];
+                        float conv = 0.0;
+                        [[unroll]] for (uint k = 0; k < 7; k++) conv += win[k] * w7[k];
+                        act_h[pc.c_off + t * pc.ldc + ch] = float16_t(cc[t] * conv);
+                        [[unroll]] for (uint k = 0; k < 6; k++) { win[k] = win[k + 1]; act[pc.hist_off + t * 12288 + ch * 6 + k] = win[k]; }
+                    }
+                }
+            }
+        }
+        return;
     }
     [[unroll]] for (uint i = 0; i < RPW; i++) {
         const uint lr = r0 + i;

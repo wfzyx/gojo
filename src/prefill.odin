@@ -19,6 +19,7 @@ MMV_T :: 8 // max tokens per verify pass
 MMV_KC: u32 = 2048
 MMV_RPW: u32 = 2
 NO_MMV := false
+FUSE_CONV := true // verify: short conv fused into the in_proj epilogue
 MMV_RPW_SQ: u32 = 1 // rows per warp for the small N=2048 projections (more workgroups in flight)
 SPV_MM_CM2_DV :: #load("../build/shaders/mm_cm2_dv.spv")
 USE_CM2 := true
@@ -51,7 +52,7 @@ Batched :: struct {
 	cm2_f32, cm2_swiglu, cm2_f32_s, cm2_swiglu_s: Pipeline, // BM = 64 variant for narrow outputs
 	conv, qkrope, attn, attn2:       Pipeline,
 	mmv_f32, mmv_sw, lmh:            [MMV_T + 1]Pipeline, // indexed by token count
-	mmv_dn, mmv_sq:                  [MMV_T + 1]Pipeline, // same kernel as mmv_f32, separate names for profiling: K=7680 down, N=2048 out-projections
+	mmv_dn, mmv_sq, mmv_conv:        [MMV_T + 1]Pipeline, // same kernel as mmv_f32, separate names for profiling: K=7680 down, N=2048 out-projections
 	argmax:                          Pipeline,
 	mmv_tc_f32, mmv_tc_sw:           Pipeline,
 }
@@ -93,6 +94,7 @@ create_batched_pipelines :: proc(m: ^Model) {
 	if g := os.get_env("GOJO_KC", context.temp_allocator); g != "" do MMV_KC = u32(atoi(g))
 	if g := os.get_env("GOJO_MRPW", context.temp_allocator); g != "" do MMV_RPW = u32(atoi(g))
 	if os.get_env("GOJO_NOMMV", context.temp_allocator) != "" do NO_MMV = true
+	if os.get_env("GOJO_NOFUSECONV", context.temp_allocator) != "" do FUSE_CONV = false
 	if g := os.get_env("GOJO_SQRPW", context.temp_allocator); g != "" do MMV_RPW_SQ = u32(atoi(g))
 	if os.get_env("GOJO_MMVOLD", context.temp_allocator) != "" do MMV_OLD = true
 	tcu: u32 = 4
@@ -103,6 +105,7 @@ create_batched_pipelines :: proc(m: ^Model) {
 		bp.mmv_f32[t] = pipeline_create(c, "mmv_f32", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
 		bp.mmv_dn[t] = pipeline_create(c, "mmv_down", SPV_MMV_Q4, {t, 0, MMV_RPW}, 32)
 		bp.mmv_sq[t] = pipeline_create(c, "mmv_2048x2048", SPV_MMV_Q4, {t, 0, MMV_RPW_SQ}, 32)
+		bp.mmv_conv[t] = pipeline_create(c, "mmv_conv", SPV_MMV_Q4, {t, 2, 1}, 32)
 		bp.lmh[t] = pipeline_create(c, "lmh_argmax", SPV_MMV_Q6A, {t, 2}, 32)
 		bp.mmv_sw[t] = pipeline_create(c, "mmv_sw", SPV_MMV_Q4, {t, 1, max(MMV_RPW / 2, 1)}, 32)
 	}
@@ -131,7 +134,7 @@ gemm_q4 :: proc(m: ^Model, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logica
 		sw := p.pipe == bp.mm_swiglu.pipe
 		kc := W.K <= MMV_KC ? W.K : (W.K % MMV_KC == 0 ? MMV_KC : 1920)
 		assert(W.K % kc == 0)
-		pc := [12]u32{M, n_logical, W.K, a_off, W.K, c_off, ldc, W.qs_off, W.d_off, kc, 0, 0}
+		pc := [16]u32{M, n_logical, W.K, a_off, W.K, c_off, ldc, W.qs_off, W.d_off, kc, 0, 0, 0, 0, 0, 0}
 		rows_per_wg: u32 = 8 * (sw ? max(MMV_RPW / 2, 1) : MMV_RPW)
 		sq := !sw && W.K <= 2048 && n_logical == 2048
 		if sq do rows_per_wg = 8 * MMV_RPW_SQ
@@ -198,7 +201,14 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 				cmd_barrier(cb)
 			}
 		}
-		if !L.is_attn {
+		if !L.is_attn && m.verify && n <= MMV_T && !NO_MMV && FUSE_CONV {
+			// in_proj with the short conv in its epilogue (writes y f16 and per-token conv history directly)
+			W := L.in_proj
+			pc := [16]u32{n, N_EMBD, W.K, a.xb * 2, W.K, a.mid * 2, N_EMBD, W.qs_off, W.d_off, W.K, 0, 0, L.conv_w, L.state_off, L.hist_off, 0}
+			cmd_dispatch(cb, c, bp.mmv_conv[n], N_EMBD / 8, 1, 1, pc[:])
+			cmd_barrier(cb)
+			gemm_q4(m, cb, bp.mm_f32, L.out_proj, N_EMBD, n, a.mid * 2, a.op_out, N_EMBD)
+		} else if !L.is_attn {
 			gemm_q4(m, cb, bp.mm_f32, L.in_proj, 3 * N_EMBD, n, a.xb * 2, a.big, 3 * N_EMBD)
 			push := [6]u32{a.big, a.mid * 2, L.conv_w, L.state_off, n, m.verify ? L.hist_off : 0}
 			cmd_dispatch(cb, c, bp.conv, n * N_EMBD / 256, 1, 1, push[:])
