@@ -7,6 +7,9 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_NV_cooperative_matrix2 : enable
+#ifdef DECODE_VEC
+#extension GL_NV_cooperative_matrix_decode_vector : enable
+#endif
 #extension GL_EXT_buffer_reference : enable
 #extension GL_EXT_control_flow_attributes : enable
 
@@ -39,6 +42,17 @@ float16_t decodeQ4(const in decodeBufQ4 bl, const in uint blockCoords[2], const 
     return (float16_t(q) - float16_t(8.0)) * d;
 }
 
+#ifdef DECODE_VEC
+f16vec4 decodeQ4_v(const in decodeBufQ4 bl, const in uint blockCoords[2], const in uint coordInBlock[2]) {
+    const float16_t d = w_f16[pc.d_off + blockCoords[0] * (pc.K / 32) + blockCoords[1]];
+    const uint idx = coordInBlock[1];
+    const uint q4 = (bl.block.qs[(idx & 15u) >> 2] >> ((idx >> 4) << 2)) & 0x0F0F0F0Fu;
+    return f16vec4((vec4(unpack8(q4)) - vec4(8.0)) * vec4(float(d)));
+}
+#define DECODE decodeQ4, decodeQ4_v
+#else
+#define DECODE decodeQ4
+#endif
 #define CA  coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA>
 #define CB  coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB>
 #define C16 coopmat<float16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>
@@ -68,11 +82,11 @@ void main() {
         for (uint kt = k0; kt < kend; kt++) {
             CA a; CB b;
             coopMatLoadTensorNV(b, act_h, pc.b_off & ~7u, sliceTensorLayoutNV(LB, tok0, BN, kt * BK, BK), TV);
-            coopMatLoadTensorNV(a, wq, pc.qs_off, sliceTensorLayoutNV(LA, row0, BM, kt * BK, BK), decodeQ4);
+            coopMatLoadTensorNV(a, wq, pc.qs_off, sliceTensorLayoutNV(LA, row0, BM, kt * BK, BK), DECODE);
             s = coopMatMulAdd(a, b, s);
             if (EPI == 1) {
                 CA au;
-                coopMatLoadTensorNV(au, wq, pc.qs_off, sliceTensorLayoutNV(LA, pc.N + row0, BM, kt * BK, BK), decodeQ4);
+                coopMatLoadTensorNV(au, wq, pc.qs_off, sliceTensorLayoutNV(LA, pc.N + row0, BM, kt * BK, BK), DECODE);
                 su = coopMatMulAdd(au, b, su);
             }
         }

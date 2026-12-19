@@ -9,6 +9,7 @@ import vk "vendor:vulkan"
 SPV_RMSNORM_B :: #load("../build/shaders/rmsnorm_b.spv")
 SPV_MM_Q :: #load("../build/shaders/mm_q.spv")
 SPV_MM_CM2 :: #load("../build/shaders/mm_cm2.spv")
+SPV_MM_CM2_DV :: #load("../build/shaders/mm_cm2_dv.spv")
 USE_CM2 := true
 CM2_WHICH: u32 = 3
 CM2_BM: u32 = 128
@@ -54,8 +55,9 @@ create_batched_pipelines :: proc(m: ^Model) {
 	bp.mm_swiglu = pipeline_create(c, "mm_swiglu", SPV_MM_Q, {2, MM_ACC16, 2, 0, 4, 128, 4}, 32)
 	bp.mm6 = pipeline_create(c, "mm_q6", SPV_MM_Q, {0, MM_ACC16, 2, 1, 4, 128, 4}, 32)
 	if c.coopmat2 && USE_CM2 {
-		bp.cm2_f32 = pipeline_create(c, "cm2_f32", SPV_MM_CM2, {CM2_NT, CM2_BM, CM2_BN, 32, 0, CM2_UNROLL}, 0)
-		bp.cm2_swiglu = pipeline_create(c, "cm2_swiglu", SPV_MM_CM2, {CM2_NT, CM2_BM, CM2_BN, 32, 1, CM2_UNROLL}, 0)
+		cm2_spv := c.coopmat2_dv && os.get_env("GOJO_NODV", context.temp_allocator) == "" ? SPV_MM_CM2_DV : SPV_MM_CM2
+		bp.cm2_f32 = pipeline_create(c, "cm2_f32", cm2_spv, {CM2_NT, CM2_BM, CM2_BN, 32, 0, CM2_UNROLL}, 0)
+		bp.cm2_swiglu = pipeline_create(c, "cm2_swiglu", cm2_spv, {CM2_NT, CM2_BM, CM2_BN, 32, 1, CM2_UNROLL}, 0)
 	} else do USE_CM2 = false
 	bp.conv = pipeline_create(c, "conv_b", SPV_CONV_B, nil, 32)
 	bp.qkrope = pipeline_create(c, "qkrope_b", SPV_QKROPE_B, nil, 32)

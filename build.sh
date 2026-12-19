@@ -10,5 +10,8 @@ for f in shaders/*.comp; do
     glslc --target-env=vulkan1.3 -O -Ishaders -o "$out" "$f"
   fi
 done
+if [[ ! -f build/shaders/mm_cm2_dv.spv || shaders/mm_cm2.comp -nt build/shaders/mm_cm2_dv.spv ]]; then
+  glslc --target-env=vulkan1.3 -O -Ishaders -DDECODE_VEC -o build/shaders/mm_cm2_dv.spv shaders/mm_cm2.comp
+fi
 odin build src -out:build/gojo -o:speed ${ODIN_FLAGS:-}
 echo "built build/gojo"

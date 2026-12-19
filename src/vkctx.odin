@@ -57,6 +57,7 @@ VkCtx :: struct {
 	coopmat:        bool,
 	coopmat_f16acc: bool,
 	coopmat2:       bool,
+	coopmat2_dv:    bool,
 	coopmat_f32acc: bool,
 	device_name:    string,
 	allocated:      int, // bytes of device memory we allocated
@@ -141,6 +142,10 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 	if ctx.coopmat && has_ext(exts, "VK_NV_cooperative_matrix2") && #config(GOJO_CM2, true) {
 		append(&enabled, "VK_NV_cooperative_matrix2")
 		ctx.coopmat2 = true
+		if has_ext(exts, "VK_NV_cooperative_matrix_decode_vector") && #config(GOJO_CM2V, true) {
+			append(&enabled, "VK_NV_cooperative_matrix_decode_vector")
+			ctx.coopmat2_dv = true
+		}
 	}
 
 	sub := vk.PhysicalDeviceSubgroupProperties{sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES}
@@ -165,6 +170,9 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 	cm_feat := vk.PhysicalDeviceCooperativeMatrixFeaturesKHR{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, cooperativeMatrix = true}
 	cm2_feat := vk.PhysicalDeviceCooperativeMatrix2FeaturesNV{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV, cooperativeMatrixWorkgroupScope = true, cooperativeMatrixFlexibleDimensions = true, cooperativeMatrixReductions = true, cooperativeMatrixConversions = true, cooperativeMatrixPerElementOperations = true, cooperativeMatrixTensorAddressing = true, cooperativeMatrixBlockLoads = true}
 	if ctx.coopmat2 do cm_feat.pNext = &cm2_feat
+	DecodeVecFeat :: struct {sType: vk.StructureType, pNext: rawptr, cooperativeMatrixDecodeVector: b32}
+	dv_feat := DecodeVecFeat{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_DECODE_VECTOR_FEATURES_NV, cooperativeMatrixDecodeVector = true}
+	if ctx.coopmat2_dv do cm2_feat.pNext = &dv_feat
 	f13 := vk.PhysicalDeviceVulkan13Features{sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, subgroupSizeControl = true, computeFullSubgroups = true, synchronization2 = true, maintenance4 = true}
 	if ctx.coopmat do f13.pNext = &cm_feat
 	f12 := vk.PhysicalDeviceVulkan12Features{sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, pNext = &f13, shaderFloat16 = true, shaderInt8 = true, storageBuffer8BitAccess = true, uniformAndStorageBuffer8BitAccess = true, vulkanMemoryModel = true, vulkanMemoryModelDeviceScope = true, hostQueryReset = true, bufferDeviceAddress = true}
