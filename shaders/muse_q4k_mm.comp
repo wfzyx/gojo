@@ -32,10 +32,7 @@ layout(push_constant) uniform PC {
     uint xs_off;   // f32 offset of xs[M, K/32] in act[]
 };
 
-shared uint  s_xq[BM][128]; // 512 int8s per token (128 packed i8x4 words)
-shared float s_xd[BM][16];  // 16 f32 block scales per token (1 per 32 elems)
-shared float s_xs[BM][16];  // 16 f32 block sums   per token (1 per 32 elems)
-shared float s_red[4][32];
+// Zero-LDS, zero-barrier L1-cached tiled Q4_K x Q8_1 dp4a kernel (100% CU occupancy on RDNA3 & Ampere).
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -72,6 +69,8 @@ void main() {
     uint lane = tid & 31u;   // 0..31 (32 lanes per row = 2 Q4_K superblocks = 512 elems per tile)
     uint n = gl_WorkGroupID.x * 4u + warp;
 
+    if (n >= N) return;
+
     WRef w = WRef((uint64_t(w_hi) << 32ul) | uint64_t(w_lo));
     uint n_sb = K >> 8u;       // number of 256-elem Q4_K superblocks per row
     uint row_u32 = n * n_sb * 36u;
@@ -95,24 +94,8 @@ void main() {
     [[unroll]] for (uint t = 0u; t < BM; t++) acc[t] = 0.0;
 
     for (uint k_base = 0u; k_base < K; k_base += 512u) {
-        uint k4 = k_base >> 2u;
-        uint k_rem4 = min(128u, (K - k_base) >> 2u);
-        if (tid < k_rem4) {
-            [[unroll]] for (uint t = 0u; t < BM; t++) {
-                s_xq[t][tid] = act_u[x_off + t * xq_stride + k4 + tid];
-            }
-        }
-        if (tid < (k_rem4 >> 3u)) {
-            uint kb = (k_base >> 5u) + tid;
-            [[unroll]] for (uint t = 0u; t < BM; t++) {
-                s_xd[t][tid] = act[aux + t * xd_stride + kb];
-                s_xs[t][tid] = act[xs_off + t * xd_stride + kb];
-            }
-        }
-        barrier();
-
         uint sb_idx = (k_base >> 8u) + sb_loc;
-        if (n < N && sb_idx < n_sb) {
+        if (sb_idx < n_sb) {
             uint ubase = row_u32 + sb_idx * 36u;
             vec2 dd = unpackHalf2x16(w.u[ubase]);
             float d = dd.x;
@@ -150,22 +133,26 @@ void main() {
             uint q0_hi = (q0 >> 4u) & 0x0F0F0F0Fu;
             uint q1_hi = (q1 >> 4u) & 0x0F0F0F0Fu;
 
+            uint xq_lo = x_off + (k_base >> 2u) + x_lo0;
+            uint xq_hi = x_off + (k_base >> 2u) + x_hi0;
+            uint xb_lo = (k_base >> 5u) + sblk_lo;
+            uint xb_hi = (k_base >> 5u) + sblk_hi;
+
             [[unroll]] for (uint t = 0u; t < BM; t++) {
-                int dot_lo = dotPacked4x8EXT(int(q0_lo), int(s_xq[t][x_lo0]))
-                           + dotPacked4x8EXT(int(q1_lo), int(s_xq[t][x_lo0 + 1u]));
-                int dot_hi = dotPacked4x8EXT(int(q0_hi), int(s_xq[t][x_hi0]))
-                           + dotPacked4x8EXT(int(q1_hi), int(s_xq[t][x_hi0 + 1u]));
-                acc[t] += float(dot_lo) * (d_lo * s_xd[t][sblk_lo])
-                        + float(dot_hi) * (d_hi * s_xd[t][sblk_hi]);
+                uint tq = t * xq_stride;
+                uint tb = t * xd_stride;
+                int dot_lo = dotPacked4x8EXT(int(q0_lo), int(act_u[xq_lo + tq]))
+                           + dotPacked4x8EXT(int(q1_lo), int(act_u[xq_lo + tq + 1u]));
+                int dot_hi = dotPacked4x8EXT(int(q0_hi), int(act_u[xq_hi + tq]))
+                           + dotPacked4x8EXT(int(q1_hi), int(act_u[xq_hi + tq + 1u]));
+                acc[t] += float(dot_lo) * (d_lo * act[aux + tb + xb_lo])
+                        + float(dot_hi) * (d_hi * act[aux + tb + xb_hi]);
                 if (is_first_in_pair) {
-                    acc[t] -= m_lo * s_xs[t][sblk_lo] + m_hi * s_xs[t][sblk_hi];
+                    acc[t] -= m_lo * act[xs_off + tb + xb_lo] + m_hi * act[xs_off + tb + xb_hi];
                 }
             }
         }
-        barrier();
     }
-
-    if (n >= N) return;
 
     if (gl_SubgroupSize == 32u) {
         [[unroll]] for (uint t = 0u; t < BM; t++) {
@@ -174,14 +161,13 @@ void main() {
         }
     } else {
         [[unroll]] for (uint t = 0u; t < BM; t++) {
-            s_red[warp][lane] = acc[t];
-            barrier();
-            if (lane == 0u) {
-                float tot = 0.0;
-                for (uint i = 0u; i < 32u; i++) tot += s_red[warp][i];
-                act[y_off + t * ys + n] = tot;
-            }
-            barrier();
+            float v = acc[t];
+            v += subgroupShuffleXor(v, 1u);
+            v += subgroupShuffleXor(v, 2u);
+            v += subgroupShuffleXor(v, 4u);
+            v += subgroupShuffleXor(v, 8u);
+            v += subgroupShuffleXor(v, 16u);
+            if (lane == 0u) act[y_off + t * ys + n] = v;
         }
     }
 }

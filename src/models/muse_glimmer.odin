@@ -89,12 +89,12 @@ MuseModel :: struct {
 	tap_buf:       []f32, // [ubatch * len(tap_layers) * n_embd] interleaved per token
 	tap_gpu_buf:   core.Buffer, // host-visible staging for GPU-resident tapped layers
 	weights, acts, kvbuf, params, io: core.Buffer,
-	w_bda:         u64,
+	w_chunks:      [dynamic]core.Buffer,
 	act:           MuseAct,
 	p_mv:          core.Pipeline, // embed lookup fallback (generic_mv)
 	p_ops:         core.Pipeline, // norms, RoPE, KV store, SwiGLU, sigmoid gate (generic_ops)
 	p_attn:        core.Pipeline, // GQA SWA/global attention (generic_attn)
-	p_q4k:         [9]core.Pipeline, // BM = 1, 2, 4, 8
+	p_q4k:         [17]core.Pipeline, // BM = 1, 2, 4, 8, 16
 	fw:            core.FreeWeights,
 	work_cb:       vk.CommandBuffer,
 	pos:           u32,
@@ -133,26 +133,11 @@ muse_pk_f32 :: proc(p: ^core.Packer, t: ^core.GGUF_Tensor, dry: bool) -> u32 {
 }
 
 @(private = "file")
-muse_pk_raw :: proc(p: ^core.Packer, t: ^core.GGUF_Tensor, dry: bool) -> core.GenMat {
-	gm := core.GenMat{type = t.type, K = u32(t.dims[0]), N = u32(t.dims[1]), bias_off = 0xFFFFFFFF}
-	off := core.pk_alloc(p, len(t.data))
-	gm.byte_off = u64(off)
-	if !dry {
-		for o := 0; o < len(t.data); o += 32 << 20 {
-			n := min(32 << 20, len(t.data) - o)
-			dst := core.uploader_alloc(p.ctx, &p.up, p.dst, off + o, n)
-			copy(dst, t.data[o:][:n])
-		}
-	}
-	return gm
-}
-
-@(private = "file")
-muse_pack_weights :: proc(m: ^MuseModel, p: ^core.Packer, dry: bool) {
+muse_pack_norms :: proc(m: ^MuseModel, p: ^core.Packer, dry: bool) {
 	g := &m.gguf
 	tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
 
-	// Phase 1: Pack all small F32 norms + freeweights FIRST (< 4 MiB, always under 4 GiB)
+	// Phase 1: Pack all small F32 norms + freeweights (< 4 MiB, bound to descriptor 0)
 	m.output_norm = muse_pk_f32(p, core.gguf_tensor(g, "output_norm.weight"), dry)
 	for il in 0 ..< int(m.n_layer) {
 		L := &m.layers[il]
@@ -166,23 +151,35 @@ muse_pack_weights :: proc(m: ^MuseModel, p: ^core.Packer, dry: bool) {
 	}
 	core.freeweights_pack(&m.fw, p, dry)
 	if !dry do core.uploader_flush(m.ctx, &p.up)
+}
 
-	// Phase 2: Pack large Q4_K matrices (64-bit BDA addressed, no 4 GiB cap)
-	m.tok_embd = muse_pk_raw(p, core.gguf_tensor(g, "token_embd.weight"), dry)
-	m.output = muse_pk_raw(p, core.gguf_tensor(g, "output.weight"), dry)
+@(private = "file")
+muse_pack_q4k_chunks :: proc(m: ^MuseModel, up: ^core.Uploader) -> int {
+	g := &m.gguf
+	tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
+
+	Item :: struct {
+		dst: ^core.GenMat,
+		t:   ^core.GGUF_Tensor,
+		off: int,
+	}
+	items := make([dynamic]Item, 0, 2 + int(m.n_gpu) * 8)
+	defer delete(items)
+
+	append(&items, Item{&m.tok_embd, core.gguf_tensor(g, "token_embd.weight"), 0})
+	append(&items, Item{&m.output, core.gguf_tensor(g, "output.weight"), 0})
 	for il in 0 ..< int(m.n_layer) {
 		L := &m.layers[il]
 		if L.on_gpu {
-			L.wq = muse_pk_raw(p, core.gguf_tensor(g, tn(il, "attn_q.weight")), dry)
-			L.wk = muse_pk_raw(p, core.gguf_tensor(g, tn(il, "attn_k.weight")), dry)
-			L.wv = muse_pk_raw(p, core.gguf_tensor(g, tn(il, "attn_v.weight")), dry)
-			L.wo = muse_pk_raw(p, core.gguf_tensor(g, tn(il, "attn_output.weight")), dry)
-			L.wgate = muse_pk_raw(p, core.gguf_tensor(g, tn(il, "attn_gate.weight")), dry)
-			L.ffn_gate = muse_pk_raw(p, core.gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
-			L.ffn_up = muse_pk_raw(p, core.gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
-			L.ffn_down = muse_pk_raw(p, core.gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
-			if !dry do core.uploader_flush(m.ctx, &p.up)
-		} else if !dry {
+			append(&items, Item{&L.wq, core.gguf_tensor(g, tn(il, "attn_q.weight")), 0})
+			append(&items, Item{&L.wk, core.gguf_tensor(g, tn(il, "attn_k.weight")), 0})
+			append(&items, Item{&L.wv, core.gguf_tensor(g, tn(il, "attn_v.weight")), 0})
+			append(&items, Item{&L.wo, core.gguf_tensor(g, tn(il, "attn_output.weight")), 0})
+			append(&items, Item{&L.wgate, core.gguf_tensor(g, tn(il, "attn_gate.weight")), 0})
+			append(&items, Item{&L.ffn_gate, core.gguf_tensor(g, tn(il, "ffn_gate.weight")), 0})
+			append(&items, Item{&L.ffn_up, core.gguf_tensor(g, tn(il, "ffn_up.weight")), 0})
+			append(&items, Item{&L.ffn_down, core.gguf_tensor(g, tn(il, "ffn_down.weight")), 0})
+		} else {
 			L.h_attn_norm = core.gen_tensor_to_f32(core.gguf_tensor(g, tn(il, "attn_norm.weight")))
 			L.h_ffn_norm = core.gen_tensor_to_f32(core.gguf_tensor(g, tn(il, "ffn_norm.weight")))
 			L.h_post_attn_norm = core.gen_tensor_to_f32(core.gguf_tensor(g, tn(il, "post_attention_norm.weight")))
@@ -199,6 +196,45 @@ muse_pack_weights :: proc(m: ^MuseModel, p: ^core.Packer, dry: bool) {
 			L.ffn_down = core.gen_host_mat(core.gguf_tensor(g, tn(il, "ffn_down.weight")))
 		}
 	}
+
+	// Split large Q4_K weights into <= 2 GiB VRAM chunks so AMDGPU/RADV TTM never evicts a single giant BO to GTT.
+	MAX_CHUNK :: 2 << 30
+	total_bytes := 0
+	i := 0
+	for i < len(items) {
+		j := i
+		sz := 0
+		for j < len(items) {
+			n := core.align_up(len(items[j].t.data), 256)
+			if j > i && sz + n > MAX_CHUNK do break
+			items[j].off = sz
+			sz += n
+			j += 1
+		}
+		buf := core.buffer_create(m.ctx, max(sz, 256), .Device, bda = true)
+		bda := core.buffer_address(m.ctx, buf)
+		append(&m.w_chunks, buf)
+		chunk_ptr := &m.w_chunks[len(m.w_chunks) - 1]
+		for k in i ..< j {
+			t := items[k].t
+			items[k].dst^ = core.GenMat{
+				type = t.type,
+				K = u32(t.dims[0]),
+				N = u32(t.dims[1]),
+				byte_off = bda + u64(items[k].off),
+				bias_off = 0xFFFFFFFF,
+			}
+			for o := 0; o < len(t.data); o += 32 << 20 {
+				n := min(32 << 20, len(t.data) - o)
+				dst := core.uploader_alloc(m.ctx, up, chunk_ptr, items[k].off + o, n)
+				copy(dst, t.data[o:][:n])
+			}
+		}
+		core.uploader_flush(m.ctx, up)
+		total_bytes += sz
+		i = j
+	}
+	return total_bytes
 }
 
 muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, ubatch: u32, gpu_layers: int = -1, threads: int = 0, extra_vram_reserve: int = 0) -> bool {
@@ -266,19 +302,20 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 	core.freeweights_init(&m.fw, path, g, "muse-glimmer", m.n_embd, m.n_layer)
 
 	p := core.Packer{ctx = ctx, dst = &m.weights}
-	muse_pack_weights(m, &p, true)
-	wsize := core.align_up(p.off, 256)
-	m.weights = core.buffer_create(ctx, max(wsize, 256), .Device, bda = true)
-	m.w_bda = core.buffer_address(ctx, m.weights)
+	muse_pack_norms(m, &p, true)
+	nsize := core.align_up(p.off, 256)
+	m.weights = core.buffer_create(ctx, max(nsize, 256), .Device, bda = true)
 	t0 := time.now()
 	p.off = 0
 	core.uploader_init(ctx, &p.up, 64 << 20)
-	muse_pack_weights(m, &p, false)
+	muse_pack_norms(m, &p, false)
+	qsize := muse_pack_q4k_chunks(m, &p.up)
 	core.uploader_destroy(ctx, &p.up)
+	wsize := nsize + qsize
 	if m.n_gpu == m.n_layer do core.gguf_close(&m.gguf)
-	fmt.eprintfln("muse-glimmer: %dL (%d GPU + %d CPU) d=%d h=%d/%d hd=%d ff=%d V=%d | %.1f MiB VRAM in %.2fs",
+	fmt.eprintfln("muse-glimmer: %dL (%d GPU + %d CPU) d=%d h=%d/%d hd=%d ff=%d V=%d | %.1f MiB VRAM (%d chunks) in %.2fs",
 		m.n_layer, m.n_gpu, m.n_layer - m.n_gpu, m.n_embd, m.n_head, m.n_kv, m.hd, m.n_ff, m.n_vocab,
-		f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
+		f64(wsize) / (1 << 20), len(m.w_chunks), time.duration_seconds(time.since(t0)))
 
 	// KV cache (f16)
 	kvo: u32 = 0
@@ -339,7 +376,7 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 	m.p_mv = core.pipeline_create(ctx, "muse_mv", core.SPV_GEN_MV)
 	m.p_ops = core.pipeline_create(ctx, "muse_ops", core.SPV_GEN_OPS)
 	m.p_attn = core.pipeline_create(ctx, "muse_attn", core.SPV_GEN_ATTN)
-	for bm in ([4]u32{1, 2, 4, 8}) {
+	for bm in ([5]u32{1, 2, 4, 8, 16}) {
 		sp := [1]u32{bm}
 		m.p_q4k[bm] = core.pipeline_create(ctx, "muse_q4k_mm", SPV_MUSE_Q4K_MM, sp[:])
 	}
@@ -367,6 +404,8 @@ muse_reset :: proc(m: ^MuseModel) {
 
 muse_destroy :: proc(m: ^MuseModel) {
 	core.buffer_destroy(m.ctx, &m.weights)
+	for &ch in m.w_chunks do core.buffer_destroy(m.ctx, &ch)
+	delete(m.w_chunks)
 	core.buffer_destroy(m.ctx, &m.acts)
 	core.buffer_destroy(m.ctx, &m.kvbuf)
 	core.buffer_destroy(m.ctx, &m.params)
@@ -402,7 +441,7 @@ muse_quant_x :: proc(m: ^MuseModel, cb: vk.CommandBuffer, x_off, K, M: u32) {
 @(private = "file")
 muse_q4k_mm :: proc(m: ^MuseModel, cb: vk.CommandBuffer, W: core.GenMat, y_off, M: u32) {
 	a := &m.act
-	addr := m.w_bda + W.byte_off
+	addr := W.byte_off
 	gx := (W.N + 3) / 4
 	t0: u32 = 0
 	for t0 < M {
@@ -538,7 +577,7 @@ muse_forward :: proc(m: ^MuseModel, toks: []i32, all_logits: bool) -> []f32 {
 	core.cmd_begin(c, cb, true)
 
 	// 1. Token embeddings + weightless embd_norm
-	emb_addr := m.w_bda + m.tok_embd.byte_off
+	emb_addr := m.tok_embd.byte_off
 	pe := [12]u32{u32(emb_addr), u32(emb_addr >> 32), u32(m.tok_embd.type), m.tok_embd.N, m.tok_embd.K, 0, a.x, 1, 0, 0, core.f32w(1.0), 0xFFFFFFFF}
 	core.cmd_dispatch(cb, c, m.p_mv, 1, M, 1, pe[:])
 	core.cmd_barrier(cb)
@@ -921,7 +960,7 @@ MuseDFlash2 :: struct {
 	p_gops:          core.Pipeline,
 	p_dattn:         core.Pipeline,
 	p_dops:          core.Pipeline,
-	p_q8mm:          [9]core.Pipeline,
+	p_q8mm:          [17]core.Pipeline,
 	work_cb:         vk.CommandBuffer,
 	ctx_pos:         u32,
 	kv_cap:          u32,
@@ -1093,7 +1132,7 @@ muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ct
 	df.p_gops = core.pipeline_create(ctx, "df2_gops", core.SPV_GEN_OPS)
 	df.p_dattn = core.pipeline_create(ctx, "df2_attn", core.SPV_DFLASH_ATTN)
 	df.p_dops = core.pipeline_create(ctx, "df2_dops", core.SPV_DFLASH_OPS)
-	for bm in ([4]u32{1, 2, 4, 8}) {
+	for bm in ([5]u32{1, 2, 4, 8, 16}) {
 		sp := [1]u32{bm}
 		df.p_q8mm[bm] = core.pipeline_create(ctx, "df2_q8mm", core.SPV_DFLASH_Q8_MM, sp[:])
 	}
@@ -1237,7 +1276,7 @@ muse_dflash2_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, anchor_tok: i32, out
 	core.cmd_begin(c, cb, true)
 
 	// 1. Shared target tok_embd lookup via 64-bit BDA (no embd_norm for DFlash 2)
-	emb_addr := m.w_bda + m.tok_embd.byte_off
+	emb_addr := m.tok_embd.byte_off
 	pe := [12]u32{u32(emb_addr), u32(emb_addr >> 32), u32(m.tok_embd.type), m.tok_embd.N, m.tok_embd.K, 0, df.a_x, 1, 0, 0, core.f32w(1.0), 0xFFFFFFFF}
 	core.cmd_dispatch(cb, c, m.p_mv, 1, B, 1, pe[:])
 	core.cmd_barrier(cb)
@@ -1315,7 +1354,7 @@ muse_dflash2_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, anchor_tok: i32, out
 	core.cmd_dispatch(cb, c, m.p_q4k[1], (df.n_embd + 511) / 512, M_lm, 1, pq4[:])
 	core.cmd_barrier(cb)
 
-	out_addr := m.w_bda + m.output.byte_off
+	out_addr := m.output.byte_off
 	gx := (m.output.N + 3) / 4
 	t0: u32 = 0
 	for t0 < M_lm {
