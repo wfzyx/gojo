@@ -1045,7 +1045,9 @@ gen_cpu_layer :: proc(m: ^GenModel, il: int, M: int) {
 
 // Execute a forward pass over `toks` (1 .. ubatch tokens) at `m.pos`.
 // Returns logits: if `all_logits` is true, [len(toks) * n_vocab], else [n_vocab] for the last token.
-generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool) -> []f32 {
+// `spans` (optional) replace the token-embedding rows of positions [span.pos, span.pos + n_toks) with
+// precomputed continuous embeddings (multimodal); `tok_base` is the prompt index of toks[0].
+generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM_Embed_Span = nil, tok_base: int = 0) -> []f32 {
 	M := u32(len(toks))
 	assert(M >= 1 && M <= m.ubatch)
 	pw := ([^]u32)(m.params.mapped)
@@ -1065,6 +1067,27 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool) -> []f32 {
 	gen_mv(m, cb, m.tok_embd, 0, a.x, M, mode = 1, scale = m.quirks.embed_scale)
 	if m.quirks.embd_norm {
 		gen_rmsnorm(m, cb, a.x, a.x, 0xFFFFFFFF, m.n_embd, M)
+	}
+	// 1b. Multimodal: overwrite placeholder rows of a.x with the encoder embeddings (staged via the host io buffer,
+	// then copied on-GPU; layers on GPU or CPU/hybrid both read a.x afterwards).
+	if len(spans) > 0 {
+		D := int(m.n_embd)
+		io_f := slice.reinterpret([]f32, m.io.mapped[:int(M) * D * 4])
+		barriered := false
+		for sp in spans {
+			lo := max(sp.pos, tok_base)
+			hi := min(sp.pos + sp.n_toks, tok_base + int(M))
+			if lo >= hi || len(sp.embeds) < (hi - sp.pos) * D do continue
+			if !barriered {cmd_barrier(cb); barriered = true}
+			copy(io_f[(lo - tok_base) * D:(hi - tok_base) * D], sp.embeds[(lo - sp.pos) * D:(hi - sp.pos) * D])
+			rg := vk.BufferCopy{
+				srcOffset = vk.DeviceSize((lo - tok_base) * D * 4),
+				dstOffset = vk.DeviceSize((int(a.x) + (lo - tok_base) * D) * 4),
+				size      = vk.DeviceSize((hi - lo) * D * 4),
+			}
+			vk.CmdCopyBuffer(cb, m.io.buf, m.acts.buf, 1, &rg)
+		}
+		if barriered do cmd_barrier(cb)
 	}
 
 	// 2a. GPU-resident layers [0 .. n_gpu - 1]
@@ -1340,7 +1363,16 @@ generic_verify_ref :: proc(ctx: ^VkCtx, a: Args, prompt: []i32, n_gen: int) -> (
 	return ref_toks, ref_logits, gen_tps, V, true
 }
 
-cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args) {
+generic_prefill_embeds :: proc(g: ^GenModel, toks: []i32, spans: []MM_Embed_Span) -> i32 {
+	logits: []f32
+	for off := 0; off < len(toks); off += int(g.ubatch) {
+		end := min(off + int(g.ubatch), len(toks))
+		logits = generic_forward(g, toks[off:end], false, spans, off)
+	}
+	return i32(gen_argmax(logits))
+}
+
+cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args, mm: ServeMM = {}) {
 	tok: Tokenizer
 	if !tokenizer_load(&tok, a.model) do return
 	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : 4096)
@@ -1358,11 +1390,16 @@ cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args) {
 			}
 			return i32(gen_argmax(logits))
 		},
+		prefill_embeds = proc(ud: rawptr, toks: []i32, spans: []MM_Embed_Span) -> i32 {
+			return generic_prefill_embeds((^GenModel)(ud), toks, spans)
+		},
 		decode   = proc(ud: rawptr, id: i32) -> i32 {
 			gm := (^GenModel)(ud)
 			tk := [1]i32{id}
 			return i32(gen_argmax(generic_forward(gm, tk[:], false)))
 		},
+		mm = mm,
+		n_embd = int(m.n_embd),
 	}
 	serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

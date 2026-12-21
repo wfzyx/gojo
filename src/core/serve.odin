@@ -6,21 +6,69 @@ package gojo_core
 // Endpoints: /health, /props, /v1/models, /v1/chat/completions (tools, streaming, reasoning_content),
 //            /v1/completions, /completion, /tokenize, /detokenize.
 // Decoding is greedy (the backends only expose argmax); sampling params are accepted and ignored.
-// Not supported: multimodal (--mmproj); image parts in messages are replaced by "[image]".
+// Multimodal (--mmproj): image_url / image / input_audio / audio_url content parts are encoded through the
+// ServeMM callbacks and injected as continuous embeddings (MM_Embed_Span). Without a ServeMM, image parts
+// are replaced by "[image]".
 
+import "core:encoding/base64"
 import "core:encoding/json"
+import "core:os"
 import "core:fmt"
 import "core:net"
 import "core:path/filepath"
 import "core:strings"
 import "core:time"
 
+// Token positions [pos, pos + n_toks) of the prompt whose embeddings are replaced by `embeds` (n_toks * n_embd f32).
+MM_Embed_Span :: struct {
+	pos:    int,
+	n_toks: int,
+	embeds: []f32,
+}
+
+// Multimodal encoder callbacks (populated by main, which may import src/mm/*). Returned `embeds` are owned by the
+// caller (`delete`). Rows are n_embd floats each.
+ServeMM :: struct {
+	userdata:     rawptr,
+	has_vision:   bool,
+	has_audio:    bool,
+	encode_image: proc(ud: rawptr, img: []u8) -> (embeds: []f32, n_toks: int, ok: bool),
+	encode_audio: proc(ud: rawptr, wav: []u8) -> (embeds: []f32, n_toks: int, ok: bool),
+}
+
 ServeBackend :: struct {
 	userdata: rawptr,
 	reset:    proc(ud: rawptr),
 	prefill:  proc(ud: rawptr, toks: []i32) -> i32,
 	decode:   proc(ud: rawptr, tok: i32) -> i32,
+	// Prefill with some positions' embeddings replaced (multimodal); nil if unsupported.
+	prefill_embeds: proc(ud: rawptr, toks: []i32, spans: []MM_Embed_Span) -> i32,
+	mm:       ServeMM,
+	n_embd:   int, // embedding width expected by prefill_embeds (validates encoder output)
 }
+
+// Per-request multimodal collector: content_text() replaces each media part by a sentinel and records the encoded item.
+@(private = "file")
+MM_Item :: struct {
+	audio:  bool,
+	embeds: []f32,
+	n_toks: int,
+}
+
+@(private = "file")
+MM_Req :: struct {
+	be:    ^ServeBackend,
+	items: [dynamic]MM_Item,
+	err:   string,
+}
+
+@(private = "file")
+mm_req: ^MM_Req // set only during handle_chat (server is single-threaded)
+
+@(private = "file")
+MM_SENT_OPEN :: "\x01MM"
+@(private = "file")
+MM_SENT_CLOSE :: "\x02"
 
 @(private = "file")
 Tool_Style :: enum {
@@ -132,12 +180,116 @@ content_text :: proc(v: json.Value) -> string {
 				s, _ := jstr(jget(part, "text"))
 				strings.write_string(&b, s)
 			case "image_url", "input_image", "image":
-				strings.write_string(&b, "[image]")
+				if mm_req != nil && mm_req.be.mm.has_vision do mm_add_image(&b, part)
+				else do strings.write_string(&b, "[image]")
+			case "input_audio", "audio_url", "audio":
+				if mm_req != nil && mm_req.be.mm.has_audio do mm_add_audio(&b, part)
+				else do strings.write_string(&b, "[audio]")
 			}
 		}
 		return strings.to_string(b)
 	}
 	return ""
+}
+
+// Decodes base64 payload of a data: URL, a file:// URL / existing path, or raw base64.
+@(private = "file")
+mm_load_bytes :: proc(ref: string) -> (data: []u8, ok: bool) {
+	ref := strings.trim_space(ref)
+	if strings.has_prefix(ref, "data:") {
+		comma := strings.index_byte(ref, ',')
+		if comma < 0 do return
+		ref = ref[comma + 1:]
+	} else if strings.has_prefix(ref, "file://") {
+		d, err := os.read_entire_file(ref[len("file://"):], context.temp_allocator)
+		return d, err == nil
+	}
+	d, err := base64.decode(ref, allocator = context.temp_allocator)
+	if err != nil || len(d) == 0 do return
+	return d, true
+}
+
+@(private = "file")
+mm_sentinel :: proc(b: ^strings.Builder, idx: int) {
+	fmt.sbprintf(b, "%s%d%s", MM_SENT_OPEN, idx, MM_SENT_CLOSE)
+}
+
+@(private = "file")
+mm_fail :: proc(msg: string) {
+	if mm_req.err == "" do mm_req.err = msg
+}
+
+@(private = "file")
+mm_add_image :: proc(b: ^strings.Builder, part: json.Value) {
+	ref: string
+	t, _ := jstr(jget(part, "type"))
+	f := jget(part, t)
+	if f == nil do f = jget(part, "image_url")
+	if u, ok := jstr(f); ok do ref = u
+	else do ref, _ = jstr(jget(f, "url"))
+	if ref == "" {mm_fail("image part has no url"); return}
+	bytes, ok := mm_load_bytes(ref)
+	if !ok {mm_fail("could not read image data (expect data:image/...;base64,..., file://, or raw base64)"); return}
+	emb, n, eok := mm_req.be.mm.encode_image(mm_req.be.mm.userdata, bytes)
+	if !eok {mm_fail("image encoding failed"); return}
+	append(&mm_req.items, MM_Item{false, emb, n})
+	mm_sentinel(b, len(mm_req.items) - 1)
+}
+
+@(private = "file")
+mm_add_audio :: proc(b: ^strings.Builder, part: json.Value) {
+	ref, format: string
+	if ia := jget(part, "input_audio"); ia != nil {
+		ref, _ = jstr(jget(ia, "data"))
+		format, _ = jstr(jget(ia, "format"))
+	} else if au := jget(part, "audio_url"); au != nil {
+		if u, ok := jstr(au); ok do ref = u
+		else do ref, _ = jstr(jget(au, "url"))
+	}
+	if ref == "" {mm_fail("audio part has no data"); return}
+	if format != "" && format != "wav" && format != "wave" {mm_fail("only wav audio is supported"); return}
+	bytes, ok := mm_load_bytes(ref)
+	if !ok {mm_fail("could not read audio data (expect base64 wav)"); return}
+	emb, n, eok := mm_req.be.mm.encode_audio(mm_req.be.mm.userdata, bytes)
+	if !eok {mm_fail("audio encoding failed (wav PCM expected)"); return}
+	append(&mm_req.items, MM_Item{true, emb, n})
+	mm_sentinel(b, len(mm_req.items) - 1)
+}
+
+// Tokenizes `prompt` (containing sentinels) into ids, splicing <|vision_start|> + n placeholder ids + <|vision_end|>
+// per media item and recording the exact span position.
+@(private = "file")
+mm_tokenize :: proc(tok: ^Tokenizer, prompt: string, req: ^MM_Req, ids: ^[dynamic]i32, spans: ^[dynamic]MM_Embed_Span) -> bool {
+	vs, vs_ok := tok.token_to_id["<|vision_start|>"]
+	ve, ve_ok := tok.token_to_id["<|vision_end|>"]
+	img, img_ok := tok.token_to_id["<|image|>"]
+	aud, aud_ok := tok.token_to_id["<|audio|>"]
+	if !vs_ok || !ve_ok do return false
+	rem := prompt
+	for len(rem) > 0 {
+		p := strings.index(rem, MM_SENT_OPEN)
+		plain := p < 0 ? rem : rem[:p]
+		if len(plain) > 0 {
+			t := tok_encode(tok, plain, add_bos = false)
+			append(ids, ..t[:])
+			delete(t)
+		}
+		if p < 0 do break
+		rem = rem[p + len(MM_SENT_OPEN):]
+		q := strings.index(rem, MM_SENT_CLOSE)
+		if q < 0 do return false
+		idx := atoi(rem[:q])
+		rem = rem[q + len(MM_SENT_CLOSE):]
+		if idx < 0 || idx >= len(req.items) do return false
+		it := req.items[idx]
+		ph := it.audio ? aud : img
+		if !(it.audio ? aud_ok : img_ok) do return false
+		append(ids, vs)
+		append(spans, MM_Embed_Span{pos = len(ids), n_toks = it.n_toks, embeds = it.embeds})
+		for _ in 0 ..< it.n_toks do append(ids, ph)
+		append(ids, ve)
+	}
+	return true
 }
 
 // ───────────────────────────── HTTP plumbing ─────────────────────────────
@@ -855,7 +1007,7 @@ Gen_Req :: struct {
 }
 
 @(private = "file")
-generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg: ^Serve_Cfg, rq: Gen_Req, prompt_ids: []i32) {
+generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg: ^Serve_Cfg, rq: Gen_Req, prompt_ids: []i32, spans: []MM_Embed_Span = nil) {
 	req_counter += 1
 	sp := Splitter{
 		cfg = cfg, format = rq.format, raw = rq.format != .Chat, stream = rq.stream, client = client,
@@ -870,7 +1022,9 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 
 	t0 := time.tick_now()
 	be.reset(be.userdata)
-	next_id := be.prefill(be.userdata, prompt_ids)
+	next_id: i32
+	if len(spans) > 0 && be.prefill_embeds != nil do next_id = be.prefill_embeds(be.userdata, prompt_ids, spans)
+	else do next_id = be.prefill(be.userdata, prompt_ids)
 	t_pf := time.tick_since(t0)
 
 	if rq.stream {
@@ -1016,8 +1170,33 @@ handle_chat :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, c
 	kw := jget(req, "chat_template_kwargs")
 	enable_thinking := jbool(jget(kw, "enable_thinking"), true)
 
+	be_local := be
+	mmr := MM_Req{be = &be_local}
+	mmr.items.allocator = context.temp_allocator
+	has_mm := be.mm.has_vision || be.mm.has_audio
+	if has_mm do mm_req = &mmr
 	prompt_str := render_chat(tok, cfg, msgs, tools, enable_thinking)
-	prompt_ids := tok_encode(tok, prompt_str, add_bos = false)
+	mm_req = nil
+	defer for it in mmr.items do delete(it.embeds)
+	if mmr.err != "" {http_err(client, 400, "400 Bad Request", mmr.err); return}
+	prompt_ids: [dynamic]i32
+	spans: [dynamic]MM_Embed_Span
+	spans.allocator = context.temp_allocator
+	if len(mmr.items) > 0 {
+		if be.prefill_embeds == nil {http_err(client, 400, "400 Bad Request", "backend does not support multimodal input"); return}
+		if !mm_tokenize(tok, prompt_str, &mmr, &prompt_ids, &spans) {
+			delete(prompt_ids)
+			http_err(client, 400, "400 Bad Request", "model vocabulary lacks multimodal tokens (<|vision_start|>/<|image|>/<|audio|>)")
+			return
+		}
+		for sp in spans do if be.n_embd > 0 && len(sp.embeds) != sp.n_toks * be.n_embd {
+			delete(prompt_ids)
+			http_err(client, 400, "400 Bad Request", "encoder embedding width does not match the language model")
+			return
+		}
+	} else {
+		prompt_ids = tok_encode(tok, prompt_str, add_bos = false)
+	}
 	defer delete(prompt_ids)
 	if len(prompt_ids) == 0 do append(&prompt_ids, max(tok.bos_id, 1))
 
@@ -1033,7 +1212,7 @@ handle_chat :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, c
 		tools = tools,
 		start_think = cfg.think_in_prompt && enable_thinking && cfg.has_think,
 	}
-	generate(client, tok, be, cfg, rq, prompt_ids[:])
+	generate(client, tok, be, cfg, rq, prompt_ids[:], spans[:])
 }
 
 @(private = "file")
@@ -1091,13 +1270,13 @@ tok_text :: proc(tok: ^Tokenizer, id: i32) -> string {
 }
 
 @(private = "file")
-props_json :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, model_path: string) -> string {
+props_json :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, model_path: string, mm: ServeMM) -> string {
 	return fmt.tprintf(
 		`{{"default_generation_settings":{{"id":0,"id_task":-1,"n_ctx":%d,"speculative":false,"is_processing":false,"params":{{"n_predict":-1,"temperature":0,"top_k":1,"top_p":1,"min_p":0,"seed":-1,"stream":true}}}},` +
 		`"total_slots":1,"model_path":"%s","model_alias":"%s","chat_template":"%s","chat_template_caps":{{"supports_preserve_reasoning":%v,"supports_reasoning_effort":%v}},` +
-		`"modalities":{{"vision":false,"audio":false}},"bos_token":"%s","eos_token":"%s","build_info":"gojo"}}`,
+		`"modalities":{{"vision":%v,"audio":%v}},"bos_token":"%s","eos_token":"%s","build_info":"gojo"}}`,
 		cfg.n_ctx > 0 ? cfg.n_ctx : 4096, json_escape(model_path), json_escape(cfg.model_name), json_escape(cfg.template),
-		cfg.lfm3, strings.contains(cfg.template, "reasoning_effort"),
+		cfg.lfm3, strings.contains(cfg.template, "reasoning_effort"), mm.has_vision, mm.has_audio,
 		json_escape(tok_text(tok, tok.bos_id)), json_escape(tok_text(tok, tok.eos_id)))
 }
 
@@ -1181,7 +1360,7 @@ serve_run :: proc(tok: ^Tokenizer, be: ServeBackend, model_path, host: string, p
 		case method == "GET" && (path == "/health" || path == "/v1/health" || path == "/"):
 			http_send(client, "200 OK", "application/json", `{"status":"ok"}`)
 		case method == "GET" && (path == "/props" || path == "/v1/props"):
-			http_send(client, "200 OK", "application/json", props_json(tok, &cfg, model_path))
+			http_send(client, "200 OK", "application/json", props_json(tok, &cfg, model_path, be.mm))
 		case method == "GET" && path == "/slots":
 			http_send(client, "200 OK", "application/json", `[]`)
 		case method == "GET" && (path == "/v1/models" || path == "/models"):

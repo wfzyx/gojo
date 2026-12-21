@@ -6,11 +6,13 @@ import "core:strconv"
 import "core:strings"
 import core "core"
 import models "models"
+import mm_audio "mm/audio"
+import mm_vision "mm/vision"
 
 usage :: proc() {
 	fmt.eprintln(`gojo - Vulkan LLM & MoE inference engine (Odin + Vulkan)
 usage:
-  gojo serve       -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--generic] [--disable-freehands] [-ngl N]
+  gojo serve       -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--generic] [--mmproj mm.gguf] [--disable-freehands] [-ngl N]
   gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [--disable-freehands] [--gemm auto|portable|name] [-ngl N]
   gojo verify-arch -m model.gguf [--tokens 1,2,3 | -f prompt.ids] [-n 32] [--max-kld 0.005] [--min-speedup 1.0]
   gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [-ngl N]
@@ -57,6 +59,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		switch k {
 		case "-m", "--model": a.model = v; i += 1
 		case "--alias": a.alias = v; i += 1
+		case "--mmproj", "-mmproj": a.mmproj = v; i += 1
 		case "--ctx-size": a.n_ctx = core.atoi(v); i += 1
 		case "--n-gpu-layers": a.gpu_layers = core.atoi(v); i += 1
 		case "--ubatch-size": a.ubatch = core.atoi(v); a.ubatch_set = true; i += 1
@@ -98,6 +101,53 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 	}
 	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pcieprobe"
 	return
+}
+
+// Loads the vision/audio encoders present in the mmproj GGUF (clip.has_*_encoder) and exposes them as ServeMM.
+@(private = "file")
+MM_State :: struct {
+	vision: mm_vision.Lfm3VisionModel,
+	audio:  mm_audio.Lfm3AudioModel,
+}
+
+@(private = "file")
+mm_state: MM_State
+
+load_serve_mm :: proc(path: string) -> (mm: core.ServeMM, ok: bool) {
+	g, gok := core.gguf_open(path)
+	if !gok {fmt.eprintln("error: cannot open --mmproj", path); return}
+	flag :: proc(g: ^core.GGUF_File, k: string) -> bool {
+		if v, has := g.kv[k]; has { if b, is_b := v.(bool); is_b do return b }
+		return false
+	}
+	want_v := flag(&g, "clip.has_vision_encoder")
+	want_a := flag(&g, "clip.has_audio_encoder")
+	core.gguf_close(&g)
+	if want_v {
+		if m, vok := mm_vision.lfm3_vision_load(path); vok {mm_state.vision = m; mm.has_vision = true}
+		else do fmt.eprintln("warning: vision encoder failed to load")
+	}
+	if want_a {
+		if m, aok := mm_audio.lfm3_audio_load(path); aok {mm_state.audio = m; mm.has_audio = true}
+		else do fmt.eprintln("warning: audio encoder failed to load")
+	}
+	if !mm.has_vision && !mm.has_audio {fmt.eprintln("error: --mmproj has no usable encoder"); return}
+	mm.userdata = &mm_state
+	mm.encode_image = proc(ud: rawptr, img: []u8) -> ([]f32, int, bool) {
+		st := (^MM_State)(ud)
+		emb, segs, eok := mm_vision.lfm3_vision_encode_bytes(&st.vision, img)
+		if !eok do return nil, 0, false
+		n := 0
+		for sg in segs do if sg.is_image do n += sg.emb_len
+		mm_vision.vision_segments_destroy(segs)
+		return emb, n, true
+	}
+	mm.encode_audio = proc(ud: rawptr, wav: []u8) -> ([]f32, int, bool) {
+		st := (^MM_State)(ud)
+		return mm_audio.lfm3_audio_encode_wav(&st.audio, wav)
+	}
+	fmt.eprintfln("mmproj: vision=%v audio=%v", mm.has_vision, mm.has_audio)
+	return mm, true
 }
 
 gguf_peek_arch :: proc(path: string) -> (arch: string, is_q4_0: bool) {
@@ -179,8 +229,15 @@ main :: proc() {
 	case "serve":
 		arch, is_q4_0 := gguf_peek_arch(a.model)
 		if a.generic {
-			core.cmd_generic_serve(&ctx, a)
+			mm: core.ServeMM
+			if a.mmproj != "" {
+				mmok: bool
+				mm, mmok = load_serve_mm(a.mmproj)
+				if !mmok do os.exit(1)
+			}
+			core.cmd_generic_serve(&ctx, a, mm)
 		} else {
+			if a.mmproj != "" do fmt.eprintln("note: --mmproj is only supported with --generic; ignoring")
 			switch arch {
 			case "qwen4exp":     models.cmd_qx_serve(&ctx, a)
 			case "lfm2moe":      models.cmd_moe_serve(&ctx, a)
