@@ -18,6 +18,12 @@ import "core:strings"
 import "core:time"
 import vk "vendor:vulkan"
 
+foreign import generic_cpu "../build/libgeneric_cpu.a"
+@(default_calling_convention = "c")
+foreign generic_cpu {
+	gen_cpu_matmul :: proc(ty, M, N, K: u32, W: [^]u8, X: [^]f32, bias: [^]f32, Y: [^]f32, n_threads: i32) ---
+}
+
 SPV_GEN_MV   :: #load("../build/shaders/generic_mv.spv")
 SPV_GEN_OPS  :: #load("../build/shaders/generic_ops.spv")
 SPV_GEN_ATTN :: #load("../build/shaders/generic_attn.spv")
@@ -26,16 +32,30 @@ GenMat :: struct {
 	byte_off: u64,
 	type:     GGML_Type,
 	N, K:     u32,
-	bias_off: u32, // f32 offset in weights (0xFFFFFFFF = none)
+	bias_off: u32,    // f32 offset in weights (0xFFFFFFFF = none)
+	host_w:   [^]u8,  // non-nil when layer is CPU-resident (zero-copy into GGUF mmap)
+	host_b:   []f32,  // optional host-side f32 bias
 }
 
 GenLayer :: struct {
+	on_gpu:         bool,
 	is_attn:        bool,
 	is_swa:         bool,
 	attn_norm:      u32, // f32 offset in weights
 	ffn_norm:       u32,
 	post_attn_norm: u32, // 0xFFFFFFFF if none
 	post_ffn_norm:  u32, // 0xFFFFFFFF if none
+	// host-side norms/conv/KV/state (used when !on_gpu)
+	h_attn_norm:      []f32,
+	h_ffn_norm:       []f32,
+	h_post_attn_norm: []f32,
+	h_post_ffn_norm:  []f32,
+	h_q_norm, h_k_norm: []f32,
+	h_conv_w:         []f32,
+	h_k_cache:        []f16,
+	h_v_cache:        []f16,
+	h_sc_state:       []f32,
+	h_sc_bak:         []f32,
 	// attention
 	wq, wk, wv, wo: GenMat,
 	wgate:          GenMat, // optional attention output gate (N == 0 if none)
@@ -92,10 +112,15 @@ GenModel :: struct {
 	softcap:      f32,
 	use_geglu:    bool,
 	rope_freqs:   u32, // 0xFFFFFFFF if none
+	h_rope_freqs: []f32,
+	n_gpu:        u32, // layers [0 .. n_gpu - 1] on GPU; [n_gpu .. n_layer - 1] on CPU (dense layer-split)
+	cpu_threads:  i32,
 	tok_embd:     GenMat,
 	output_norm:  u32,
 	output:       GenMat,
 	layers:       []GenLayer,
+	// host scratch buffers for CPU-offloaded dense layers
+	hx, hxn, hq, hk, hv, hagate, hbcx, hmid, hop, hfg, hfu, hfh: []f32,
 	weights, acts, kvbuf, params, io: Buffer,
 	act:          GenAct,
 	p_mv, p_ops, p_attn: Pipeline,
@@ -195,6 +220,57 @@ gen_opt_t :: proc(g: ^GGUF_File, name: string) -> ^GGUF_Tensor {
 }
 
 @(private = "file")
+gen_tensor_to_f32 :: proc(t: ^GGUF_Tensor) -> []f32 {
+	n := int(t.dims[0] * t.dims[1])
+	dst := make([]f32, n)
+	#partial switch t.type {
+	case .F32:  copy(dst, slice.reinterpret([]f32, t.data)[:n])
+	case .F16:
+		src := slice.reinterpret([]f16, t.data)
+		for i in 0 ..< n do dst[i] = f32(src[i])
+	case .BF16:
+		src := slice.reinterpret([]u16, t.data)
+		for i in 0 ..< n do dst[i] = transmute(f32)(u32(src[i]) << 16)
+	case:
+		fmt.panicf("generic: unsupported f32 tensor type %v for %s", t.type, t.name)
+	}
+	return dst
+}
+
+@(private = "file")
+gen_host_mat :: proc(t: ^GGUF_Tensor, bias: ^GGUF_Tensor = nil) -> GenMat {
+	gm := GenMat{type = t.type, K = u32(t.dims[0]), N = u32(t.dims[1]), bias_off = 0xFFFFFFFF, host_w = raw_data(t.data)}
+	if bias != nil do gm.host_b = gen_tensor_to_f32(bias)
+	return gm
+}
+
+@(private = "file")
+gen_layer_bytes :: proc(g: ^GGUF_File, il: int, is_attn: bool) -> int {
+	tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
+	tot := 0
+	names: []string
+	if is_attn {
+		names = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_gate.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}
+	} else {
+		names = {"shortconv.in_proj.weight", "shortconv.out_proj.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}
+	}
+	for s in names {
+		if t := gen_opt_t(g, tn(il, s)); t != nil do tot += len(t.data)
+	}
+	return tot + (1 << 20) // small margin for norms & alignment
+}
+
+@(private = "file")
+vk_vram_bytes :: proc(ctx: ^VkCtx) -> int {
+	best := 0
+	for i in 0 ..< int(ctx.mem_props.memoryHeapCount) {
+		h := ctx.mem_props.memoryHeaps[i]
+		if .DEVICE_LOCAL in h.flags do best = max(best, int(h.size))
+	}
+	return best
+}
+
+@(private = "file")
 gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 	g := &m.gguf
 	m.tok_embd = gen_pk_raw(p, gguf_tensor(g, "token_embd.weight"), dry)
@@ -206,6 +282,7 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 	}
 	if rf := gen_opt_t(g, "rope_freqs.weight"); rf != nil {
 		m.rope_freqs = gen_pk_f32(p, rf, dry)
+		if !dry && m.n_gpu < m.n_layer do m.h_rope_freqs = gen_tensor_to_f32(rf)
 	} else {
 		m.rope_freqs = 0xFFFFFFFF
 	}
@@ -213,39 +290,63 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 	for il in 0 ..< int(m.n_layer) {
 		L := &m.layers[il]
 		tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
-		L.attn_norm = gen_pk_f32(p, gguf_tensor(g, tn(il, "attn_norm.weight")), dry)
-		L.ffn_norm = gen_pk_f32(p, gguf_tensor(g, tn(il, "ffn_norm.weight")), dry)
-		if t := gen_opt_t(g, tn(il, "post_attention_norm.weight")); t != nil do L.post_attn_norm = gen_pk_f32(p, t, dry)
-		else do L.post_attn_norm = 0xFFFFFFFF
-		if t := gen_opt_t(g, tn(il, "post_ffw_norm.weight")); t != nil do L.post_ffn_norm = gen_pk_f32(p, t, dry)
-		else do L.post_ffn_norm = 0xFFFFFFFF
+		if L.on_gpu {
+			L.attn_norm = gen_pk_f32(p, gguf_tensor(g, tn(il, "attn_norm.weight")), dry)
+			L.ffn_norm = gen_pk_f32(p, gguf_tensor(g, tn(il, "ffn_norm.weight")), dry)
+			if t := gen_opt_t(g, tn(il, "post_attention_norm.weight")); t != nil do L.post_attn_norm = gen_pk_f32(p, t, dry)
+			else do L.post_attn_norm = 0xFFFFFFFF
+			if t := gen_opt_t(g, tn(il, "post_ffw_norm.weight")); t != nil do L.post_ffn_norm = gen_pk_f32(p, t, dry)
+			else do L.post_ffn_norm = 0xFFFFFFFF
 
-		if !L.is_attn {
-			L.in_proj = gen_pk_raw(p, gguf_tensor(g, tn(il, "shortconv.in_proj.weight")), dry)
-			L.conv_w = gen_pk_f32(p, gguf_tensor(g, tn(il, "shortconv.conv.weight")), dry)
-			L.out_proj = gen_pk_raw(p, gguf_tensor(g, tn(il, "shortconv.out_proj.weight")), dry)
-		} else {
-			L.wq = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_q.weight")), dry, gen_opt_t(g, tn(il, "attn_q.bias")))
-			L.wk = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_k.weight")), dry, gen_opt_t(g, tn(il, "attn_k.bias")))
-			L.wv = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_v.weight")), dry, gen_opt_t(g, tn(il, "attn_v.bias")))
-			L.wo = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_output.weight")), dry, gen_opt_t(g, tn(il, "attn_output.bias")))
-			if gt := gen_opt_t(g, tn(il, "attn_gate.weight")); gt != nil {
-				L.wgate = gen_pk_raw(p, gt, dry)
+			if !L.is_attn {
+				L.in_proj = gen_pk_raw(p, gguf_tensor(g, tn(il, "shortconv.in_proj.weight")), dry)
+				L.conv_w = gen_pk_f32(p, gguf_tensor(g, tn(il, "shortconv.conv.weight")), dry)
+				L.out_proj = gen_pk_raw(p, gguf_tensor(g, tn(il, "shortconv.out_proj.weight")), dry)
+			} else {
+				L.wq = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_q.weight")), dry, gen_opt_t(g, tn(il, "attn_q.bias")))
+				L.wk = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_k.weight")), dry, gen_opt_t(g, tn(il, "attn_k.bias")))
+				L.wv = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_v.weight")), dry, gen_opt_t(g, tn(il, "attn_v.bias")))
+				L.wo = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_output.weight")), dry, gen_opt_t(g, tn(il, "attn_output.bias")))
+				if gt := gen_opt_t(g, tn(il, "attn_gate.weight")); gt != nil {
+					L.wgate = gen_pk_raw(p, gt, dry)
+				}
+				if t := gen_opt_t(g, tn(il, "attn_q_norm.weight")); t != nil do L.q_norm = gen_pk_f32(p, t, dry)
+				else do L.q_norm = 0xFFFFFFFF
+				if t := gen_opt_t(g, tn(il, "attn_k_norm.weight")); t != nil do L.k_norm = gen_pk_f32(p, t, dry)
+				else do L.k_norm = 0xFFFFFFFF
 			}
-			if t := gen_opt_t(g, tn(il, "attn_q_norm.weight")); t != nil do L.q_norm = gen_pk_f32(p, t, dry)
-			else do L.q_norm = 0xFFFFFFFF
-			if t := gen_opt_t(g, tn(il, "attn_k_norm.weight")); t != nil do L.k_norm = gen_pk_f32(p, t, dry)
-			else do L.k_norm = 0xFFFFFFFF
+			L.ffn_gate = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
+			L.ffn_up = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
+			L.ffn_down = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
+			if !dry do uploader_flush(m.ctx, &p.up)
+		} else if !dry {
+			// CPU-resident dense layer: zero-copy pointers into GGUF mmap
+			L.h_attn_norm = gen_tensor_to_f32(gguf_tensor(g, tn(il, "attn_norm.weight")))
+			L.h_ffn_norm = gen_tensor_to_f32(gguf_tensor(g, tn(il, "ffn_norm.weight")))
+			if t := gen_opt_t(g, tn(il, "post_attention_norm.weight")); t != nil do L.h_post_attn_norm = gen_tensor_to_f32(t)
+			if t := gen_opt_t(g, tn(il, "post_ffw_norm.weight")); t != nil do L.h_post_ffn_norm = gen_tensor_to_f32(t)
+			if !L.is_attn {
+				L.in_proj = gen_host_mat(gguf_tensor(g, tn(il, "shortconv.in_proj.weight")))
+				L.h_conv_w = gen_tensor_to_f32(gguf_tensor(g, tn(il, "shortconv.conv.weight")))
+				L.out_proj = gen_host_mat(gguf_tensor(g, tn(il, "shortconv.out_proj.weight")))
+			} else {
+				L.wq = gen_host_mat(gguf_tensor(g, tn(il, "attn_q.weight")), gen_opt_t(g, tn(il, "attn_q.bias")))
+				L.wk = gen_host_mat(gguf_tensor(g, tn(il, "attn_k.weight")), gen_opt_t(g, tn(il, "attn_k.bias")))
+				L.wv = gen_host_mat(gguf_tensor(g, tn(il, "attn_v.weight")), gen_opt_t(g, tn(il, "attn_v.bias")))
+				L.wo = gen_host_mat(gguf_tensor(g, tn(il, "attn_output.weight")), gen_opt_t(g, tn(il, "attn_output.bias")))
+				if gt := gen_opt_t(g, tn(il, "attn_gate.weight")); gt != nil do L.wgate = gen_host_mat(gt)
+				if t := gen_opt_t(g, tn(il, "attn_q_norm.weight")); t != nil do L.h_q_norm = gen_tensor_to_f32(t)
+				if t := gen_opt_t(g, tn(il, "attn_k_norm.weight")); t != nil do L.h_k_norm = gen_tensor_to_f32(t)
+			}
+			L.ffn_gate = gen_host_mat(gguf_tensor(g, tn(il, "ffn_gate.weight")))
+			L.ffn_up = gen_host_mat(gguf_tensor(g, tn(il, "ffn_up.weight")))
+			L.ffn_down = gen_host_mat(gguf_tensor(g, tn(il, "ffn_down.weight")))
 		}
-		L.ffn_gate = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
-		L.ffn_up = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
-		L.ffn_down = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
-		if !dry do uploader_flush(m.ctx, &p.up)
 	}
 	freeweights_pack(&m.fw, p, dry)
 }
 
-generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32) -> bool {
+generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32, gpu_layers: int = -1, threads: int = 0) -> bool {
 	m.ctx = ctx
 	ok: bool
 	m.gguf, ok = gguf_open(path)
@@ -305,34 +406,83 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	m.n_vocab = u32(gguf_tensor(g, "token_embd.weight").dims[1])
 	m.n_ctx = n_ctx
 	m.ubatch = min(ubatch, 64) // keep generic activation memory modest
+	m.cpu_threads = i32(threads)
+
+	// Decide GPU vs CPU dense layer-split (-ngl: -1 = auto-fit in VRAM minus 1.5 GiB reserve)
+	if gpu_layers >= 0 {
+		m.n_gpu = u32(min(gpu_layers, int(m.n_layer)))
+	} else {
+		vram := vk_vram_bytes(ctx)
+		reserve := 1536 << 20 // 1.5 GiB for OS, activations, KV cache, and drafter
+		budget := max(vram - reserve, 0)
+		used := len(gguf_tensor(g, "token_embd.weight").data)
+		if ot := gen_opt_t(g, "output.weight"); ot != nil do used += len(ot.data)
+		ng: u32 = 0
+		for il in 0 ..< int(m.n_layer) {
+			lb := gen_layer_bytes(g, il, m.layers[il].is_attn)
+			if used + lb <= budget {
+				used += lb
+				ng += 1
+			} else {
+				break
+			}
+		}
+		m.n_gpu = ng
+	}
+	for il in 0 ..< int(m.n_layer) do m.layers[il].on_gpu = u32(il) < m.n_gpu
 
 	freeweights_init(&m.fw, path, g, m.arch, m.n_embd, m.n_layer)
 
-	// Pass 1 & 2: pack raw GGUF weights
+	// Pass 1 & 2: pack GPU layers into VRAM; CPU layers stay zero-copy in GGUF mmap
 	p := Packer{ctx = ctx, dst = &m.weights}
 	gen_load_weights(m, &p, true)
 	wsize := align_up(p.off, 256)
-	m.weights = buffer_create(ctx, wsize, .Device)
+	m.weights = buffer_create(ctx, max(wsize, 256), .Device)
 	t0 := time.now()
 	p.off = 0
 	uploader_init(ctx, &p.up, 64 << 20)
 	gen_load_weights(m, &p, false)
 	uploader_destroy(ctx, &p.up)
-	gguf_close(&m.gguf)
-	fmt.eprintfln("generic [%s]: %dL d=%d h=%d/%d hd=%d ff=%d V=%d | %.1f MiB uploaded in %.2fs",
-		m.arch, m.n_layer, m.n_embd, m.n_head, m.n_kv, m.hd, m.n_ff, m.n_vocab,
+	if m.n_gpu == m.n_layer do gguf_close(&m.gguf)
+	fmt.eprintfln("generic [%s]: %dL (%d GPU + %d CPU) d=%d h=%d/%d hd=%d ff=%d V=%d | %.1f MiB VRAM in %.2fs",
+		m.arch, m.n_layer, m.n_gpu, m.n_layer - m.n_gpu, m.n_embd, m.n_head, m.n_kv, m.hd, m.n_ff, m.n_vocab,
 		f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
 
-	// KV cache (f16)
+	// KV cache (f16): GPU layers in kvbuf, CPU layers in host RAM
 	kvo: u32 = 0
 	for &L in m.layers {
 		if L.is_attn {
 			L.kv_cap = (L.is_swa && m.swa_window > 0) ? min(m.swa_window + m.ubatch, n_ctx) : n_ctx
-			L.k_off = kvo; kvo += L.kv_cap * m.n_kv * m.hd
-			L.v_off = kvo; kvo += L.kv_cap * m.n_kv * m.hd
+			if L.on_gpu {
+				L.k_off = kvo; kvo += L.kv_cap * m.n_kv * m.hd
+				L.v_off = kvo; kvo += L.kv_cap * m.n_kv * m.hd
+			} else {
+				L.h_k_cache = make([]f16, L.kv_cap * m.n_kv * m.hd)
+				L.h_v_cache = make([]f16, L.kv_cap * m.n_kv * m.hd)
+			}
+		} else if !L.on_gpu && m.l_cache > 1 {
+			L.h_sc_state = make([]f32, m.n_embd * (m.l_cache - 1))
+			L.h_sc_bak = make([]f32, m.n_embd * (m.l_cache - 1))
 		}
 	}
 	m.kvbuf = buffer_create(ctx, max(int(kvo) * 2, 256), .Device)
+
+	// Host scratch buffers if any layer is on CPU
+	if m.n_gpu < m.n_layer {
+		M := int(m.ubatch)
+		m.hx = make([]f32, M * int(m.n_embd))
+		m.hxn = make([]f32, M * int(m.n_embd))
+		m.hq = make([]f32, M * int(m.n_head * m.hd))
+		m.hk = make([]f32, M * int(m.n_kv * m.hd))
+		m.hv = make([]f32, M * int(m.n_kv * m.hd))
+		m.hagate = make([]f32, M * int(m.n_head))
+		m.hbcx = make([]f32, M * 3 * int(m.n_embd))
+		m.hmid = make([]f32, M * int(max(m.n_embd, m.n_head * m.hd)))
+		m.hop = make([]f32, M * int(m.n_embd))
+		m.hfg = make([]f32, M * int(m.n_ff))
+		m.hfu = make([]f32, M * int(m.n_ff))
+		m.hfh = make([]f32, M * int(m.n_ff))
+	}
 
 	// Activations (f32)
 	M := m.ubatch
@@ -353,7 +503,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	a.fh = A(&o, M * m.n_ff)
 	a.logits = A(&o, M * m.n_vocab)
 	for &L in m.layers {
-		if !L.is_attn && m.l_cache > 1 {
+		if L.on_gpu && !L.is_attn && m.l_cache > 1 {
 			L.state_off = A(&o, m.n_embd * (m.l_cache - 1))
 			L.state_bak = A(&o, m.n_embd * (m.l_cache - 1))
 		}
@@ -381,6 +531,13 @@ generic_reset :: proc(m: ^GenModel) {
 	vk.CmdFillBuffer(cb, m.kvbuf.buf, 0, vk.DeviceSize(m.kvbuf.size), 0)
 	cmd_end(cb)
 	submit_wait(m.ctx, cb)
+	for &L in m.layers {
+		if !L.on_gpu {
+			if len(L.h_k_cache) > 0 do slice.zero(L.h_k_cache)
+			if len(L.h_v_cache) > 0 do slice.zero(L.h_v_cache)
+			if len(L.h_sc_state) > 0 do slice.zero(L.h_sc_state)
+		}
+	}
 }
 
 @(private = "file")
@@ -408,6 +565,183 @@ gen_add :: proc(m: ^GenModel, cb: vk.CommandBuffer, a_off, b_off, c_off, N: u32,
 	cmd_barrier(cb)
 }
 
+@(private = "file")
+cpu_rmsnorm :: proc(x, y, w: []f32, D, M: int, eps: f32, add_x: []f32 = nil) {
+	for t in 0 ..< M {
+		xr := x[t * D:(t + 1) * D]
+		yr := y[t * D:(t + 1) * D]
+		ss: f64 = 0
+		for v in xr do ss += f64(v) * f64(v)
+		inv := f32(1.0 / math.sqrt(ss / f64(D) + f64(eps)))
+		if len(add_x) > 0 {
+			ar := add_x[t * D:(t + 1) * D]
+			for i in 0 ..< D do yr[i] = ar[i] + xr[i] * inv * (len(w) > 0 ? w[i] : 1.0)
+		} else {
+			for i in 0 ..< D do yr[i] = xr[i] * inv * (len(w) > 0 ? w[i] : 1.0)
+		}
+	}
+}
+
+@(private = "file")
+cpu_rope :: proc(buf: []f32, norm_w, rope_freqs: []f32, n_heads, hd, M, pos0: int, neox: bool, base, eps: f32) {
+	half_d := hd / 2
+	for t in 0 ..< M {
+		pos := pos0 + t
+		for h in 0 ..< n_heads {
+			row := buf[(t * n_heads + h) * hd:(t * n_heads + h + 1) * hd]
+			if len(norm_w) > 0 {
+				ss: f64 = 0
+				for v in row do ss += f64(v) * f64(v)
+				inv := f32(1.0 / math.sqrt(ss / f64(hd) + f64(eps)))
+				for i in 0 ..< hd do row[i] *= inv * norm_w[i]
+			}
+			for i in 0 ..< half_d {
+				freq := math.pow(f64(base), -f64(2 * i) / f64(hd))
+				if len(rope_freqs) > 0 do freq /= f64(rope_freqs[i])
+				ang := f64(pos) * freq
+				cs := f32(math.cos(ang))
+				sn := f32(math.sin(ang))
+				i0 := neox ? i : (2 * i)
+				i1 := neox ? (i + half_d) : (2 * i + 1)
+				x0, x1 := row[i0], row[i1]
+				row[i0] = x0 * cs - x1 * sn
+				row[i1] = x0 * sn + x1 * cs
+			}
+		}
+	}
+}
+
+@(private = "file")
+cpu_mm :: proc(m: ^GenModel, W: GenMat, X, Y: []f32, M: u32) {
+	bptr: [^]f32 = len(W.host_b) > 0 ? raw_data(W.host_b) : nil
+	gen_cpu_matmul(u32(W.type), M, W.N, W.K, W.host_w, raw_data(X), bptr, raw_data(Y), m.cpu_threads)
+}
+
+@(private = "file")
+gen_cpu_layer :: proc(m: ^GenModel, il: int, M: int) {
+	L := &m.layers[il]
+	D := int(m.n_embd)
+	cpu_rmsnorm(m.hx, m.hxn, L.h_attn_norm, D, M, m.eps)
+
+	if !L.is_attn {
+		cpu_mm(m, L.in_proj, m.hxn, m.hbcx, u32(M))
+		Lc := int(m.l_cache)
+		T := Lc - 1
+		for t in 0 ..< M {
+			row := m.hbcx[t * 3 * D:(t + 1) * 3 * D]
+			out := m.hmid[t * D:(t + 1) * D]
+			for d in 0 ..< D {
+				bx := row[d] * row[2 * D + d]
+				st := L.h_sc_state[d * T:(d + 1) * T]
+				cw := L.h_conv_w[d * Lc:(d + 1) * Lc]
+				y := bx * cw[T]
+				for k in 0 ..< T do y += st[k] * cw[k]
+				for k in 0 ..< T - 1 do st[k] = st[k + 1]
+				if T > 0 do st[T - 1] = bx
+				out[d] = row[D + d] * y
+			}
+		}
+		cpu_mm(m, L.out_proj, m.hmid, m.hop, u32(M))
+	} else {
+		cpu_mm(m, L.wq, m.hxn, m.hq, u32(M))
+		cpu_mm(m, L.wk, m.hxn, m.hk, u32(M))
+		cpu_mm(m, L.wv, m.hxn, m.hv, u32(M))
+		if L.wgate.N > 0 do cpu_mm(m, L.wgate, m.hxn, m.hagate, u32(M))
+
+		base := (L.is_swa && m.swa_window > 0 && m.arch == "lfm3") ? f32(10000.0) : m.rope_base
+		rf: []f32 = (L.is_swa && m.swa_window > 0) ? nil : m.h_rope_freqs
+		nh, nkv, hd := int(m.n_head), int(m.n_kv), int(m.hd)
+		cpu_rope(m.hq, L.h_q_norm, rf, nh, hd, M, int(m.pos), m.rope_neox, base, m.eps)
+		cpu_rope(m.hk, L.h_k_norm, rf, nkv, hd, M, int(m.pos), m.rope_neox, base, m.eps)
+
+		kv_row := nkv * hd
+		kv_cap := int(L.kv_cap)
+		for t in 0 ..< M {
+			slot := (int(m.pos) + t) % kv_cap
+			for i in 0 ..< kv_row {
+				L.h_k_cache[slot * kv_row + i] = f16(m.hk[t * kv_row + i])
+				L.h_v_cache[slot * kv_row + i] = f16(m.hv[t * kv_row + i])
+			}
+		}
+
+		scale := f32(1.0 / math.sqrt(f64(hd)))
+		swa := L.is_swa ? int(m.swa_window) : 0
+		acc := make([]f32, hd, context.temp_allocator)
+		for t in 0 ..< M {
+			cur_pos := int(m.pos) + t
+			start := (swa > 0 && cur_pos >= swa) ? (cur_pos - swa + 1) : 0
+			for h in 0 ..< nh {
+				kvh := h * nkv / nh
+				qrow := m.hq[(t * nh + h) * hd:(t * nh + h + 1) * hd]
+				mv: f32 = -1e30
+				lv: f32 = 0
+				slice.zero(acc)
+				for s in start ..= cur_pos {
+					slot := s % kv_cap
+					krow := L.h_k_cache[slot * kv_row + kvh * hd:slot * kv_row + (kvh + 1) * hd]
+					vrow := L.h_v_cache[slot * kv_row + kvh * hd:slot * kv_row + (kvh + 1) * hd]
+					dot: f32 = 0
+					for i in 0 ..< hd do dot += qrow[i] * f32(krow[i])
+					sc := dot * scale
+					if m.softcap > 0 do sc = m.softcap * f32(math.tanh(f64(sc / m.softcap)))
+					m_new := max(mv, sc)
+					alpha := math.exp(mv - m_new)
+					pv := math.exp(sc - m_new)
+					lv = lv * alpha + pv
+					mv = m_new
+					for i in 0 ..< hd do acc[i] = acc[i] * alpha + pv * f32(vrow[i])
+				}
+				inv_l: f32 = lv > 0 ? 1.0 / lv : 0
+				gate: f32 = L.wgate.N > 0 ? (1.0 / (1.0 + math.exp(-m.hagate[t * nh + h]))) : 1.0
+				orow := m.hmid[(t * nh + h) * hd:(t * nh + h + 1) * hd]
+				for i in 0 ..< hd do orow[i] = acc[i] * inv_l * gate
+			}
+		}
+		cpu_mm(m, L.wo, m.hmid, m.hop, u32(M))
+	}
+
+	if len(L.h_post_attn_norm) > 0 {
+		cpu_rmsnorm(m.hop, m.hx, L.h_post_attn_norm, D, M, m.eps, m.hx)
+	} else {
+		for i in 0 ..< M * D do m.hx[i] += m.hop[i]
+	}
+
+	// FFN
+	cpu_rmsnorm(m.hx, m.hxn, L.h_ffn_norm, D, M, m.eps)
+	cpu_mm(m, L.ffn_gate, m.hxn, m.hfg, u32(M))
+	cpu_mm(m, L.ffn_up, m.hxn, m.hfu, u32(M))
+	nff := int(m.n_ff)
+	for i in 0 ..< M * nff {
+		g := m.hfg[i]
+		act := m.use_geglu ? (0.5 * g * (1.0 + f32(math.tanh(0.7978845608 * f64(g + 0.044715 * g * g * g))))) : (g / (1.0 + math.exp(-g)))
+		m.hfh[i] = act * m.hfu[i]
+	}
+	cpu_mm(m, L.ffn_down, m.hfh, m.hop, u32(M))
+
+	if len(L.h_post_ffn_norm) > 0 {
+		cpu_rmsnorm(m.hop, m.hx, L.h_post_ffn_norm, D, M, m.eps, m.hx)
+	} else {
+		for i in 0 ..< M * D do m.hx[i] += m.hop[i]
+	}
+
+	// Always-on freeweights orthogonal projection on CPU-resident layer
+	if m.fw.loaded && il < len(m.fw.layers) && m.fw.layers[il].n_dir > 0 {
+		fwl := &m.fw.layers[il]
+		nd := int(fwl.n_dir)
+		for t in 0 ..< M {
+			xr := m.hx[t * D:(t + 1) * D]
+			for j in 0 ..< nd {
+				dj := fwl.vecs[j * D:(j + 1) * D]
+				dot: f64 = 0
+				for i in 0 ..< D do dot += f64(xr[i]) * f64(dj[i])
+				if m.fw.pos_only && dot < 0 do dot = 0
+				c := f32(f64(m.fw.scale) * dot)
+				for i in 0 ..< D do xr[i] -= c * dj[i]
+			}
+		}
+	}
+}
+
 // Execute a forward pass over `toks` (1 .. ubatch tokens) at `m.pos`.
 // Returns logits: if `all_logits` is true, [len(toks) * n_vocab], else [n_vocab] for the last token.
 generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool) -> []f32 {
@@ -429,8 +763,8 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool) -> []f32 {
 	// 1. Token embeddings -> a.x [M, n_embd]
 	gen_mv(m, cb, m.tok_embd, 0, a.x, M, mode = 1)
 
-	// 2. Layers
-	for il in 0 ..< int(m.n_layer) {
+	// 2a. GPU-resident layers [0 .. n_gpu - 1]
+	for il in 0 ..< int(m.n_gpu) {
 		L := &m.layers[il]
 		gen_rmsnorm(m, cb, a.x, a.xn, L.attn_norm, m.n_embd, M)
 
@@ -497,6 +831,30 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool) -> []f32 {
 		freeweights_apply(&m.fw, cb, c, il, a.x, m.n_embd, M)
 	}
 
+	// 2b. CPU-offloaded dense layers [n_gpu .. n_layer - 1] (only 1 PCIe round-trip per step!)
+	if m.n_gpu < m.n_layer {
+		xbytes := vk.DeviceSize(M * m.n_embd * 4)
+		r_down := vk.BufferCopy{srcOffset = vk.DeviceSize(a.x * 4), dstOffset = 0, size = xbytes}
+		vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &r_down)
+		hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
+		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+		cmd_end(cb)
+		submit_wait(c, cb)
+
+		n_x := int(M * m.n_embd)
+		copy(m.hx[:n_x], slice.reinterpret([]f32, m.io.mapped[:n_x * 4]))
+		for il in int(m.n_gpu) ..< int(m.n_layer) {
+			gen_cpu_layer(m, il, int(M))
+		}
+		copy(slice.reinterpret([]f32, m.io.mapped[:n_x * 4]), m.hx[:n_x])
+
+		cmd_begin(c, cb, true)
+		r_up := vk.BufferCopy{srcOffset = 0, dstOffset = vk.DeviceSize(a.x * 4), size = xbytes}
+		vk.CmdCopyBuffer(cb, m.io.buf, m.acts.buf, 1, &r_up)
+		ub := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.SHADER_READ}}
+		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &ub, 0, nil, 0, nil)
+	}
+
 	// 3. Output norm + LM head
 	if all_logits {
 		gen_rmsnorm(m, cb, a.x, a.xn, m.output_norm, m.n_embd, M)
@@ -558,11 +916,16 @@ generic_save_state :: proc(m: ^GenModel, restore: bool) {
 	any_sc := false
 	for &L in m.layers {
 		if L.is_attn do continue
-		any_sc = true
-		src := restore ? L.state_bak : L.state_off
-		dst := restore ? L.state_off : L.state_bak
-		r := vk.BufferCopy{srcOffset = vk.DeviceSize(src) * 4, dstOffset = vk.DeviceSize(dst) * 4, size = sz}
-		vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &r)
+		if L.on_gpu {
+			any_sc = true
+			src := restore ? L.state_bak : L.state_off
+			dst := restore ? L.state_off : L.state_bak
+			r := vk.BufferCopy{srcOffset = vk.DeviceSize(src) * 4, dstOffset = vk.DeviceSize(dst) * 4, size = sz}
+			vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &r)
+		} else {
+			if restore do copy(L.h_sc_state, L.h_sc_bak)
+			else do copy(L.h_sc_bak, L.h_sc_state)
+		}
 	}
 	cmd_end(cb)
 	if any_sc do submit_wait(m.ctx, cb)
@@ -573,7 +936,7 @@ cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {
 	defer delete(prompt)
 	n_ctx := a.n_ctx > 0 ? a.n_ctx : max(len(prompt) + a.n_gen + 16, 512)
 	m: GenModel
-	if !generic_load(&m, ctx, a.model, u32(n_ctx), u32(a.ubatch)) do return
+	if !generic_load(&m, ctx, a.model, u32(n_ctx), u32(a.ubatch), a.gpu_layers, a.threads) do return
 
 	t_pf := time.now()
 	logits: []f32
@@ -685,7 +1048,7 @@ cmd_generic_kld :: proc(ctx: ^VkCtx, a: Args) {
 	if a.chunks >= 0 do n_chunk = min(n_chunk, a.chunks)
 
 	m: GenModel
-	if !generic_load(&m, ctx, a.model, u32(n_ctx), u32(min(a.ubatch, n_ctx))) do return
+	if !generic_load(&m, ctx, a.model, u32(n_ctx), u32(min(a.ubatch, n_ctx)), a.gpu_layers, a.threads) do return
 	assert(int(m.n_vocab) == n_vocab)
 
 	st: KLD_Stats

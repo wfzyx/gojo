@@ -29,5 +29,10 @@ if [[ ! -f build/libqwen4exp_cpu.a || cpu/qwen4exp_cpu.c -nt build/libqwen4exp_c
   ar rcs build/libqwen4exp_cpu.a build/qwen4exp_cpu.o
   echo "$march" > build/libqwen4exp_cpu.march
 fi
+if [[ ! -f build/libgeneric_cpu.a || cpu/generic_cpu.c -nt build/libgeneric_cpu.a || "$(cat build/libgeneric_cpu.march 2>/dev/null)" != "$march" ]]; then
+  cc -O3 -fPIE -march=$march -mf16c -fno-math-errno -c -o build/generic_cpu.o cpu/generic_cpu.c
+  ar rcs build/libgeneric_cpu.a build/generic_cpu.o
+  echo "$march" > build/libgeneric_cpu.march
+fi
 odin build src -out:$out -o:speed $oflags -extra-linker-flags:"-lm -lpthread" ${ODIN_FLAGS:-}
 echo "built $out"

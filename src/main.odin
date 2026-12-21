@@ -31,6 +31,7 @@ Args :: struct {
 	cache_mib:   int,
 	threads:     int,
 	generic:     bool,   // force generic reference kernel driver
+	gpu_layers:  int,    // generic dense layer-split (-ngl / --gpu-layers, -1 = auto-fit VRAM)
 	draft_model: string, // DFlash / DFlash 2 / DSpark draft GGUF (-md / --draft-model)
 	draft_p_min: f32,    // DSpark confidence truncation threshold (default 0.5)
 }
@@ -38,8 +39,8 @@ Args :: struct {
 usage :: proc() {
 	fmt.eprintln(`gojo - Vulkan LLM & MoE inference engine (Odin + Vulkan)
 usage:
-  gojo gen        -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic]
-  gojo kld        -m model.gguf -f base.kld [--chunks N] [--generic]
+  gojo gen        -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [-ngl N]
+  gojo kld        -m model.gguf -f base.kld [--chunks N] [--generic] [-ngl N]
   gojo bench      -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
   gojo mem        -m model.gguf [-c ctx]
   gojo fw-test    (verify freeweights orthogonal subspace projection kernel on GPU)
@@ -62,7 +63,8 @@ parse_args :: proc() -> (a: Args, ok: bool) {
 	a.chunks = -1
 	a.device = -1
 	a.cache_mib = -1
-	a.threads = 0 // MoE CPU workers: 0 = one per physical core
+	a.threads = 0 // MoE / CPU workers: 0 = one per physical core
+	a.gpu_layers = -1
 	a.draft_p_min = 0.5
 	for i := 2; i < len(args); i += 1 {
 		k := args[i]
@@ -85,6 +87,7 @@ parse_args :: proc() -> (a: Args, ok: bool) {
 		case "--cache-mib": a.cache_mib = atoi(v); i += 1
 		case "--threads": a.threads = atoi(v); i += 1
 		case "--generic": a.generic = true
+		case "-ngl", "--gpu-layers": a.gpu_layers = atoi(v); i += 1
 		case "-md", "--draft-model": a.draft_model = v; i += 1
 		case "--draft-p-min":
 			if f, fok := strconv.parse_f32(v); fok do a.draft_p_min = f

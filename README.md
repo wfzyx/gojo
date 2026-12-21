@@ -15,6 +15,16 @@
   - **Native MTP** (`--draft N`) with cost-aware adaptive draft length (`SpecCost`) and bit-exact rollback.
   - **Context N-gram Lookup** (zero-weight prompt/context lookup drafting).
   - **Unified Block-Parallel Drafter** kernels & loader for **DFlash / DFlash 2 / DSpark** (`-md draft.gguf`, non-causal block attention, 2-tap in-block conv, pairwise path selector, low-rank Markov head, and confidence-scheduled truncation).
+  - **PHOTON Sidecar** (`--sidecar model.photon`) for custom-trained ultra-compact (~20 MB) persistent-megakernel drafting.
+
+### Choosing a Drafter (When Is PHOTON Worth Training?)
+
+| Drafter | External Weights | Best For | When to Choose It |
+|---|---:|---|---|
+| **Native MTP** | 0 MB (built-in) | `qwen4exp`, DeepSeek-V3/V4, GLM | **Always try first** when the model ships MTP layers. Zero setup, bit-exact. |
+| **DFlash 2 / DSpark** | ~100–300 MB | Muse Glimmer 1.5 30B, Qwen3.8-27B, Gemma-4, large dense/MoE | **Best overall** when a pre-trained checkpoint exists (block-parallel, highest acceptance at `k = 4..16`, huge win for RAM-offloaded dense models). |
+| **PHOTON Sidecar** | **~15–40 MB** | Small/medium dense models (`lfm3`), models with **no** MTP or DFlash/DSpark checkpoint, or **ultra-tight 8 GB VRAM** budgets | **Train a PHOTON sidecar** when no official drafter exists *or* when every 100 MB of VRAM matters (e.g., 8 GB MoE offload where a 200 MB draft model would evict hot experts). Runs as a single persistent megakernel with minimal VRAM footprint. |
+| **Context N-gram Lookup** | 0 MB | Code editing, diffs, JSON/XML, RAG | **Always-free fallback**—zero weights, ~1–2 µs/step, lossless. |
 - **Always-On `freeweights` Orthogonal Subspace Projection:** Zero-weight-edit runtime projection ($x \leftarrow x - s \sum_j (x \cdot d_j) d_j$, FP64 double Gram-Schmidt) automatically enabled whenever a compatible `.gguf` direction map is present next to the model or in `~/.cache/llama-decensor/`—zero overhead when absent.
 
 ---
