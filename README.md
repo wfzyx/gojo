@@ -15,16 +15,14 @@
   - **Native MTP** (`--draft N`) with cost-aware adaptive draft length (`SpecCost`) and bit-exact rollback.
   - **Context N-gram Lookup** (zero-weight prompt/context lookup drafting).
   - **Unified Block-Parallel Drafter** kernels & loader for **DFlash / DFlash 2 / DSpark** (`-md draft.gguf`, non-causal block attention, 2-tap in-block conv, pairwise path selector, low-rank Markov head, and confidence-scheduled truncation).
-  - **PHOTON Sidecar** (`--sidecar model.photon`) for custom-trained ultra-compact (~20 MB) persistent-megakernel drafting.
 
-### Choosing a Drafter (When Is PHOTON Worth Training?)
+### Speculative Drafter Stack
 
 | Drafter | External Weights | Best For | When to Choose It |
 |---|---:|---|---|
 | **Native MTP** | 0 MB (built-in) | `qwen4exp`, DeepSeek-V3/V4, GLM | **Always try first** when the model ships MTP layers. Zero setup, bit-exact. |
-| **DFlash 2 / DSpark** | ~100–300 MB | Muse Glimmer 1.5 30B, Qwen3.8-27B, Gemma-4, large dense/MoE | **Best overall** when a pre-trained checkpoint exists (block-parallel, highest acceptance at `k = 4..16`, huge win for RAM-offloaded dense models). |
-| **PHOTON Sidecar** | **~15–40 MB** | Small/medium dense models (`lfm3`), models with **no** MTP or DFlash/DSpark checkpoint, or **ultra-tight 8 GB VRAM** budgets | **Train a PHOTON sidecar** when no official drafter exists *or* when every 100 MB of VRAM matters (e.g., 8 GB MoE offload where a 200 MB draft model would evict hot experts). Runs as a single persistent megakernel with minimal VRAM footprint. |
-| **Context N-gram Lookup** | 0 MB | Code editing, diffs, JSON/XML, RAG | **Always-free fallback**—zero weights, ~1–2 µs/step, lossless. |
+| **DFlash 2 / DSpark** | ~100–320 MB | Muse Glimmer 1.5 30B, Qwen3.8-27B, Gemma-4, LFM3, large dense/MoE | **Best overall** when a pre-trained open checkpoint exists (block-parallel, highest acceptance at `k = 4..16`, huge win for RAM-offloaded dense models). |
+| **Context N-gram Lookup** | 0 MB | Code editing, diffs, JSON/XML, RAG | **Always-free fallback**—zero weights, zero training, ~1–2 µs/step, lossless. |
 - **Always-On `freeweights` Orthogonal Subspace Projection:** Zero-weight-edit runtime projection ($x \leftarrow x - s \sum_j (x \cdot d_j) d_j$, FP64 double Gram-Schmidt) automatically enabled whenever a compatible `.gguf` direction map is present next to the model or in `~/.cache/llama-decensor/`—zero overhead when absent.
 
 ---
@@ -53,7 +51,7 @@
 |---|---:|---:|---:|
 | Prefill `pp512` | 10.10–10.33k t/s | 9.36–10.04k t/s | **+5%** |
 | Decode `tg64` (plain) | 258–262 t/s | 213–218 t/s | **+21%** |
-| Decode (6 chat prompts, PHOTON sidecar) | 333–377 t/s | 205–213 t/s | **+70%** |
+| Decode (6 chat prompts, DSpark Q8_0) | 318.4 t/s mean (up to **434.9 t/s** code) | 205–213 t/s | **+52% mean / +105% code** |
 | KLD vs BF16 (wikitext, 40×512) | `0.1992` | `0.1994` | same |
 
 ---
@@ -135,7 +133,7 @@ gojo/
 │   ├── drafter.odin                  # N-gram lookup + DFlash / DFlash 2 / DSpark drafter
 │   ├── qwen4exp.odin / qwen4exp_prefill.odin  # qwen4exp specialized MoE offload + MTP backend
 │   ├── lfm2moe.odin / lfm2moe_prefill.odin    # lfm2moe specialized MoE offload backend
-│   └── lfm3.odin / lfm3_prefill.odin          # lfm3 specialized dense + PHOTON sidecar backend
+│   └── lfm3.odin / lfm3_prefill.odin / lfm3_spec.odin # lfm3 specialized dense + DSpark/DFlash backend
 ├── cpu/                                       # AVX2/F16C C worker pools (qwen4exp_cpu.c, lfm2moe_cpu.c)
 ├── shaders/                                   # GLSL 4.60 compute shaders (generic_*, ortho_proj, dflash_*, qwen4exp_*, lfm2moe_*, lfm3)
 └── skills/gojo-kernel-authoring/     # Agent & contributor skill for authoring fast arch kernels

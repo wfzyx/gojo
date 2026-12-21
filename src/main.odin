@@ -26,7 +26,6 @@ Args :: struct {
 	tokens:   string,
 	device:   int,
 	decode_prefill: bool,
-	sidecar:  string,
 	chunk:    int,
 	cache_mib:   int,
 	threads:     int,
@@ -82,7 +81,6 @@ parse_args :: proc() -> (a: Args, ok: bool) {
 		case "--tokens": a.tokens = v; i += 1
 		case "--device": a.device = atoi(v); i += 1
 		case "--decode-prefill": a.decode_prefill = true
-		case "--sidecar": a.sidecar = v; i += 1
 		case "--chunk": a.chunk = atoi(v); i += 1
 		case "--cache-mib": a.cache_mib = atoi(v); i += 1
 		case "--threads": a.threads = atoi(v); i += 1
@@ -153,10 +151,8 @@ main :: proc() {
 	case "mem":   cmd_mem(&ctx, a)
 	case "dbg":   cmd_dbg(&ctx, a)
 	case "logits": cmd_logits(&ctx, a)
-	case "gendata": cmd_gendata(&ctx, a)
 	case "spectest": cmd_spectest(&ctx, a)
 	case "specgen": cmd_specgen(&ctx, a)
-	case "featdump": cmd_featdump(&ctx, a)
 	case "mbprobe":
 		// debug: can a running shader see host writes to the io buffer?
 		kind := os.get_env("GOJO_WC", context.temp_allocator) != "" ? Mem_Kind.Host_WC : (os.get_env("GOJO_BAR", context.temp_allocator) != "" ? Mem_Kind.Device_Host_Mb : Mem_Kind.Host_Mb)
@@ -580,61 +576,6 @@ cmd_logits :: proc(ctx: ^VkCtx, a: Args) {
 	_ = os.write_entire_file(a.file, slice.to_bytes(logits))
 }
 
-// Sidecar training data: greedy LFM3 continuations of corpus prompts, with the final normed hidden state of every
-// position.  in: int32 token ids (a.file).  out: GOJO_OUT, per sample int32[P+G] tokens then f16[P+G][2048] hidden.
-cmd_gendata :: proc(ctx: ^VkCtx, a: Args) {
-	data, err := os.read_entire_file_from_path(a.file, context.allocator)
-	if err != nil {fmt.eprintln("cannot read", a.file); return}
-	ids := slice.reinterpret([]i32, data)
-	P := a.n_prompt > 0 ? a.n_prompt : 64
-	G := a.n_gen
-	ns := a.chunks > 0 ? a.chunks : 100
-	seed := 0
-	if g := os.get_env("GOJO_SEED", context.temp_allocator); g != "" do seed = atoi(g)
-	outp := os.get_env("GOJO_OUT", context.temp_allocator)
-	f, ferr := os.open(outp, {.Write, .Create, .Append}, {.Read_User, .Write_User})
-	if ferr != nil {fmt.eprintln("cannot open", outp); return}
-	defer os.close(f)
-	m: Model
-	m.all_logits = true
-	if !model_load(&m, ctx, a.model, u32(P + G + 64), u32(a.ubatch)) do return
-	stride := (len(ids) - P) / ns
-	seq := make([]i32, P + G)
-	// GOJO_PROMPTS=1: the file holds fixed-length prompts (P tokens each), used in order.
-	// GOJO_PROMPTS=2: variable-length prompts [len, tokens...]; each record still totals P+G tokens.
-	pmode := os.get_env("GOJO_PROMPTS", context.temp_allocator)
-	if pmode == "1" do ns = min(ns, len(ids) / P)
-	vpos := 0
-	for s in 0 ..< ns {
-		P := P
-		if pmode == "2" {
-			if vpos >= len(ids) do break
-			plen := int(ids[vpos])
-			copy(seq, ids[vpos + 1:][:plen])
-			vpos += 1 + plen
-			P = plen
-		} else {
-			start := pmode == "1" ? s * P : s * stride + (seed * 7919) % max(stride - P, 1)
-			copy(seq, ids[start:][:P])
-		}
-		G := len(seq) - P
-		model_reset(&m)
-		logits := model_prefill(&m, seq[:P], false)
-		for i in 0 ..< G {
-			best := i32(slice.max_index(logits))
-			seq[P + i] = best
-			if i + 1 < G do logits = model_decode(&m, best)
-		}
-		model_reset(&m)
-		m.dump_hidden = true
-		hid := model_prefill(&m, seq, true)
-		m.dump_hidden = false
-		os.write(f, slice.to_bytes(seq))
-		os.write(f, slice.to_bytes(hid))
-		if s % 50 == 0 do fmt.eprintf("sample %d/%d\n", s, ns)
-	}
-}
-
 // Spec-decode exactness test with an oracle drafter: drafts = the reference greedy continuation with random
 // corruptions. The chunk-verified output must equal plain one-token-at-a-time greedy decoding exactly.
 spec_run :: proc(m: ^Model, prompt: []i32, G: int, C: int, ref: []i32, corrupt: f32) -> (out: [dynamic]i32, cycles: int) {
@@ -707,31 +648,21 @@ cmd_spectest :: proc(ctx: ^VkCtx, a: Args) {
 	fmt.printfln("decode path agrees with verify path for the first %d/%d tokens", same, G)
 }
 
-// Greedy generation with PHOTON sidecar (--sidecar), DSpark/DFlash (-md), or Adaptive (both): exactness vs plain + throughput.
+// Greedy generation with DSpark/DFlash (-md draft.gguf) + Context N-gram Lookup: exactness vs plain + throughput.
 DEBUG_GAP := true
 cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
+	if a.draft_model == "" {
+		fmt.eprintln("specgen requires -md <draft.gguf>")
+		return
+	}
 	m: Model
 	m.spec = true
 	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : 4096)
 	use_lookup := os.get_env("GOJO_NOLOOKUP", context.temp_allocator) == ""
-	if a.sidecar != "" {
-		sc, ok := sidecar_open(a.sidecar)
-		if !ok do return
-		m.sc = sc
-		sc.use_lookup = use_lookup
-		sc.adaptive = os.get_env("GOJO_NOADAPT", context.temp_allocator) == ""
-	}
 	bd: BlockDrafter
-	if a.draft_model != "" {
-		if !dflash_load(&bd, ctx, a.draft_model, n_ctx, a.draft_p_min) do return
-		m.bd = &bd
-	}
-	if m.sc == nil && m.bd == nil {
-		fmt.eprintln("specgen requires --sidecar <path.photon> and/or -md <draft.gguf>")
-		return
-	}
+	if !dflash_load(&bd, ctx, a.draft_model, n_ctx, a.draft_p_min) do return
+	m.bd = &bd
 	if os.get_env("GOJO_NOSPIN", context.temp_allocator) != "" do SPIN_WAIT = false
-	if g := os.get_env("GOJO_CYCLETS", context.temp_allocator); g != "" {CYCLE_TS = true; CYCLE_TS_C = u32(atoi(g))}
 	if !model_load(&m, ctx, a.model, n_ctx, u32(a.ubatch)) do return
 	prompt: [dynamic]i32
 	for s in strings.split(a.tokens, ",") do append(&prompt, i32(atoi(s)))
@@ -739,7 +670,7 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	C := u32(a.chunk > 0 ? a.chunk : MMV_T - 1)
 	// plain greedy reference (single-token decode path)
 	model_reset(&m)
-	if m.bd != nil do dflash_reset(m.bd)
+	dflash_reset(m.bd)
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	logits := model_prefill(&m, prompt[:], false)
 	ref: [dynamic]i32
@@ -757,29 +688,8 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	}
 	t_ref := time.duration_seconds(time.since(t0))
 
-	if m.bd != nil {
-		lfm3_dspark_generate(&m, prompt[:], 16, C, use_lookup) // warm-up
-		out, cyc, t_spec, st := lfm3_dspark_generate(&m, prompt[:], G, C, use_lookup)
-		same := 0
-		for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
-		if DEBUG_GAP && same < G {
-			mg: f32 = 1e30
-			for g in gap[:same] do mg = min(mg, g)
-			fmt.printfln("first mismatch at %d: plain %d vs spec %d, plain top1-top2 gap there %.4f (smallest gap before it %.4f)", same, ref[same], out[same], gap[same], mg)
-		}
-		tag := m.sc != nil ? "adaptive (DSpark+PHOTON)" : "dspark"
-		fmt.printfln("plain decode : %d tokens in %.3fs = %.1f t/s", G - 1, t_ref, f64(G - 1) / t_ref)
-		fmt.printfln("%-12s : %d tokens in %.3fs = %.1f t/s, %d cycles, %.2f tokens/cycle (draft %.2fms/cyc, verify %.2fms/cyc)",
-			tag, G - 1, t_spec, f64(G - 1) / t_spec, cyc, f64(G) / f64(cyc),
-			st.n_dspark > 0 ? st.draft_s * 1e3 / f64(st.n_dspark) : 0,
-			cyc > 0 ? st.verify_s * 1e3 / f64(cyc) : 0)
-		fmt.printfln("identical to plain greedy for the first %d/%d tokens (cycles: dspark %d [acc %d], photon %d [acc %d], lookup %d [acc %d], single %d)",
-			same, G, st.n_dspark, st.acc_dspark, st.n_photon, st.acc_photon, st.n_lookup, st.acc_lookup, st.n_single)
-		return
-	}
-
-	spec_generate(&m, prompt[:], 16, C) // warm-up
-	out, cyc, t_spec := spec_generate(&m, prompt[:], G, C)
+	lfm3_dspark_generate(&m, prompt[:], 16, C, use_lookup) // warm-up
+	out, cyc, t_spec, st := lfm3_dspark_generate(&m, prompt[:], G, C, use_lookup)
 	same := 0
 	for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
 	if DEBUG_GAP && same < G {
@@ -787,47 +697,11 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 		for g in gap[:same] do mg = min(mg, g)
 		fmt.printfln("first mismatch at %d: plain %d vs spec %d, plain top1-top2 gap there %.4f (smallest gap before it %.4f)", same, ref[same], out[same], gap[same], mg)
 	}
-	// timed like llama.cpp's "eval time": the G-1 tokens after the first one
 	fmt.printfln("plain decode : %d tokens in %.3fs = %.1f t/s", G - 1, t_ref, f64(G - 1) / t_ref)
-	fmt.printfln("sidecar C=%d : %d tokens in %.3fs = %.1f t/s, %d cycles, %.2f tokens/cycle", C, G - 1, t_spec, f64(G - 1) / t_spec, cyc, f64(G) / f64(cyc))
-	fmt.printfln("identical to plain greedy for the first %d/%d tokens (cycles: %d drafted, %d prompt-lookup, %d single; tokens from accepted sidecar drafts %d, from lookup %d)", same, G, m.sc.n_draft, m.sc.n_lookup, m.sc.n_single, m.sc.acc_draft, m.sc.acc_lookup)
-}
-
-// Multi-depth drafter features for existing gendata records: per record f16 [3][L][2048] -> GOJO_OUT
-cmd_featdump :: proc(ctx: ^VkCtx, a: Args) {
-	L := 256
-	data, err := os.open(a.file)
-	if err != nil {fmt.eprintln("cannot open", a.file); return}
-	defer os.close(data)
-	outp := os.get_env("GOJO_OUT", context.temp_allocator)
-	f, ferr := os.open(outp, {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
-	if ferr != nil {fmt.eprintln("cannot open", outp); return}
-	defer os.close(f)
-	m: Model
-	m.feat_on = true
-	m.all_logits = true
-	if !model_load(&m, ctx, a.model, u32(L + 64), u32(L)) do return
-	rec := L * 4 + L * N_EMBD * 2
-	toks := make([]i32, L)
-	buf := make([]u8, rec)
-	Mr := (m.ubatch + 127) / 128 * 128
-	for r := 0; ; r += 1 {
-		nread, rerr := os.read(data, buf)
-		if rerr != nil || nread < rec do break
-		copy(slice.to_bytes(toks), buf[:L * 4])
-		model_reset(&m)
-		model_prefill(&m, toks, false)
-		cb := m.work_cb
-		cmd_begin(ctx, cb, true)
-		for fi in 0 ..< 3 {
-			region := vk.BufferCopy{srcOffset = vk.DeviceSize(m.act.feat + u32(fi) * Mr * N_EMBD) * 2, dstOffset = vk.DeviceSize(fi * L * N_EMBD * 2), size = vk.DeviceSize(L * N_EMBD * 2)}
-			vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
-		}
-		hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
-		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
-		cmd_end(cb)
-		submit_wait(ctx, cb)
-		os.write(f, m.io.mapped[:3 * L * N_EMBD * 2])
-		if r % 250 == 0 do fmt.eprintf("record %d\n", r)
-	}
+	fmt.printfln("dspark       : %d tokens in %.3fs = %.1f t/s, %d cycles, %.2f tokens/cycle (draft %.2fms/cyc, verify %.2fms/cyc)",
+		G - 1, t_spec, f64(G - 1) / t_spec, cyc, f64(G) / f64(cyc),
+		st.n_dspark > 0 ? st.draft_s * 1e3 / f64(st.n_dspark) : 0,
+		cyc > 0 ? st.verify_s * 1e3 / f64(cyc) : 0)
+	fmt.printfln("identical to plain greedy for the first %d/%d tokens (cycles: dspark %d [acc %d], lookup %d [acc %d])",
+		same, G, st.n_dspark, st.acc_dspark, st.n_lookup, st.acc_lookup)
 }

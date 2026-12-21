@@ -44,7 +44,6 @@ ATTN_CFG: [4]u32 = {128, 64, 16, 1}
 
 GEMM_BM :: 128
 GEMM_BN :: 128
-FEAT_LAYERS :: [3]int{5, 13, 21} // drafter features: normed inputs of these layers
 LM_ROWS :: 128 // rows per LM-head GEMM chunk when all logits are requested
 
 Batched :: struct {
@@ -201,14 +200,6 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 			}
 		}
 		cur = nxt
-		if m.feat_on {
-			for fl, fi in FEAT_LAYERS do if fl == il {
-				Mr := (m.ubatch + 127) / 128 * 128
-				fc := vk.BufferCopy{srcOffset = vk.DeviceSize(a.xb) * 4, dstOffset = vk.DeviceSize(a.feat + u32(fi) * Mr * N_EMBD) * 2, size = vk.DeviceSize(n) * N_EMBD * 2}
-				vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &fc)
-				cmd_barrier(cb)
-			}
-		}
 		if m.bd != nil {
 			n_tap := u32(len(m.bd.target_layer_ids))
 			for tl, ti in m.bd.target_layer_ids do if tl == il {
@@ -304,11 +295,6 @@ model_prefill :: proc(m: ^Model, toks: []i32, all_logits: bool) -> []f32 {
 			cmd_barrier(cb)
 			region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.logits * 4), dstOffset = 0, size = N_VOCAB * 4}
 			vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
-		} else if m.dump_hidden {
-			// final normed hidden state (f16 [n, 2048]) instead of logits: the PHOTON chunk latents for sidecar training
-			norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[23].post_ffn_norm, m.output_norm, a.res[1 - cur], a.xb * 2)
-			region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.xb * 4), dstOffset = 0, size = vk.DeviceSize(n) * N_EMBD * 2}
-			vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
 		} else {
 			norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[23].post_ffn_norm, m.output_norm, a.res[1 - cur], a.xb * 2)
 			for r0: u32 = 0; r0 < n; r0 += LM_ROWS {
@@ -330,8 +316,7 @@ model_prefill :: proc(m: ^Model, toks: []i32, all_logits: bool) -> []f32 {
 			vk_bind_buffers(c, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 		}
 		m.pos += n
-		if all_logits && m.dump_hidden do append(&out, ..([^]f32)(m.io.mapped)[:int(n) * N_EMBD / 2])
-		else if all_logits do append(&out, ..([^]f32)(m.io.mapped)[:int(n) * N_VOCAB])
+		if all_logits do append(&out, ..([^]f32)(m.io.mapped)[:int(n) * N_VOCAB])
 	}
 	if all_logits do return out[:]
 	return ([^]f32)(m.io.mapped)[:N_VOCAB]

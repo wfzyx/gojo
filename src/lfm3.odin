@@ -80,7 +80,6 @@ Act :: struct {
 	xb:       u32, // normalised input rows [M, 2048]
 	big:      u32, // [M, 15360] (gate|up) or [M, 6144] (bcx) or [M, 3088]
 	cand:     u32, // spec: LM-head argmax candidates [LMH_WG][MMV_T][2]
-	feat:     u32, // multi-depth features f16 [3][M][2048] (normed inputs of FEAT_LAYERS)
 	tap:      u32, // DFlash/DSpark target-layer taps f32 [M][n_tap * 2048]
 	total:    u32,
 }
@@ -103,13 +102,9 @@ Model :: struct {
 	work_cb:      vk.CommandBuffer,
 	pos:          u32,
 	debug:        bool,
-	dump_hidden: bool,
 	spec:        bool, // chunk verification support (conv state history)
-	feat_on:     bool, // capture multi-depth features in batched passes
-	sc:          ^Sidecar,
 	bd:          ^BlockDrafter,
 	fw:          FreeWeights,
-	sc_gstart:   u32,
 	verify:      bool, // record_batch in verify mode: keep per-token conv history, defer the state commit
 	all_logits:   bool,
 	dbg:          Buffer,
@@ -244,7 +239,6 @@ load_weights :: proc(m: ^Model, p: ^Packer, dry: bool) {
 		}
 	}
 	m.tok_embd = pk_q6(p, T(g, "token_embd.weight"), dry)
-	if m.sc != nil do sidecar_pack(m, p, dry)
 	freeweights_pack(&m.fw, p, dry)
 }
 
@@ -323,9 +317,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	a.xb = A(&o, M * N_EMBD / 2)                  // f16 normalised rows
 	a.big = A(&o, M * 3 * N_EMBD)                 // f32 [M, 6144] / [M, 3088]
 	if m.spec do a.cand = A(&o, LMH_WG * MMV_T * 2)
-	if m.spec || m.feat_on do a.feat = A(&o, 3 * M * N_EMBD / 2) * 2
 	if m.bd != nil do a.tap = A(&o, M * u32(len(m.bd.target_layer_ids)) * N_EMBD)
-	if m.sc != nil do sidecar_plan(m, &o)
 	ci: u32 = 0
 	for &L in m.layers {
 		if !L.is_attn {
@@ -340,7 +332,6 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	create_pipelines(m)
 	freeweights_pipeline(&m.fw, ctx)
-	if m.sc != nil do sidecar_pipelines(m)
 	if m.debug do m.dbg = buffer_create(ctx, 24 * N_EMBD * 4, .Host)
 	m.decode_cb = cmd_alloc(ctx)
 	m.work_cb = cmd_alloc(ctx)
