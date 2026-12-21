@@ -1,0 +1,74 @@
+#version 460
+// Portable runtime orthogonal subspace projection (freeweights):
+//   x <- x - s * sum_{j=0..n_dir-1} coeff(x . d_j) * d_j
+// where d_j are FP64-orthonormalized unit vectors in w_f32[dir_off + j * n_embd].
+// Dispatched as (1, n_rows, 1); each workgroup processes one residual vector of length n_embd.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint  x_off;     // element offset in act[] (f32) or act_h[] (f16)
+    uint  x_stride;  // element stride between rows
+    uint  dir_off;   // f32 offset in w_f32[]
+    uint  n_embd;    // vector width
+    uint  n_dir;     // number of orthonormal directions (1..32)
+    float scale;     // projection strength s (default 1.0)
+    uint  pos_only;  // 0: full projection, 1: project-pos (clamp dot >= 0)
+    uint  is_f16;    // 0: act[] (f32), 1: act_h[] (f16)
+};
+
+shared float s_red[16];
+shared float s_coeff[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint base = x_off + row * x_stride;
+    uint nd = min(n_dir, 32u);
+    uint n_sg = 256u / gl_SubgroupSize;
+
+    // Pass 1: compute dot(x, d_j) for each orthonormal direction d_j
+    for (uint j = 0u; j < nd; j++) {
+        uint doff = dir_off + j * n_embd;
+        float acc = 0.0;
+        if (is_f16 != 0u) {
+            for (uint i = tid; i < n_embd; i += 256u) {
+                acc += float(act_h[base + i]) * w_f32[doff + i];
+            }
+        } else {
+            for (uint i = tid; i < n_embd; i += 256u) {
+                acc += act[base + i] * w_f32[doff + i];
+            }
+        }
+        acc = subgroupAdd(acc);
+        if (subgroupElect()) s_red[gl_SubgroupID] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint s = 0u; s < n_sg; s++) tot += s_red[s];
+            if (pos_only != 0u && tot < 0.0) tot = 0.0;
+            s_coeff[j] = scale * tot;
+        }
+        barrier();
+    }
+
+    // Pass 2: subtract projected subspace from x in-place
+    if (is_f16 != 0u) {
+        for (uint i = tid; i < n_embd; i += 256u) {
+            float v = float(act_h[base + i]);
+            for (uint j = 0u; j < nd; j++) {
+                v -= s_coeff[j] * w_f32[dir_off + j * n_embd + i];
+            }
+            act_h[base + i] = float16_t(v);
+        }
+    } else {
+        for (uint i = tid; i < n_embd; i += 256u) {
+            float v = act[base + i];
+            for (uint j = 0u; j < nd; j++) {
+                v -= s_coeff[j] * w_f32[dir_off + j * n_embd + i];
+            }
+            act[base + i] = v;
+        }
+    }
+}

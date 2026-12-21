@@ -195,6 +195,10 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 			nxt = cur
 		} else {
 			norm_b(m, cb, 2, n, a.res[cur], a.ffn_out, m.layers[il - 1].post_ffn_norm, L.attn_norm, a.res[nxt], a.xb * 2)
+			if m.fw.loaded && m.fw.layers[il - 1].n_dir > 0 {
+				freeweights_apply(&m.fw, cb, c, il - 1, a.res[nxt], N_EMBD, n)
+				norm_b(m, cb, 1, n, a.res[nxt], 0, 0, L.attn_norm, 0, a.xb * 2)
+			}
 		}
 		cur = nxt
 		if m.feat_on {

@@ -30,15 +30,21 @@ Args :: struct {
 	chunk:    int,
 	cache_mib: int,
 	threads:  int,
+	generic:  bool, // force generic reference kernel driver
 }
 
 usage :: proc() {
-	fmt.eprintln(`gojo - LFM3 inference engine (Odin + Vulkan)
+	fmt.eprintln(`gojo - Vulkan LLM inference engine (Odin + Vulkan)
 usage:
-  gojo bench -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
-  gojo kld   -m model.gguf -f base.kld [--chunks N]
-  gojo gen   -m model.gguf --tokens 1,2,3 [-n 32]
-  gojo mem   -m model.gguf [-c ctx]      (print memory plan, then idle 3s for external measurement)`)
+  gojo gen     -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [--generic]
+  gojo kld     -m model.gguf -f base.kld [--chunks N] [--generic]
+  gojo bench   -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
+  gojo mem     -m model.gguf [-c ctx]
+  gojo fw-test (verify freeweights orthogonal subspace projection kernel on GPU)
+
+Architectures are auto-dispatched from GGUF general.architecture:
+  lfm3, lfm2moe, qwen4exp -> specialized fast kernels
+  any other (or --generic) -> generic reference kernels (raw GGUF, exact math)`)
 }
 
 parse_args :: proc() -> (a: Args, ok: bool) {
@@ -74,11 +80,25 @@ parse_args :: proc() -> (a: Args, ok: bool) {
 		case "--chunk": a.chunk = atoi(v); i += 1
 		case "--cache-mib": a.cache_mib = atoi(v); i += 1
 		case "--threads": a.threads = atoi(v); i += 1
+		case "--generic": a.generic = true
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != ""
+	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "pcieprobe" || a.cmd == "mbprobe"
 	return
+}
+
+gguf_peek_arch :: proc(path: string) -> (arch: string, is_q4_0: bool) {
+	g, ok := gguf_open(path)
+	if !ok do return "", false
+	defer gguf_close(&g)
+	if v, has := g.kv["general.architecture"]; has {
+		if s, is_s := v.(string); is_s do arch = strings.clone(s, context.temp_allocator)
+	}
+	if t, has := g.tensors["blk.0.ffn_down.weight"]; has {
+		is_q4_0 = t.type == .Q4_0
+	}
+	return arch, is_q4_0
 }
 
 main :: proc() {
@@ -89,8 +109,35 @@ main :: proc() {
 	fmt.eprintfln("device: %s (subgroup %d, coopmat %v)", ctx.device_name, ctx.subgroup_size, ctx.coopmat)
 	switch a.cmd {
 	case "bench": cmd_bench(&ctx, a)
-	case "kld":   cmd_kld(&ctx, a)
-	case "gen":   cmd_gen(&ctx, a)
+	case "kld":
+		arch, is_q4_0 := gguf_peek_arch(a.model)
+		if a.generic {
+			cmd_generic_kld(&ctx, a)
+		} else {
+			switch arch {
+			case "qwen4exp": cmd_qx_kld(&ctx, a)
+			case "lfm2moe":  cmd_moe_kld(&ctx, a)
+			case "lfm3":
+				if is_q4_0 do cmd_kld(&ctx, a)
+				else do cmd_generic_kld(&ctx, a)
+			case: cmd_generic_kld(&ctx, a)
+			}
+		}
+	case "gen":
+		arch, is_q4_0 := gguf_peek_arch(a.model)
+		if a.generic {
+			cmd_generic_gen(&ctx, a)
+		} else {
+			switch arch {
+			case "qwen4exp": cmd_qx_gen(&ctx, a)
+			case "lfm2moe":  cmd_moe_gen(&ctx, a)
+			case "lfm3":
+				if is_q4_0 do cmd_gen(&ctx, a)
+				else do cmd_generic_gen(&ctx, a)
+			case: cmd_generic_gen(&ctx, a)
+			}
+		}
+	case "fw-test": cmd_fw_test(&ctx)
 	case "mem":   cmd_mem(&ctx, a)
 	case "dbg":   cmd_dbg(&ctx, a)
 	case "logits": cmd_logits(&ctx, a)
@@ -98,7 +145,6 @@ main :: proc() {
 	case "spectest": cmd_spectest(&ctx, a)
 	case "specgen": cmd_specgen(&ctx, a)
 	case "featdump": cmd_featdump(&ctx, a)
-	case "moe-gen": cmd_moe_gen(&ctx, a)
 	case "mbprobe":
 		// debug: can a running shader see host writes to the io buffer?
 		kind := os.get_env("GOJO_WC", context.temp_allocator) != "" ? Mem_Kind.Host_WC : (os.get_env("GOJO_BAR", context.temp_allocator) != "" ? Mem_Kind.Device_Host_Mb : Mem_Kind.Host_Mb)
@@ -126,9 +172,6 @@ main :: proc() {
 			vk.ResetFences(ctx.device, 1, &ctx.fence)
 			fmt.printfln("mode %d: polls %d, finished %.1f ms after the host write", mode, words[1], time.duration_milliseconds(time.tick_since(t0)))
 		}
-	case "moe-kld": cmd_moe_kld(&ctx, a)
-	case "qx-gen": cmd_qx_gen(&ctx, a)
-	case "qx-kld": cmd_qx_kld(&ctx, a)
 	case "pcieprobe": cmd_pcieprobe(&ctx)
 	case "ovh":
 		// dispatch-overhead experiment: the decode's weight-streaming phases, as separate dispatches vs one persistent kernel

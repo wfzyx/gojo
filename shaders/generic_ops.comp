@@ -1,0 +1,192 @@
+#version 460
+// Universal reference elementwise / norm / RoPE / short-conv / MoE-router ops.
+// Designed for zero-assumption correctness so any new GGUF architecture can run on day 0.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint  op;     // 0=rmsnorm, 1=add, 2=swiglu, 3=geglu, 4=rope_kv, 5=shortconv, 6=topk_softmax
+    uint  a_off;  // primary input f32 offset in act[]
+    uint  b_off;  // secondary input f32 offset in act[] (or k_off in kv[])
+    uint  c_off;  // output f32 offset in act[] (or v_off in kv[])
+    uint  w_off;  // weight f32 offset in w_f32[] (0xFFFFFFFF = unit weight)
+    uint  w2_off; // secondary weight f32 offset (e.g. k_norm or rope_freqs)
+    uint  p0;     // dim / n_head / l_cache / n_exp
+    uint  p1;     // stride / n_kv / top_k
+    uint  p2;     // head_dim / kv_cap
+    uint  p3;     // flags (rope_neox, norm_add, etc.) / state_off
+    float f0;     // eps / scale / rope_base
+    float f1;     // aux float (e.g. attn_scale)
+};
+
+shared float s_red[16];
+
+float gelu_tanh(float x) {
+    return 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x)));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n_sg = 256u / gl_SubgroupSize;
+
+    if (op == 0u) {
+        // RMSNorm: dispatch (1, M, 1). a_off -> c_off (dim=p0, stride=p1 or p0, eps=f0, w=w_off).
+        // If p3 == 1: residual add + norm: c_off = b_off + rmsnorm(a_off, w) (post-norm residual)
+        uint t = gl_WorkGroupID.y;
+        uint D = p0;
+        uint st = (p1 != 0u) ? p1 : D;
+        uint ab = a_off + t * st;
+        uint cb = c_off + t * st;
+        float ss = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            float v = act[ab + i];
+            ss += v * v;
+        }
+        ss = subgroupAdd(ss);
+        if (subgroupElect()) s_red[gl_SubgroupID] = ss;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint s = 0u; s < n_sg; s++) tot += s_red[s];
+            s_red[0] = inversesqrt(tot / float(D) + f0);
+        }
+        barrier();
+        float inv = s_red[0];
+        if (p3 == 1u) {
+            uint bb = b_off + t * st;
+            for (uint i = tid; i < D; i += 256u) {
+                float w = (w_off == 0xFFFFFFFFu) ? 1.0 : w_f32[w_off + i];
+                act[cb + i] = act[bb + i] + act[ab + i] * inv * w;
+            }
+        } else {
+            for (uint i = tid; i < D; i += 256u) {
+                float w = (w_off == 0xFFFFFFFFu) ? 1.0 : w_f32[w_off + i];
+                act[cb + i] = act[ab + i] * inv * w;
+            }
+        }
+        return;
+    }
+
+    if (op == 1u) {
+        // Add: c[i] = a[i] + f0 * b[i], dispatch ((N+255)/256, 1, 1), p0 = N
+        uint idx = gl_WorkGroupID.x * 256u + tid;
+        if (idx < p0) act[c_off + idx] = act[a_off + idx] + f0 * act[b_off + idx];
+        return;
+    }
+
+    if (op == 2u || op == 3u) {
+        // SwiGLU (op=2) / GeGLU (op=3): dispatch ((N+255)/256, M, 1), p0 = N
+        uint t = gl_WorkGroupID.y;
+        uint idx = gl_WorkGroupID.x * 256u + tid;
+        if (idx < p0) {
+            float g = act[a_off + t * p0 + idx];
+            float u = act[b_off + t * p0 + idx];
+            act[c_off + t * p0 + idx] = (op == 2u ? silu(g) : gelu_tanh(g)) * u;
+        }
+        return;
+    }
+
+    if (op == 4u) {
+        // Q/K optional RMSNorm + RoPE + KV cache store.
+        // Dispatch (n_head + n_kv, M, 1), local_size_x = 256.
+        // a_off = Q [M, n_head*hd], b_off = K [M, n_kv*hd], c_off = V [M, n_kv*hd] (all in act[])
+        // p0 = n_head, p1 = n_kv, p2 = hd, p3 = flags (bit0: neox, bit1: qk_norm, bit2: has_rope_freqs)
+        // w_off = q_norm (f32 [hd] or 0xFFFFFFFF), w2_off = k_norm (f32 [hd] or 0xFFFFFFFF)
+        // Note: kv k_off/v_off/cap passed via act[p_aux..]? No, simpler:
+        // Use separate KV store or pack kv_k_off in p3? Even cleaner:
+        // op == 4: Q/K norm + RoPE in-place on act[] (a_off = Q or K, p0 = n_heads, p2 = hd, p3 = neox, f0 = rope_base, f1 = eps, w_off = qk_norm, w2_off = rope_freqs)
+        uint h = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        uint n_heads = p0;
+        uint hd = p2;
+        uint st = (p1 != 0u) ? p1 : (n_heads * hd);
+        uint base = a_off + t * st + h * hd;
+        uint half_d = hd >> 1u;
+
+        // Optional per-head RMSNorm
+        if (w_off != 0xFFFFFFFFu) {
+            float ss = 0.0;
+            for (uint i = tid; i < hd; i += 256u) {
+                float v = act[base + i];
+                ss += v * v;
+            }
+            ss = subgroupAdd(ss);
+            if (subgroupElect()) s_red[gl_SubgroupID] = ss;
+            barrier();
+            if (tid == 0u) {
+                float tot = 0.0;
+                for (uint s = 0u; s < n_sg; s++) tot += s_red[s];
+                s_red[0] = inversesqrt(tot / float(hd) + f1);
+            }
+            barrier();
+            float inv = s_red[0];
+            for (uint i = tid; i < hd; i += 256u) {
+                act[base + i] = act[base + i] * inv * w_f32[w_off + i];
+            }
+            barrier();
+        }
+
+        // RoPE
+        uint pos = p_pos + t;
+        for (uint i = tid; i < half_d; i += 256u) {
+            float freq = pow(f0, -float(2u * i) / float(hd));
+            if (w2_off != 0xFFFFFFFFu) freq /= w_f32[w2_off + i];
+            float ang = float(pos) * freq;
+            float cs = cos(ang);
+            float sn = sin(ang);
+            uint i0 = (p3 != 0u) ? i : (2u * i);
+            uint i1 = (p3 != 0u) ? (i + half_d) : (2u * i + 1u);
+            float x0 = act[base + i0];
+            float x1 = act[base + i1];
+            act[base + i0] = x0 * cs - x1 * sn;
+            act[base + i1] = x0 * sn + x1 * cs;
+        }
+        return;
+    }
+
+    if (op == 5u) {
+        // Store K and V into F16 KV ring buffer: dispatch ((n_kv*hd + 255)/256, M, 1)
+        // a_off = K in act[], b_off = V in act[], c_off = k_off in kv[], w_off = v_off in kv[]
+        // p0 = n_kv * hd, p1 = k_stride, p2 = kv_cap
+        uint t = gl_WorkGroupID.y;
+        uint idx = gl_WorkGroupID.x * 256u + tid;
+        if (idx < p0) {
+            uint slot = (p_pos + t) % p2;
+            uint st = (p1 != 0u) ? p1 : p0;
+            kv[c_off + slot * p0 + idx] = float16_t(act[a_off + t * st + idx]);
+            kv[w_off + slot * p0 + idx] = float16_t(act[b_off + t * st + idx]);
+        }
+        return;
+    }
+
+    if (op == 6u) {
+        // ShortConv (LFM2/LFM3 style): in_proj = [B, C, x] (each D=p0), l_cache = p1 (e.g. 7 -> state has p1-1 taps)
+        // Dispatch ((D + 255)/256, 1, 1); loops sequentially over t = 0..p_ntok-1 to keep rolling state exact!
+        // a_off = in_proj [M, 3*D], c_off = out [M, D], w_off = conv_w [D, l_cache] in w_f32[], p3 = state_off [D, l_cache-1] in act[]
+        uint d = gl_WorkGroupID.x * 256u + tid;
+        uint D = p0;
+        if (d >= D) return;
+        uint L = p1;
+        uint T = L - 1u; // history taps
+        uint st_base = p3 + d * T;
+        uint w_base = w_off + d * L;
+        for (uint t = 0u; t < p_ntok; t++) {
+            uint row = a_off + t * 3u * D;
+            float B = act[row + d];
+            float C = act[row + D + d];
+            float x = act[row + 2u * D + d];
+            float bx = B * x;
+            float y = bx * w_f32[w_base + T];
+            for (uint k = 0u; k < T; k++) {
+                y += act[st_base + k] * w_f32[w_base + k];
+            }
+            for (uint k = 0u; k + 1u < T; k++) {
+                act[st_base + k] = act[st_base + k + 1u];
+            }
+            if (T > 0u) act[st_base + T - 1u] = bx;
+            act[c_off + t * D + d] = C * y;
+        }
+        return;
+    }
+}

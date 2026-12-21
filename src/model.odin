@@ -106,6 +106,7 @@ Model :: struct {
 	spec:        bool, // chunk verification support (conv state history)
 	feat_on:     bool, // capture multi-depth features in batched passes
 	sc:          ^Sidecar,
+	fw:          FreeWeights,
 	sc_gstart:   u32,
 	verify:      bool, // record_batch in verify mode: keep per-token conv history, defer the state commit
 	all_logits:   bool,
@@ -242,6 +243,7 @@ load_weights :: proc(m: ^Model, p: ^Packer, dry: bool) {
 	}
 	m.tok_embd = pk_q6(p, T(g, "token_embd.weight"), dry)
 	if m.sc != nil do sidecar_pack(m, p, dry)
+	freeweights_pack(&m.fw, p, dry)
 }
 
 model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32) -> bool {
@@ -268,6 +270,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	}
 	m.n_ctx = n_ctx
 	m.ubatch = ubatch
+	freeweights_init(&m.fw, path, g, "lfm3", N_EMBD, 24)
 
 	// pass 1: size the weight buffer
 	p := Packer{ctx = ctx, dst = &m.weights}
@@ -333,6 +336,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	m.io = buffer_create(ctx, N_VOCAB * 4 * (m.all_logits ? int(ubatch) : 1), .Host)
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	create_pipelines(m)
+	freeweights_pipeline(&m.fw, ctx)
 	if m.sc != nil do sidecar_pipelines(m)
 	if m.debug do m.dbg = buffer_create(ctx, 24 * N_EMBD * 4, .Host)
 	m.decode_cb = cmd_alloc(ctx)
@@ -425,13 +429,19 @@ record_decode :: proc(m: ^Model, cb: vk.CommandBuffer) {
 		prev_post: u32 = first ? 0 : m.layers[il - 1].post_ffn_norm
 		// ---- operator (conv / attention), input = residual (+ pending ffn delta)
 		nxt := 1 - cur
+		fw_hit := m.fw.loaded && !first && m.fw.layers[il - 1].n_dir > 0
+		if fw_hit {
+			norm_b(m, cb, 2, 1, a.res[cur], a.ffn_out, prev_post, L.attn_norm, a.res[nxt], a.xb * 2)
+			freeweights_apply(&m.fw, cb, c, il - 1, a.res[nxt], N_EMBD, 1)
+			cur = nxt
+		}
 		if !L.is_attn {
-			p := first ? m.sh.mv_q4_norm_conv : m.sh.mv_q4_res_conv
-			mv_q4(m, cb, p, L.in_proj, N_EMBD, 8, a.res[cur], a.ffn_out, prev_post, L.attn_norm, a.res[nxt], a.mid, L.conv_w, L.state_off)
+			p := (first || fw_hit) ? m.sh.mv_q4_norm_conv : m.sh.mv_q4_res_conv
+			mv_q4(m, cb, p, L.in_proj, N_EMBD, 8, a.res[cur], fw_hit ? 0 : a.ffn_out, fw_hit ? 0 : prev_post, L.attn_norm, fw_hit ? 0 : a.res[nxt], a.mid, L.conv_w, L.state_off)
 			mv_q4(m, cb, m.sh.mv_q4_copy, L.out_proj, N_EMBD, 16, a.mid, 0, 0, 0, 0, a.op_out)
 		} else {
-			p := first ? m.sh.mv_q4_norm : m.sh.mv_q4_res
-			mv_q4(m, cb, p, L.qkvg, QKVG_N, 16, a.res[cur], a.ffn_out, prev_post, L.attn_norm, a.res[nxt], a.qkvg)
+			p := (first || fw_hit) ? m.sh.mv_q4_norm : m.sh.mv_q4_res
+			mv_q4(m, cb, p, L.qkvg, QKVG_N, 16, a.res[cur], fw_hit ? 0 : a.ffn_out, fw_hit ? 0 : prev_post, L.attn_norm, fw_hit ? 0 : a.res[nxt], a.qkvg)
 			base: f32 = L.is_swa ? 10000.0 : 1000000.0
 			ff: u32 = L.is_swa ? 0xFFFFFFFF : m.rope_freqs
 			win: u32 = L.is_swa ? m.swa_window : 0
@@ -444,8 +454,8 @@ record_decode :: proc(m: ^Model, cb: vk.CommandBuffer) {
 			mv_q4(m, cb, m.sh.mv_q4_copy, L.wo, N_EMBD, 16, a.mid, 0, 0, 0, 0, a.op_out)
 		}
 		if m.debug && !first do dbg_copy(m, cb, a.res[nxt], u32(il - 1))
-		if first {
-			// layer 0 prologue (norm-only) did not materialise a new residual: res[0] is still current
+		if first || fw_hit {
+			// layer 0 (or fw-projected) prologue did not materialise a new residual: res[cur] is already current
 			nxt = cur
 		}
 		cur = nxt

@@ -164,6 +164,7 @@ QxModel :: struct {
 	act:          QxAct,
 	pipes:        map[u64]Pipeline,
 	sh:           struct {hc_pre, hc_mix, hc_post, embed, gdn_conv, gdn, attn, attn_comb, router, moe_comb, ple, mtp_in: Pipeline, hc_di, hc_up_mix: [QX_TMAX + 1]Pipeline},
+	fw:           FreeWeights,
 	// experts
 	store:        []Buffer,
 	exp_host:     [][^]u8,
@@ -362,6 +363,7 @@ qx_load_dense :: proc(m: ^QxModel, p: ^Packer, base: u64, dry: bool) {
 		m.nx.head_down = p_mat(p, base, {N(m, "nextn.hc_head_down.weight")}, dry)
 		m.nx.head_up = p_mat(p, base, {N(m, "nextn.hc_head_up.weight")}, dry)
 	}
+	freeweights_pack(&m.fw, p, dry)
 	if !dry do uploader_flush(m.ctx, &p.up)
 }
 
@@ -412,6 +414,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^VkCtx, path: string, n_ctx: u32, cache_mib: i
 	assert(m.ple_tbl.type == .IQ4_NL && m.ple_tbl.dims[0] == 128)
 	m.n_vocab = int(m.tok_embd.dims[1])
 	m.n_ctx = n_ctx
+	freeweights_init(&m.fw, path, g, "qwen4exp", QX_E, u32(m.n_layer))
 
 	// dense weights -> VRAM
 	t0 := time.now()
@@ -559,6 +562,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^VkCtx, path: string, n_ctx: u32, cache_mib: i
 	if v := os.get_env("GOJO_DRAFT_VOCAB", context.temp_allocator); v != "" do m.draft_vocab = u32(clamp(atoi(v), 256, m.n_vocab)) &~ 63
 	if v := os.get_env("GOJO_MV_GRID", context.temp_allocator); v != "" do QX_MV_GRID = u32(atoi(v))
 	qx_pipelines(m)
+	freeweights_pipeline(&m.fw, ctx)
 	qx_batch_init(m)
 	{
 		// zero-copy share: the experts' host addresses, at a fixed distance from the expert address table
@@ -1058,6 +1062,11 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 	pm := [8]u32{a.ypart, a.ysh, L.sel_off, tb, qx_mb_resp(m, il), a.r, a.lo + 256, fs}
 	cmd_dispatch(cb, c, m.sh.moe_comb, QX_E / 256, 1, nt, pm[:])
 	cmd_barrier(cb)
+	if m.fw.loaded && il < m.n_layer {
+		for t in 0 ..< nt {
+			freeweights_apply(&m.fw, cb, c, il, a.r + t * fs, QX_E, QX_HC)
+		}
+	}
 }
 
 // Trunk step over nt tokens (frames 0 .. nt - 1): logits of every token -> io rows, the trunk h rows -> hbuf.

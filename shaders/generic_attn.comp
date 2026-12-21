@@ -1,0 +1,91 @@
+#version 460
+// Universal reference causal / sliding-window GQA attention (FP32 online softmax).
+// Works for any head_dim, any GQA ratio, any SWA window, optional output gate (sigmoid), optional logit softcap.
+// Dispatch: (n_head, M, 1), local_size_x = 64.
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint  q_off;      // f32 offset of Q in act[] [M, q_stride]
+    uint  q_stride;   // f32 stride of Q per token
+    uint  k_off;      // f16 offset of K cache in kv[] [kv_cap, n_kv * hd]
+    uint  v_off;      // f16 offset of V cache in kv[] [kv_cap, n_kv * hd]
+    uint  out_off;    // f32 offset of output in act[] [M, n_head * hd]
+    uint  gate_off;   // f32 offset of optional attn gate [M, gate_stride] (0xFFFFFFFF = none)
+    uint  gate_stride;
+    uint  n_head;
+    uint  n_kv;
+    uint  hd;
+    uint  kv_cap;
+    uint  swa_win;    // 0 = full causal
+    float scale;      // 1 / sqrt(hd)
+    float softcap;    // 0.0 = disabled
+};
+
+shared float s_red[4];
+shared float s_q[512]; // supports head_dim up to 512
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint kvh = h * n_kv / n_head;
+    uint n_sg = 64u / gl_SubgroupSize;
+
+    uint qbase = q_off + t * q_stride + h * hd;
+    for (uint i = tid; i < hd; i += 64u) s_q[i] = act[qbase + i];
+    barrier();
+
+    uint cur_pos = p_pos + t;
+    uint start = (swa_win != 0u && cur_pos >= swa_win) ? (cur_pos - swa_win + 1u) : 0u;
+    uint kv_row_stride = n_kv * hd;
+
+    float m = -1e30;
+    float l = 0.0;
+    // Support up to hd = 512 (8 elements per thread across 64 threads)
+    float acc[8];
+    for (uint r = 0u; r < 8u; r++) acc[r] = 0.0;
+
+    for (uint s = start; s <= cur_pos; s++) {
+        uint slot = s % kv_cap;
+        uint kbase = k_off + slot * kv_row_stride + kvh * hd;
+        float dot = 0.0;
+        for (uint i = tid; i < hd; i += 64u) {
+            dot += s_q[i] * float(kv[kbase + i]);
+        }
+        dot = subgroupAdd(dot);
+        if (n_sg > 1u) {
+            if (subgroupElect()) s_red[gl_SubgroupID] = dot;
+            barrier();
+            dot = 0.0;
+            for (uint g = 0u; g < n_sg; g++) dot += s_red[g];
+            barrier();
+        }
+        float score = dot * scale;
+        if (softcap > 0.0) score = softcap * tanh(score / softcap);
+
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+
+        uint vbase = v_off + slot * kv_row_stride + kvh * hd;
+        for (uint r = 0u; r < 8u; r++) {
+            uint i = tid + r * 64u;
+            if (i < hd) acc[r] = acc[r] * alpha + p * float(kv[vbase + i]);
+        }
+    }
+
+    float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+    float gate = 1.0;
+    if (gate_off != 0xFFFFFFFFu) {
+        gate = sigmoid_f(act[gate_off + t * gate_stride + h]);
+    }
+    uint obase = out_off + t * (n_head * hd) + h * hd;
+    for (uint r = 0u; r < 8u; r++) {
+        uint i = tid + r * 64u;
+        if (i < hd) act[obase + i] = acc[r] * inv_l * gate;
+    }
+}

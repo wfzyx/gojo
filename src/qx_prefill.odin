@@ -506,6 +506,9 @@ qx_record_batch :: proc(m: ^QxModel, n: u32, all_logits: bool, segs: ^[dynamic]Q
 		pc := [8]u32{b.yg, b.ysh, b.sel, cnt, b.r, b.lo + 256, QX_LO_LD, 0}
 		cmd_dispatch(cb, c, b.combine, QX_E / 256, n, 1, pc[:])
 		cmd_barrier(cb)
+		if m.fw.loaded && il < m.n_layer {
+			freeweights_apply(&m.fw, cb, c, il, b.r, QX_E, n * QX_HC)
+		}
 	}
 	if b.nl == m.n_layer do qx_record_batch_head(m, cb, n, all_logits)
 	region := vk.BufferCopy{srcOffset = vk.DeviceSize(b.cnt) * 4, dstOffset = vk.DeviceSize(b.io_cnt) * 4, size = vk.DeviceSize(m.n_moe * 512 * 4)}
