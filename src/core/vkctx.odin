@@ -1,4 +1,4 @@
-package gojo
+package gojo_core
 
 // Vulkan compute context.
 //

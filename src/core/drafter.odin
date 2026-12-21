@@ -1,4 +1,4 @@
-package gojo
+package gojo_core
 
 // Unified speculative drafter layer:
 //   1. Context N-gram Lookup (zero weights, ~35 lines of CPU code, works on every model).
@@ -15,9 +15,9 @@ import "core:strings"
 import "core:time"
 import vk "vendor:vulkan"
 
-SPV_DFLASH_ATTN  :: #load("../build/shaders/dflash_attn.spv")
-SPV_DFLASH_OPS   :: #load("../build/shaders/dflash_ops.spv")
-SPV_DFLASH_Q8_MM :: #load("../build/shaders/dflash_q8_mm.spv")
+SPV_DFLASH_ATTN  :: #load("../../build/shaders/dflash_attn.spv")
+SPV_DFLASH_OPS   :: #load("../../build/shaders/dflash_ops.spv")
+SPV_DFLASH_Q8_MM :: #load("../../build/shaders/dflash_q8_mm.spv")
 
 // ---------------------------------------------------------------- Context N-gram Lookup
 

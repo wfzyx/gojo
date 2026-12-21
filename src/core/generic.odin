@@ -1,4 +1,4 @@
-package gojo
+package gojo_core
 
 // Generic reference driver: runs any standard Transformer / GQA / SWA / ShortConv GGUF model
 // directly from raw GGUF bytes (zero weight repacking, zero shape/quant constraints).
@@ -18,15 +18,15 @@ import "core:strings"
 import "core:time"
 import vk "vendor:vulkan"
 
-foreign import generic_cpu "../build/libgeneric_cpu.a"
+foreign import generic_cpu "../../build/libgeneric_cpu.a"
 @(default_calling_convention = "c")
 foreign generic_cpu {
 	gen_cpu_matmul :: proc(ty, M, N, K: u32, W: [^]u8, X: [^]f32, bias: [^]f32, Y: [^]f32, n_threads: i32) ---
 }
 
-SPV_GEN_MV   :: #load("../build/shaders/generic_mv.spv")
-SPV_GEN_OPS  :: #load("../build/shaders/generic_ops.spv")
-SPV_GEN_ATTN :: #load("../build/shaders/generic_attn.spv")
+SPV_GEN_MV   :: #load("../../build/shaders/generic_mv.spv")
+SPV_GEN_OPS  :: #load("../../build/shaders/generic_ops.spv")
+SPV_GEN_ATTN :: #load("../../build/shaders/generic_attn.spv")
 
 GenMat :: struct {
 	byte_off: u64,

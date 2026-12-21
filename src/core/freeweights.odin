@@ -1,4 +1,4 @@
-package gojo
+package gojo_core
 
 // Always-on runtime orthogonal subspace projection (freeweights compatible).
 //
@@ -25,7 +25,7 @@ import "core:strconv"
 import "core:strings"
 import vk "vendor:vulkan"
 
-SPV_ORTHO_PROJ :: #load("../build/shaders/ortho_proj.spv")
+SPV_ORTHO_PROJ :: #load("../../build/shaders/ortho_proj.spv")
 
 FW_Layer :: struct {
 	n_dir: u32,

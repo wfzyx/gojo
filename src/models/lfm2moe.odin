@@ -1,4 +1,4 @@
-package gojo
+package gojo_models
 
 // LFM2-MoE (LFM2.5-24B-A2B) with routed experts offloaded to host RAM.
 //
@@ -19,8 +19,9 @@ import "core:strconv"
 import "core:time"
 import vk "vendor:vulkan"
 import "core:strings"
+import core "../core"
 
-foreign import moecpu "../build/liblfm2moe_cpu.a"
+foreign import moecpu "../../build/liblfm2moe_cpu.a"
 
 Moe_Cpu_Cfg :: struct {
 	nlayers, ne, K, F:                              i32,
@@ -69,11 +70,11 @@ M2Layer :: struct {
 	is_attn, is_moe:   bool,
 	li:                u32, // MoE layer index
 	attn_norm, ffn_norm: u32,
-	in_proj, out_proj: Q4Mat,
+	in_proj, out_proj: core.Q4Mat,
 	conv_w:            u32,
-	qkv, wo:           Q4Mat,
+	qkv, wo:           core.Q4Mat,
 	q_norm, k_norm:    u32,
-	gateup, down:      Q4Mat, // dense FFN
+	gateup, down:      core.Q4Mat, // dense FFN
 	n_ff:              u32,
 	router_w, router_b: u32,
 	k_off, v_off, cap: u32,
@@ -82,8 +83,8 @@ M2Layer :: struct {
 }
 
 M2Shaders :: struct {
-	conv_in_first, conv_in, qkv_first, qkv, copy, dense_gateup, dense_down, head, embed: Pipeline,
-	attn, attn_comb, router, exp_gateup, exp_down, combine: Pipeline,
+	conv_in_first, conv_in, qkv_first, qkv, copy, dense_gateup, dense_down, head, embed: core.Pipeline,
+	attn, attn_comb, router, exp_gateup, exp_down, combine: core.Pipeline,
 }
 
 M2Act :: struct {
@@ -93,25 +94,25 @@ M2Act :: struct {
 }
 
 MoeModel :: struct {
-	ctx:          ^VkCtx,
-	gguf:         GGUF_File,
+	ctx:          ^core.VkCtx,
+	gguf:         core.GGUF_File,
 	n_layer:      int,
 	n_moe:        int,
 	layers:       []M2Layer,
-	tok_embd:     Q6Mat,
+	tok_embd:     core.Q6Mat,
 	output_norm:  u32,
 	eps:          f32,
 	rope_base:    f32,
 	n_ctx:        u32,
-	weights, acts, kvbuf, params, io: Buffer,
+	weights, acts, kvbuf, params, io: core.Buffer,
 	act:          M2Act,
 	sh:           M2Shaders,
 	// expert tiers
-	store:        []Buffer,  // per MoE layer: 64 expert records, pinned host memory
+	store:        []core.Buffer,  // per MoE layer: 64 expert records, pinned host memory
 	exp_host:     [][^]u8,   // [n_moe * 64] host address of each record
 	tbl:          []u64,     // [n_moe * 64] host mirror of the GPU address table (0 = CPU)
 	tbl_gpu:      [^]u64,    // the GPU table (inside params)
-	cache:        []Buffer,  // VRAM chunks of slots
+	cache:        []core.Buffer,  // VRAM chunks of slots
 	slot_addr:    []u64,
 	slot_owner:   []i32,     // li * 64 + e, or -1
 	n_slots:      int,
@@ -154,46 +155,46 @@ fail :: proc(msg: string, args: ..any) -> bool {
 }
 
 @(private = "file")
-m2_load_dense :: proc(m: ^MoeModel, p: ^Packer, dry: bool) {
+m2_load_dense :: proc(m: ^MoeModel, p: ^core.Packer, dry: bool) {
 	g := &m.gguf
-	T :: proc(g: ^GGUF_File, name: string) -> ^GGUF_Tensor {return gguf_tensor(g, name)}
+	T :: proc(g: ^core.GGUF_File, name: string) -> ^core.GGUF_Tensor {return core.gguf_tensor(g, name)}
 	n :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
-	m.output_norm = pk_f32(p, T(g, "token_embd_norm.weight"), dry)
+	m.output_norm = core.pk_f32(p, T(g, "token_embd_norm.weight"), dry)
 	for il in 0 ..< m.n_layer {
 		L := &m.layers[il]
-		L.attn_norm = pk_f32(p, T(g, n(il, "attn_norm.weight")), dry)
-		L.ffn_norm = pk_f32(p, T(g, n(il, "ffn_norm.weight")), dry)
+		L.attn_norm = core.pk_f32(p, T(g, n(il, "attn_norm.weight")), dry)
+		L.ffn_norm = core.pk_f32(p, T(g, n(il, "ffn_norm.weight")), dry)
 		if L.is_attn {
-			L.q_norm = pk_f32(p, T(g, n(il, "attn_q_norm.weight")), dry)
-			L.k_norm = pk_f32(p, T(g, n(il, "attn_k_norm.weight")), dry)
-			L.qkv = pk_q4(p, {T(g, n(il, "attn_q.weight")), T(g, n(il, "attn_k.weight")), T(g, n(il, "attn_v.weight"))}, dry)
-			L.wo = pk_q4(p, {T(g, n(il, "attn_output.weight"))}, dry)
+			L.q_norm = core.pk_f32(p, T(g, n(il, "attn_q_norm.weight")), dry)
+			L.k_norm = core.pk_f32(p, T(g, n(il, "attn_k_norm.weight")), dry)
+			L.qkv = core.pk_q4(p, {T(g, n(il, "attn_q.weight")), T(g, n(il, "attn_k.weight")), T(g, n(il, "attn_v.weight"))}, dry)
+			L.wo = core.pk_q4(p, {T(g, n(il, "attn_output.weight"))}, dry)
 		} else {
-			L.conv_w = pk_f32(p, T(g, n(il, "shortconv.conv.weight")), dry)
-			L.in_proj = pk_q4(p, {T(g, n(il, "shortconv.in_proj.weight"))}, dry)
-			L.out_proj = pk_q4(p, {T(g, n(il, "shortconv.out_proj.weight"))}, dry)
+			L.conv_w = core.pk_f32(p, T(g, n(il, "shortconv.conv.weight")), dry)
+			L.in_proj = core.pk_q4(p, {T(g, n(il, "shortconv.in_proj.weight"))}, dry)
+			L.out_proj = core.pk_q4(p, {T(g, n(il, "shortconv.out_proj.weight"))}, dry)
 		}
 		if L.is_moe {
-			L.router_w = pk_f32(p, T(g, n(il, "ffn_gate_inp.weight")), dry)
-			L.router_b = pk_f32(p, T(g, n(il, "exp_probs_b.bias")), dry)
+			L.router_w = core.pk_f32(p, T(g, n(il, "ffn_gate_inp.weight")), dry)
+			L.router_b = core.pk_f32(p, T(g, n(il, "exp_probs_b.bias")), dry)
 		} else {
-			L.gateup = pk_q4(p, {T(g, n(il, "ffn_gate.weight")), T(g, n(il, "ffn_up.weight"))}, dry)
-			L.down = pk_q4(p, {T(g, n(il, "ffn_down.weight"))}, dry)
+			L.gateup = core.pk_q4(p, {T(g, n(il, "ffn_gate.weight")), T(g, n(il, "ffn_up.weight"))}, dry)
+			L.down = core.pk_q4(p, {T(g, n(il, "ffn_down.weight"))}, dry)
 			L.n_ff = L.down.K
 		}
-		if !dry do uploader_flush(m.ctx, &p.up)
+		if !dry do core.uploader_flush(m.ctx, &p.up)
 	}
-	m.tok_embd = pk_q6(p, T(g, "token_embd.weight"), dry)
+	m.tok_embd = core.pk_q6(p, T(g, "token_embd.weight"), dry)
 }
 
 // Repack one MoE layer's experts from the GGUF straight into its pinned host allocation.
 @(private = "file")
 m2_load_experts :: proc(m: ^MoeModel, il: int, dst: [^]u8) {
 	g := &m.gguf
-	gate := gguf_tensor(g, fmt.tprintf("blk.%d.ffn_gate_exps.weight", il))
-	up := gguf_tensor(g, fmt.tprintf("blk.%d.ffn_up_exps.weight", il))
-	down := gguf_tensor(g, fmt.tprintf("blk.%d.ffn_down_exps.weight", il))
-	for t in ([]^GGUF_Tensor{gate, up, down}) do assert(t.type == .Q4_0, fmt.tprintf("%s is %v, expected Q4_0", t.name, t.type))
+	gate := core.gguf_tensor(g, fmt.tprintf("blk.%d.ffn_gate_exps.weight", il))
+	up := core.gguf_tensor(g, fmt.tprintf("blk.%d.ffn_up_exps.weight", il))
+	down := core.gguf_tensor(g, fmt.tprintf("blk.%d.ffn_down_exps.weight", il))
+	for t in ([]^core.GGUF_Tensor{gate, up, down}) do assert(t.type == .Q4_0, fmt.tprintf("%s is %v, expected Q4_0", t.name, t.type))
 	assert(gate.dims[0] == M2_EMBD && gate.dims[1] == M2_FE && gate.dims[2] == M2_NE)
 	assert(down.dims[0] == M2_FE && down.dims[1] == M2_EMBD)
 	rp :: proc(src: []u8, rows, nb: int, qs: [^]u8, d: [^]u8) {
@@ -217,28 +218,28 @@ m2_load_experts :: proc(m: ^MoeModel, il: int, dst: [^]u8) {
 	}
 }
 
-moe_load :: proc(m: ^MoeModel, ctx: ^VkCtx, path: string, n_ctx: u32, cache_mib: int, cpu_threads: int, ubatch: u32 = 512) -> bool {
+moe_load :: proc(m: ^MoeModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_mib: int, cpu_threads: int, ubatch: u32 = 512) -> bool {
 	m.ctx = ctx
 	ok: bool
-	m.gguf, ok = gguf_open(path)
+	m.gguf, ok = core.gguf_open(path)
 	if !ok do return false
 	g := &m.gguf
 	arch := g.kv["general.architecture"].(string)
 	if arch != "lfm2moe" do return fail("unsupported architecture %s", arch)
-	if gguf_u(g, "lfm2moe.embedding_length") != M2_EMBD do return fail("unexpected embedding length")
-	if gguf_u(g, "lfm2moe.expert_count") != M2_NE || gguf_u(g, "lfm2moe.expert_used_count") != M2_TOPK do return fail("unexpected expert config")
-	if gguf_u(g, "lfm2moe.expert_feed_forward_length") != M2_FE do return fail("unexpected expert width")
-	if gguf_u(g, "lfm2moe.shortconv.l_cache") != 3 do return fail("unexpected conv length")
-	if gguf_u(g, "lfm2moe.expert_gating_func") != 2 do return fail("expected sigmoid gating")
-	m.n_layer = int(gguf_u(g, "lfm2moe.block_count"))
-	m.eps = f32(gguf_f(g, "lfm2moe.attention.layer_norm_rms_epsilon"))
-	m.rope_base = f32(gguf_f(g, "lfm2moe.rope.freq_base"))
-	n_dense := int(gguf_u(g, "lfm2moe.leading_dense_block_count"))
-	kvh := gguf_arr(g, "lfm2moe.attention.head_count_kv")
+	if core.gguf_u(g, "lfm2moe.embedding_length") != M2_EMBD do return fail("unexpected embedding length")
+	if core.gguf_u(g, "lfm2moe.expert_count") != M2_NE || core.gguf_u(g, "lfm2moe.expert_used_count") != M2_TOPK do return fail("unexpected expert config")
+	if core.gguf_u(g, "lfm2moe.expert_feed_forward_length") != M2_FE do return fail("unexpected expert width")
+	if core.gguf_u(g, "lfm2moe.shortconv.l_cache") != 3 do return fail("unexpected conv length")
+	if core.gguf_u(g, "lfm2moe.expert_gating_func") != 2 do return fail("expected sigmoid gating")
+	m.n_layer = int(core.gguf_u(g, "lfm2moe.block_count"))
+	m.eps = f32(core.gguf_f(g, "lfm2moe.attention.layer_norm_rms_epsilon"))
+	m.rope_base = f32(core.gguf_f(g, "lfm2moe.rope.freq_base"))
+	n_dense := int(core.gguf_u(g, "lfm2moe.leading_dense_block_count"))
+	kvh := core.gguf_arr(g, "lfm2moe.attention.head_count_kv")
 	m.layers = make([]M2Layer, m.n_layer)
 	for il in 0 ..< m.n_layer {
 		L := &m.layers[il]
-		L.is_attn = gv_int(kvh[il]) != 0
+		L.is_attn = core.gv_int(kvh[il]) != 0
 		L.is_moe = il >= n_dense
 		if L.is_moe {L.li = u32(m.n_moe); m.n_moe += 1}
 	}
@@ -246,24 +247,24 @@ moe_load :: proc(m: ^MoeModel, ctx: ^VkCtx, path: string, n_ctx: u32, cache_mib:
 	m.cpu_threads = cpu_threads
 
 	// dense weights -> VRAM
-	p := Packer{ctx = ctx, dst = &m.weights}
+	p := core.Packer{ctx = ctx, dst = &m.weights}
 	m2_load_dense(m, &p, true)
-	wsize := align_up(p.off, 256)
-	m.weights = buffer_create(ctx, wsize, .Device)
+	wsize := core.align_up(p.off, 256)
+	m.weights = core.buffer_create(ctx, wsize, .Device)
 	t0 := time.now()
 	p.off = 0
-	uploader_init(ctx, &p.up, 64 << 20)
+	core.uploader_init(ctx, &p.up, 64 << 20)
 	m2_load_dense(m, &p, false)
-	uploader_destroy(ctx, &p.up)
+	core.uploader_destroy(ctx, &p.up)
 
 	// experts -> pinned host memory, one allocation per MoE layer
-	m.store = make([]Buffer, m.n_moe)
+	m.store = make([]core.Buffer, m.n_moe)
 	m.exp_host = make([][^]u8, m.n_moe * M2_NE)
 	m.tbl = make([]u64, m.n_moe * M2_NE)
 	for il in 0 ..< m.n_layer {
 		L := m.layers[il]
 		if !L.is_moe do continue
-		m.store[L.li] = buffer_create(ctx, M2_NE * EXP_BYTES, .Host, true, true)
+		m.store[L.li] = core.buffer_create(ctx, M2_NE * EXP_BYTES, .Host, true, true)
 		base := m.store[L.li].mapped
 		m2_load_experts(m, il, base)
 		for e in 0 ..< M2_NE do m.exp_host[int(L.li) * M2_NE + e] = base[e * EXP_BYTES:]
@@ -273,10 +274,10 @@ moe_load :: proc(m: ^MoeModel, ctx: ^VkCtx, path: string, n_ctx: u32, cache_mib:
 	for il in 0 ..< m.n_layer {
 		L := m.layers[il]
 		if !L.is_moe do continue
-		t := gguf_tensor(g, fmt.tprintf("blk.%d.exp_probs_b.bias", il))
+		t := core.gguf_tensor(g, fmt.tprintf("blk.%d.exp_probs_b.bias", il))
 		mem.copy(&m.bias_host[int(L.li) * M2_NE], raw_data(t.data), M2_NE * 4)
 	}
-	gguf_close(&m.gguf)
+	core.gguf_close(&m.gguf)
 	fmt.eprintfln("weights: %.1f MiB dense in VRAM, %.1f MiB of experts in pinned RAM, loaded in %.2fs",
 		f64(wsize) / (1 << 20), f64(m.n_moe * M2_NE * EXP_BYTES) / (1 << 20), time.duration_seconds(time.since(t0)))
 
@@ -288,7 +289,7 @@ moe_load :: proc(m: ^MoeModel, ctx: ^VkCtx, path: string, n_ctx: u32, cache_mib:
 		L.k_off = kvo; kvo += n_ctx * M2_KV * M2_HD
 		L.v_off = kvo; kvo += n_ctx * M2_KV * M2_HD
 	}
-	m.kvbuf = buffer_create(ctx, int(kvo) * 2, .Device)
+	m.kvbuf = core.buffer_create(ctx, int(kvo) * 2, .Device)
 
 	// activations (f32 units)
 	a := &m.act
@@ -315,22 +316,22 @@ moe_load :: proc(m: ^MoeModel, ctx: ^VkCtx, path: string, n_ctx: u32, cache_mib:
 	}
 	m2_batch_layout(m, &o, ubatch)
 	a.total = o
-	m.acts = buffer_create(ctx, int(o) * 4, .Device)
+	m.acts = core.buffer_create(ctx, int(o) * 4, .Device)
 	ptbl_byte := RESP_BYTE + m.n_moe * MB_STRIDE * 4 // 8-aligned
 	m.pf.ptbl = u32(ptbl_byte / 8)
-	m.params = buffer_create(ctx, ptbl_byte + m.n_moe * M2_NE * 8, .Device_Host_Mb)
+	m.params = core.buffer_create(ctx, ptbl_byte + m.n_moe * M2_NE * 8, .Device_Host_Mb)
 	m.tbl_gpu = ([^]u64)(&m.params.mapped[TBL_BYTE])
 	m.pf.io_cnt = u32(N_VOCAB + m.n_moe * MB_STRIDE)
-	m.io = buffer_create(ctx, (N_VOCAB + m.n_moe * MB_STRIDE + m.n_moe * 128) * 4, .Host_Mb)
-	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
-	m.work_cb = cmd_alloc(ctx)
+	m.io = core.buffer_create(ctx, (N_VOCAB + m.n_moe * MB_STRIDE + m.n_moe * 128) * 4, .Host_Mb)
+	core.vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
+	m.work_cb = core.cmd_alloc(ctx)
 
 	// expert cache in VRAM
 	m.adapt = os.get_env("GOJO_NOADAPT", context.temp_allocator) == ""
 	m.decay, m.margin = 0.99, 0.5
 	if v := os.get_env("GOJO_DECAY", context.temp_allocator); v != "" do m.decay = f32(strconv.parse_f64(v) or_else 0.99)
 	if v := os.get_env("GOJO_MARGIN", context.temp_allocator); v != "" do m.margin = f32(strconv.parse_f64(v) or_else 0.5)
-	if v := os.get_env("GOJO_SPARE", context.temp_allocator); v != "" do MOE_SPARE = atoi(v)
+	if v := os.get_env("GOJO_SPARE", context.temp_allocator); v != "" do MOE_SPARE = core.atoi(v)
 	{
 		cbai := vk.CommandBufferAllocateInfo{sType = .COMMAND_BUFFER_ALLOCATE_INFO, commandPool = ctx.xfer_pool, level = .PRIMARY, commandBufferCount = 1}
 		_ = vk.AllocateCommandBuffers(ctx.device, &cbai, &m.xfer_cb)
@@ -345,7 +346,7 @@ moe_load :: proc(m: ^MoeModel, ctx: ^VkCtx, path: string, n_ctx: u32, cache_mib:
 
 	m2_pipelines(m)
 	m2_batch_pipelines(m)
-	m.decode_cb = cmd_alloc(ctx)
+	m.decode_cb = core.cmd_alloc(ctx)
 	m2_record_decode(m, m.decode_cb)
 	moe_reset(m)
 
@@ -409,13 +410,13 @@ moe_cache_init :: proc(m: ^MoeModel, cache_mib: int) -> bool {
 	m.n_slots = clamp(budget / EXP_BYTES, 0, m.n_moe * M2_NE)
 	per_chunk := (2 << 30) / EXP_BYTES
 	n_chunks := (m.n_slots + per_chunk - 1) / per_chunk
-	m.cache = make([]Buffer, n_chunks)
+	m.cache = make([]core.Buffer, n_chunks)
 	m.slot_addr = make([]u64, m.n_slots)
 	m.slot_owner = make([]i32, m.n_slots)
 	for c in 0 ..< n_chunks {
 		ns := min(per_chunk, m.n_slots - c * per_chunk)
-		m.cache[c] = buffer_create(ctx, ns * EXP_BYTES, .Device, true, true)
-		base := buffer_address(ctx, m.cache[c])
+		m.cache[c] = core.buffer_create(ctx, ns * EXP_BYTES, .Device, true, true)
+		base := core.buffer_address(ctx, m.cache[c])
 		for s in 0 ..< ns do m.slot_addr[c * per_chunk + s] = base + u64(s * EXP_BYTES)
 	}
 	for &o in m.slot_owner do o = -1
@@ -508,7 +509,7 @@ moe_cache_update :: proc(m: ^MoeModel) {
 	if len(m.pending) == 0 do return
 	per_chunk := (2 << 30) / EXP_BYTES
 	cb := m.xfer_cb
-	cmd_begin(ctx, cb, true)
+	core.cmd_begin(ctx, cb, true)
 	for &sw in m.pending {
 		sw.slot = pop(&m.spare)
 		li := int(sw.w) / M2_NE
@@ -516,7 +517,7 @@ moe_cache_update :: proc(m: ^MoeModel) {
 		region := vk.BufferCopy{srcOffset = vk.DeviceSize(e * EXP_BYTES), dstOffset = vk.DeviceSize((sw.slot % per_chunk) * EXP_BYTES), size = EXP_BYTES}
 		vk.CmdCopyBuffer(cb, m.store[li].buf, m.cache[sw.slot / per_chunk].buf, 1, &region)
 	}
-	cmd_end(cb)
+	core.cmd_end(cb)
 	cbv := cb
 	m.xfer_value += 1
 	tsi := vk.TimelineSemaphoreSubmitInfo{sType = .TIMELINE_SEMAPHORE_SUBMIT_INFO, signalSemaphoreValueCount = 1, pSignalSemaphoreValues = &m.xfer_value}
@@ -533,7 +534,7 @@ moe_cache_place :: proc(m: ^MoeModel, want: []i32) {
 	if m.slot_of == nil do m.slot_of = make([]i32, len(m.tbl))
 	for &x in m.slot_of do x = -1
 	cb := m.work_cb
-	cmd_begin(ctx, cb, true)
+	core.cmd_begin(ctx, cb, true)
 	for w, s in want {
 		li := int(w) / M2_NE
 		e := int(w) % M2_NE
@@ -543,9 +544,9 @@ moe_cache_place :: proc(m: ^MoeModel, want: []i32) {
 		m.slot_of[w] = i32(s)
 		m.tbl[w] = m.slot_addr[s]
 	}
-	cmd_end(cb)
+	core.cmd_end(cb)
 	t0 := time.tick_now()
-	submit_wait(ctx, cb)
+	core.submit_wait(ctx, cb)
 	dt := time.duration_seconds(time.tick_since(t0))
 	if len(want) >= 16 do m.xfer_bw = f64(len(want) * EXP_BYTES) / dt
 	fmt.eprintfln("expert cache: %d experts uploaded in %.2fs (%.1f GB/s)", len(want), dt, f64(len(want) * EXP_BYTES) / dt / 1e9)
@@ -554,14 +555,14 @@ moe_cache_place :: proc(m: ^MoeModel, want: []i32) {
 
 // ---------------------------------------------------------------- graph
 
-SPV_MV_Q4H_M :: #load("../build/shaders/matvec_q4h.spv")
-SPV_MV_Q6_M :: #load("../build/shaders/matvec_q6k.spv")
-SPV_EMBED_M :: #load("../build/shaders/embed_q6k.spv")
-SPV_ATTN64 :: #load("../build/shaders/attn_dec64.spv")
-SPV_ATTN_COMB64 :: #load("../build/shaders/attn_comb64.spv")
-SPV_MOE_ROUTER :: #load("../build/shaders/lfm2moe_router.spv")
-SPV_MOE_EXPERT :: #load("../build/shaders/lfm2moe_expert.spv")
-SPV_MOE_COMBINE :: #load("../build/shaders/lfm2moe_combine.spv")
+SPV_MV_Q4H_M :: #load("../../build/shaders/matvec_q4h.spv")
+SPV_MV_Q6_M :: #load("../../build/shaders/matvec_q6k.spv")
+SPV_EMBED_M :: #load("../../build/shaders/embed_q6k.spv")
+SPV_ATTN64 :: #load("../../build/shaders/attn_dec64.spv")
+SPV_ATTN_COMB64 :: #load("../../build/shaders/attn_comb64.spv")
+SPV_MOE_ROUTER :: #load("../../build/shaders/lfm2moe_router.spv")
+SPV_MOE_EXPERT :: #load("../../build/shaders/lfm2moe_expert.spv")
+SPV_MOE_COMBINE :: #load("../../build/shaders/lfm2moe_combine.spv")
 
 MOE_GX_GU: u32 = 48
 MOE_GX_DN: u32 = 64
@@ -570,34 +571,34 @@ MOE_GX_DN: u32 = 64
 m2_pipelines :: proc(m: ^MoeModel) {
 	c := m.ctx
 	s := &m.sh
-	if v := os.get_env("GOJO_GX_GU", context.temp_allocator); v != "" do MOE_GX_GU = u32(atoi(v))
-	if v := os.get_env("GOJO_GX_DN", context.temp_allocator); v != "" do MOE_GX_DN = u32(atoi(v))
+	if v := os.get_env("GOJO_GX_GU", context.temp_allocator); v != "" do MOE_GX_GU = u32(core.atoi(v))
+	if v := os.get_env("GOJO_GX_DN", context.temp_allocator); v != "" do MOE_GX_DN = u32(core.atoi(v))
 	max_ff: u32 = 2048
 	for L in m.layers do max_ff = max(max_ff, L.n_ff)
 	// matvec spec: PRO, EPI, KMAX, RPW, KSPLIT
-	s.conv_in_first = pipeline_create(c, "conv_in", SPV_MV_Q4H_M, {1, 4, 2048, 1, 1}, 32)
-	s.conv_in = pipeline_create(c, "conv_in", SPV_MV_Q4H_M, {3, 4, 2048, 1, 1}, 32)
-	s.qkv_first = pipeline_create(c, "qkv", SPV_MV_Q4H_M, {1, 0, 2048, 2, 1}, 32)
-	s.qkv = pipeline_create(c, "qkv", SPV_MV_Q4H_M, {3, 0, 2048, 2, 1}, 32)
-	s.copy = pipeline_create(c, "out_proj", SPV_MV_Q4H_M, {0, 0, 2048, 2, 1}, 32)
-	s.dense_gateup = pipeline_create(c, "dense_gateup", SPV_MV_Q4H_M, {3, 1, 2048, 1, 1}, 32)
-	s.dense_down = pipeline_create(c, "dense_down", SPV_MV_Q4H_M, {0, 0, max_ff, 2, 8}, 32)
-	s.head = pipeline_create(c, "lm_head", SPV_MV_Q6_M, {3, 0, 2048, 4}, 32)
-	s.embed = pipeline_create(c, "embed", SPV_EMBED_M, nil, 32)
-	s.attn = pipeline_create(c, "attn", SPV_ATTN64, nil, 32)
-	s.attn_comb = pipeline_create(c, "attn_comb", SPV_ATTN_COMB64, nil, 32)
-	s.router = pipeline_create(c, "router", SPV_MOE_ROUTER, {3, 0, 2048}, 32)
-	s.exp_gateup = pipeline_create(c, "exp_gateup", SPV_MOE_EXPERT, {0, 0, 2048, 1}, 32)
-	s.exp_down = pipeline_create(c, "exp_down", SPV_MOE_EXPERT, {0, 1, M2_FE, 1}, 32)
-	s.combine = pipeline_create(c, "combine", SPV_MOE_COMBINE, nil, 32)
+	s.conv_in_first = core.pipeline_create(c, "conv_in", SPV_MV_Q4H_M, {1, 4, 2048, 1, 1}, 32)
+	s.conv_in = core.pipeline_create(c, "conv_in", SPV_MV_Q4H_M, {3, 4, 2048, 1, 1}, 32)
+	s.qkv_first = core.pipeline_create(c, "qkv", SPV_MV_Q4H_M, {1, 0, 2048, 2, 1}, 32)
+	s.qkv = core.pipeline_create(c, "qkv", SPV_MV_Q4H_M, {3, 0, 2048, 2, 1}, 32)
+	s.copy = core.pipeline_create(c, "out_proj", SPV_MV_Q4H_M, {0, 0, 2048, 2, 1}, 32)
+	s.dense_gateup = core.pipeline_create(c, "dense_gateup", SPV_MV_Q4H_M, {3, 1, 2048, 1, 1}, 32)
+	s.dense_down = core.pipeline_create(c, "dense_down", SPV_MV_Q4H_M, {0, 0, max_ff, 2, 8}, 32)
+	s.head = core.pipeline_create(c, "lm_head", SPV_MV_Q6_M, {3, 0, 2048, 4}, 32)
+	s.embed = core.pipeline_create(c, "embed", SPV_EMBED_M, nil, 32)
+	s.attn = core.pipeline_create(c, "attn", SPV_ATTN64, nil, 32)
+	s.attn_comb = core.pipeline_create(c, "attn_comb", SPV_ATTN_COMB64, nil, 32)
+	s.router = core.pipeline_create(c, "router", SPV_MOE_ROUTER, {3, 0, 2048}, 32)
+	s.exp_gateup = core.pipeline_create(c, "exp_gateup", SPV_MOE_EXPERT, {0, 0, 2048, 1}, 32)
+	s.exp_down = core.pipeline_create(c, "exp_down", SPV_MOE_EXPERT, {0, 1, M2_FE, 1}, 32)
+	s.combine = core.pipeline_create(c, "combine", SPV_MOE_COMBINE, nil, 32)
 }
 
 @(private = "file")
-m2_mv :: proc(m: ^MoeModel, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, logical_n, rows_per_wg: u32, in_off, delta_off, prew, res_out, out_off: u32, convw: u32 = 0, state: u32 = 0) {
-	push := [16]u32{W.K, logical_n, W.qs_off, W.d_off, in_off, delta_off, 0, prew, res_out, out_off, convw, state, 0, 0, 0, f32w(m.eps)}
+m2_mv :: proc(m: ^MoeModel, cb: vk.CommandBuffer, p: core.Pipeline, W: core.Q4Mat, logical_n, rows_per_wg: u32, in_off, delta_off, prew, res_out, out_off: u32, convw: u32 = 0, state: u32 = 0) {
+	push := [16]u32{W.K, logical_n, W.qs_off, W.d_off, in_off, delta_off, 0, prew, res_out, out_off, convw, state, 0, 0, 0, core.f32w(m.eps)}
 	tiles := (logical_n + rows_per_wg - 1) / rows_per_wg
-	cmd_dispatch(cb, m.ctx, p, min(tiles, MV_GRID), 1, 1, push[:])
-	cmd_barrier(cb)
+	core.cmd_dispatch(cb, m.ctx, p, min(tiles, MV_GRID), 1, 1, push[:])
+	core.cmd_barrier(cb)
 }
 
 mb_req :: proc(m: ^MoeModel, li: u32) -> u32 {return N_VOCAB + li * MB_STRIDE}
@@ -608,18 +609,18 @@ tbl_off :: proc(li: u32) -> u32 {return TBL_BYTE / 8 + li * M2_NE}
 m2_record_decode :: proc(m: ^MoeModel, cb: vk.CommandBuffer) {
 	c := m.ctx
 	a := &m.act
-	cmd_begin(c, cb, false)
-	if prof.enabled {
+	core.cmd_begin(c, cb, false)
+	if core.prof.enabled {
 		vk.CmdResetQueryPool(cb, c.query_pool, 0, 1024)
 		vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, c.query_pool, 0)
-		prof.names[0] = "start"
-		prof.n = 1
+		core.prof.names[0] = "start"
+		core.prof.n = 1
 	}
 	{
 		E := m.tok_embd
 		push := [7]u32{E.K, E.ql_off, E.qh_off, E.sc_off, E.d_off, a.res[0], 0}
-		cmd_dispatch(cb, c, m.sh.embed, 1, 1, 1, push[:])
-		cmd_barrier(cb)
+		core.cmd_dispatch(cb, c, m.sh.embed, 1, 1, 1, push[:])
+		core.cmd_barrier(cb)
 	}
 	cur := 0
 	for il in 0 ..< m.n_layer {
@@ -634,12 +635,12 @@ m2_record_decode :: proc(m: ^MoeModel, cb: vk.CommandBuffer) {
 		} else {
 			p := first ? m.sh.qkv_first : m.sh.qkv
 			m2_mv(m, cb, p, L.qkv, M2_QKV, 16, a.res[cur], a.ffn_out, L.attn_norm, a.res[nxt], a.qkv)
-			push := [12]u32{a.qkv, L.q_norm, L.k_norm, L.k_off, L.v_off, L.cap, a.part, M2_ATT_SPLITS, f32w(m.rope_base), f32w(m.eps), f32w(1.0 / math.sqrt(f32(M2_HD))), 0}
-			cmd_dispatch(cb, c, m.sh.attn, M2_KV, M2_ATT_SPLITS, 1, push[:])
-			cmd_barrier(cb)
+			push := [12]u32{a.qkv, L.q_norm, L.k_norm, L.k_off, L.v_off, L.cap, a.part, M2_ATT_SPLITS, core.f32w(m.rope_base), core.f32w(m.eps), core.f32w(1.0 / math.sqrt(f32(M2_HD))), 0}
+			core.cmd_dispatch(cb, c, m.sh.attn, M2_KV, M2_ATT_SPLITS, 1, push[:])
+			core.cmd_barrier(cb)
 			pc := [4]u32{a.part, M2_ATT_SPLITS, a.mid, 0}
-			cmd_dispatch(cb, c, m.sh.attn_comb, M2_HEAD, 1, 1, pc[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, m.sh.attn_comb, M2_HEAD, 1, 1, pc[:])
+			core.cmd_barrier(cb)
 			m2_mv(m, cb, m.sh.copy, L.wo, M2_EMBD, 16, a.mid, 0, 0, 0, a.op_out)
 		}
 		if !first do cur = nxt
@@ -651,32 +652,32 @@ m2_record_decode :: proc(m: ^MoeModel, cb: vk.CommandBuffer) {
 		} else {
 			li := L.li
 			tb := tbl_off(li)
-			rp := [16]u32{M2_EMBD, M2_NE, L.router_w, L.router_b, a.res[cur], a.op_out, 0, L.ffn_norm, a.res[nxt], L.sel_off, a.xn, mb_req(m, li), tb, 0, 0, f32w(m.eps)}
-			cmd_dispatch(cb, c, m.sh.router, M2_NE / 8, 1, 1, rp[:])
-			cmd_barrier(cb)
+			rp := [16]u32{M2_EMBD, M2_NE, L.router_w, L.router_b, a.res[cur], a.op_out, 0, L.ffn_norm, a.res[nxt], L.sel_off, a.xn, mb_req(m, li), tb, 0, 0, core.f32w(m.eps)}
+			core.cmd_dispatch(cb, c, m.sh.router, M2_NE / 8, 1, 1, rp[:])
+			core.cmd_barrier(cb)
 			gp := [12]u32{M2_EMBD, M2_FE, 0, EXP_GU_D, a.xn, 0, a.moe_h, M2_FE, L.sel_off, M2_NE, tb, 0}
-			cmd_dispatch(cb, c, m.sh.exp_gateup, MOE_GX_GU, M2_TOPK, 1, gp[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, m.sh.exp_gateup, MOE_GX_GU, M2_TOPK, 1, gp[:])
+			core.cmd_barrier(cb)
 			dp := [12]u32{M2_FE, M2_EMBD, EXP_DN_QS, EXP_DN_D, a.moe_h, M2_FE, a.ypart, M2_EMBD, L.sel_off, M2_NE, tb, 0}
-			cmd_dispatch(cb, c, m.sh.exp_down, MOE_GX_DN, M2_TOPK, 1, dp[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, m.sh.exp_down, MOE_GX_DN, M2_TOPK, 1, dp[:])
+			core.cmd_barrier(cb)
 			cp := [8]u32{a.ypart, M2_EMBD, a.ffn_out, L.sel_off, M2_NE, tb, mb_resp(m, li), M2_EMBD}
-			cmd_dispatch(cb, c, m.sh.combine, M2_EMBD / 256, 1, 1, cp[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, m.sh.combine, M2_EMBD / 256, 1, 1, cp[:])
+			core.cmd_barrier(cb)
 		}
 		cur = nxt
 	}
 	{
 		E := m.tok_embd
-		push := [16]u32{E.K, E.N, E.ql_off, E.qh_off, a.res[cur], a.ffn_out, 0, m.output_norm, a.scratch, a.logits, E.sc_off, E.d_off, 0, 0, 0, f32w(m.eps)}
-		cmd_dispatch(cb, c, m.sh.head, (E.N + 31) / 32, 1, 1, push[:])
-		cmd_barrier(cb)
+		push := [16]u32{E.K, E.N, E.ql_off, E.qh_off, a.res[cur], a.ffn_out, 0, m.output_norm, a.scratch, a.logits, E.sc_off, E.d_off, 0, 0, 0, core.f32w(m.eps)}
+		core.cmd_dispatch(cb, c, m.sh.head, (E.N + 31) / 32, 1, 1, push[:])
+		core.cmd_barrier(cb)
 	}
 	region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.logits * 4), dstOffset = 0, size = N_VOCAB * 4}
 	vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
 	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE, .SHADER_WRITE}, dstAccessMask = {.HOST_READ}}
 	vk.CmdPipelineBarrier(cb, {.TRANSFER, .COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
-	cmd_end(cb)
+	core.cmd_end(cb)
 }
 
 // Re-record the decode graph (after a profiled prefill reused the timestamp queries and their names).
@@ -686,11 +687,11 @@ moe_rerecord_decode :: proc(m: ^MoeModel) {
 
 moe_reset :: proc(m: ^MoeModel) {
 	cb := m.work_cb
-	cmd_begin(m.ctx, cb, true)
+	core.cmd_begin(m.ctx, cb, true)
 	vk.CmdFillBuffer(cb, m.acts.buf, 0, vk.DeviceSize(vk.WHOLE_SIZE), 0)
 	vk.CmdFillBuffer(cb, m.kvbuf.buf, 0, vk.DeviceSize(vk.WHOLE_SIZE), 0)
-	cmd_end(cb)
-	submit_wait(m.ctx, cb)
+	core.cmd_end(cb)
+	core.submit_wait(m.ctx, cb)
 	m.pos = 0
 }
 
@@ -785,13 +786,13 @@ moe_stats_print :: proc(m: ^MoeModel) {
 // per row tile, so large ubatches amortize it.
 
 
-SPV_CONV3_B :: #load("../build/shaders/conv3_b.spv")
-SPV_QKROPE64_B :: #load("../build/shaders/qkrope64_b.spv")
-SPV_ATTN_PRE64 :: #load("../build/shaders/attn_pre64.spv")
-SPV_ROUTER_B :: #load("../build/shaders/router_b.spv")
-SPV_MOE_GATHER :: #load("../build/shaders/lfm2moe_gather.spv")
-SPV_MOE_COMBINE_B :: #load("../build/shaders/lfm2moe_combine_b.spv")
-SPV_MM_EXP :: #load("../build/shaders/mm_exp.spv")
+SPV_CONV3_B :: #load("../../build/shaders/conv3_b.spv")
+SPV_QKROPE64_B :: #load("../../build/shaders/qkrope64_b.spv")
+SPV_ATTN_PRE64 :: #load("../../build/shaders/attn_pre64.spv")
+SPV_ROUTER_B :: #load("../../build/shaders/router_b.spv")
+SPV_MOE_GATHER :: #load("../../build/shaders/lfm2moe_gather.spv")
+SPV_MOE_COMBINE_B :: #load("../../build/shaders/lfm2moe_combine_b.spv")
+SPV_MM_EXP :: #load("../../build/shaders/mm_exp.spv")
 
 PF_MIN := -1 // >= 0: prompts shorter than this go through the decode path; -1: decide per prompt from measured rates
 PF_TOK_S :: 1.0 / 3000 // batched compute per token (s), a rough floor: the staging copies dominate when offloading
@@ -805,10 +806,10 @@ M2Batch :: struct {
 	ptbl:         u32, // u64 index of the prefill address table inside params
 	io_cnt:       u32, // u32 index of the routing counts copied to io
 	store_addr:   []u64,
-	norm1, norm3, mm_f32, mm_sw, mm6: Pipeline,
-	conv, conv_state, qkrope, attn, router, gather, combine, exp_gu, exp_dn: Pipeline,
-	all_out:      Buffer, // host: every row's logits (allocated on first use)
-	stage:        Buffer, // VRAM ring of staging slots for non-resident experts, filled by the transfer queue
+	norm1, norm3, mm_f32, mm_sw, mm6: core.Pipeline,
+	conv, conv_state, qkrope, attn, router, gather, combine, exp_gu, exp_dn: core.Pipeline,
+	all_out:      core.Buffer, // host: every row's logits (allocated on first use)
+	stage:        core.Buffer, // VRAM ring of staging slots for non-resident experts, filled by the transfer queue
 	n_stage:      int,
 	stage_addr:   u64,
 	ring_start:   []int,  // per MoE layer: ring position of its first staged expert (within the ubatch)
@@ -826,14 +827,14 @@ PF_STAGE := 48
 m2_batch_stage :: proc(m: ^MoeModel) {
 	b := &m.pf
 	ctx := m.ctx
-	if v := os.get_env("GOJO_STAGE", context.temp_allocator); v != "" do PF_STAGE = atoi(v)
+	if v := os.get_env("GOJO_STAGE", context.temp_allocator); v != "" do PF_STAGE = core.atoi(v)
 	b.n_stage = PF_STAGE
 	b.ring_start = make([]int, m.n_moe)
 	b.ring_n = make([]int, m.n_moe)
 	b.ring_wait = make([]int, m.n_moe)
 	b.ccb = make([]vk.CommandBuffer, 2 * m.n_moe + 2)
 	b.tcb = make([]vk.CommandBuffer, m.n_moe)
-	for &cb in b.ccb do cb = cmd_alloc(ctx)
+	for &cb in b.ccb do cb = core.cmd_alloc(ctx)
 	cbai := vk.CommandBufferAllocateInfo{sType = .COMMAND_BUFFER_ALLOCATE_INFO, commandPool = ctx.xfer_pool, level = .PRIMARY, commandBufferCount = u32(m.n_moe)}
 	_ = vk.AllocateCommandBuffers(ctx.device, &cbai, raw_data(b.tcb))
 	for sem in ([]^vk.Semaphore{&b.csem, &b.tsem}) {
@@ -842,8 +843,8 @@ m2_batch_stage :: proc(m: ^MoeModel) {
 		_ = vk.CreateSemaphore(ctx.device, &sci, nil, sem)
 	}
 	if b.n_stage == 0 do return
-	b.stage = buffer_create(ctx, b.n_stage * EXP_BYTES, .Device, true, true)
-	b.stage_addr = buffer_address(ctx, b.stage)
+	b.stage = core.buffer_create(ctx, b.n_stage * EXP_BYTES, .Device, true, true)
+	b.stage_addr = core.buffer_address(ctx, b.stage)
 }
 
 // Plan the staging ring for the current residency and point the prefill table at it: each MoE layer stages up
@@ -906,40 +907,40 @@ m2_batch_layout :: proc(m: ^MoeModel, o: ^u32, ub: u32) {
 m2_batch_pipelines :: proc(m: ^MoeModel) {
 	c := m.ctx
 	b := &m.pf
-	if v := os.get_env("GOJO_PF_MIN", context.temp_allocator); v != "" do PF_MIN = atoi(v)
-	if v := os.get_env("GOJO_PF_FM", context.temp_allocator); v != "" do PF_EXP_FM = u32(atoi(v))
-	b.norm1 = pipeline_create(c, "pf_norm", SPV_RMSNORM_B, {1}, 32)
-	b.norm3 = pipeline_create(c, "pf_norm", SPV_RMSNORM_B, {3}, 32)
+	if v := os.get_env("GOJO_PF_MIN", context.temp_allocator); v != "" do PF_MIN = core.atoi(v)
+	if v := os.get_env("GOJO_PF_FM", context.temp_allocator); v != "" do PF_EXP_FM = u32(core.atoi(v))
+	b.norm1 = core.pipeline_create(c, "pf_norm", SPV_RMSNORM_B, {1}, 32)
+	b.norm3 = core.pipeline_create(c, "pf_norm", SPV_RMSNORM_B, {3}, 32)
 	// mm_q spec: EPI, ACC16, WARPS_M, WQ6, FM, NT, FN
-	b.mm_f32 = pipeline_create(c, "pf_mm", SPV_MM_Q, {0, 1, 2, 0, 4, 128, 4}, 32)
-	b.mm_sw = pipeline_create(c, "pf_mm_swiglu", SPV_MM_Q, {2, 1, 2, 0, 4, 128, 4}, 32)
-	b.mm6 = pipeline_create(c, "pf_lm_head", SPV_MM_Q, {0, 1, 2, 1, 1, 128, 4}, 32)
-	b.conv = pipeline_create(c, "pf_conv", SPV_CONV3_B, {0}, 32)
-	b.conv_state = pipeline_create(c, "pf_conv", SPV_CONV3_B, {1}, 32)
-	b.qkrope = pipeline_create(c, "pf_qkrope", SPV_QKROPE64_B, nil, 32)
-	b.attn = pipeline_create(c, "pf_attn", SPV_ATTN_PRE64, nil, 32)
-	b.router = pipeline_create(c, "pf_router", SPV_ROUTER_B, nil, 32)
-	b.gather = pipeline_create(c, "pf_gather", SPV_MOE_GATHER, nil, 32)
-	b.combine = pipeline_create(c, "pf_combine", SPV_MOE_COMBINE_B, nil, 32)
-	b.exp_gu = pipeline_create(c, "pf_exp_gateup", SPV_MM_EXP, {2, 0, 2, 0, PF_EXP_FM, 128, 4}, 32)
-	b.exp_dn = pipeline_create(c, "pf_exp_down", SPV_MM_EXP, {0, 0, 2, 0, PF_EXP_FM, 128, 4}, 32)
+	b.mm_f32 = core.pipeline_create(c, "pf_mm", SPV_MM_Q, {0, 1, 2, 0, 4, 128, 4}, 32)
+	b.mm_sw = core.pipeline_create(c, "pf_mm_swiglu", SPV_MM_Q, {2, 1, 2, 0, 4, 128, 4}, 32)
+	b.mm6 = core.pipeline_create(c, "pf_lm_head", SPV_MM_Q, {0, 1, 2, 1, 1, 128, 4}, 32)
+	b.conv = core.pipeline_create(c, "pf_conv", SPV_CONV3_B, {0}, 32)
+	b.conv_state = core.pipeline_create(c, "pf_conv", SPV_CONV3_B, {1}, 32)
+	b.qkrope = core.pipeline_create(c, "pf_qkrope", SPV_QKROPE64_B, nil, 32)
+	b.attn = core.pipeline_create(c, "pf_attn", SPV_ATTN_PRE64, nil, 32)
+	b.router = core.pipeline_create(c, "pf_router", SPV_ROUTER_B, nil, 32)
+	b.gather = core.pipeline_create(c, "pf_gather", SPV_MOE_GATHER, nil, 32)
+	b.combine = core.pipeline_create(c, "pf_combine", SPV_MOE_COMBINE_B, nil, 32)
+	b.exp_gu = core.pipeline_create(c, "pf_exp_gateup", SPV_MM_EXP, {2, 0, 2, 0, PF_EXP_FM, 128, 4}, 32)
+	b.exp_dn = core.pipeline_create(c, "pf_exp_down", SPV_MM_EXP, {0, 0, 2, 0, PF_EXP_FM, 128, 4}, 32)
 	b.store_addr = make([]u64, m.n_moe)
-	for li in 0 ..< m.n_moe do b.store_addr[li] = buffer_address(m.ctx, m.store[li])
+	for li in 0 ..< m.n_moe do b.store_addr[li] = core.buffer_address(m.ctx, m.store[li])
 }
 
 @(private = "file")
-pf_gemm :: proc(m: ^MoeModel, cb: vk.CommandBuffer, p: Pipeline, W: Q4Mat, n_logical, M: u32, a_off_h, lda, c_off, ldc: u32, pair := false) {
+pf_gemm :: proc(m: ^MoeModel, cb: vk.CommandBuffer, p: core.Pipeline, W: core.Q4Mat, n_logical, M: u32, a_off_h, lda, c_off, ldc: u32, pair := false) {
 	push := [12]u32{M, n_logical, W.K, a_off_h, lda, c_off, ldc, W.qs_off, W.d_off, 0, 0, 0}
 	ncols := pair ? 2 * n_logical : n_logical
-	cmd_dispatch(cb, m.ctx, p, (ncols + 127) / 128, (M + 127) / 128, 1, push[:])
-	cmd_barrier(cb)
+	core.cmd_dispatch(cb, m.ctx, p, (ncols + 127) / 128, (M + 127) / 128, 1, push[:])
+	core.cmd_barrier(cb)
 }
 
 @(private = "file")
-pf_norm :: proc(m: ^MoeModel, cb: vk.CommandBuffer, p: Pipeline, n: u32, in_off, delta_off, prew, res_out, x_off_h: u32) {
-	push := [8]u32{in_off, delta_off, 0, prew, res_out, x_off_h, 0, f32w(m.eps)}
-	cmd_dispatch(cb, m.ctx, p, n, 1, 1, push[:])
-	cmd_barrier(cb)
+pf_norm :: proc(m: ^MoeModel, cb: vk.CommandBuffer, p: core.Pipeline, n: u32, in_off, delta_off, prew, res_out, x_off_h: u32) {
+	push := [8]u32{in_off, delta_off, 0, prew, res_out, x_off_h, 0, core.f32w(m.eps)}
+	core.cmd_dispatch(cb, m.ctx, p, n, 1, 1, push[:])
+	core.cmd_barrier(cb)
 }
 
 Seg :: struct {
@@ -958,29 +959,29 @@ m2_record_batch :: proc(m: ^MoeModel, n: u32, all_logits: bool, segs: ^[dynamic]
 	a := &m.act
 	nseg := 0
 	cb := b.ccb[0]
-	cmd_begin(c, cb, true)
-	if prof.enabled {
+	core.cmd_begin(c, cb, true)
+	if core.prof.enabled {
 		vk.CmdResetQueryPool(cb, c.query_pool, 0, 1024)
 		vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, c.query_pool, 0)
-		prof.names[0] = "start"
-		prof.n = 1
+		core.prof.names[0] = "start"
+		core.prof.n = 1
 	}
-	split :: proc(b: ^M2Batch, segs: ^[dynamic]Seg, cb: ^vk.CommandBuffer, nseg: ^int, wait_t, sig_c_next: u64, ctx: ^VkCtx) {
+	split :: proc(b: ^M2Batch, segs: ^[dynamic]Seg, cb: ^vk.CommandBuffer, nseg: ^int, wait_t, sig_c_next: u64, ctx: ^core.VkCtx) {
 		// close the current segment (its signal was set when opened), open the next one
-		cmd_end(cb^)
+		core.cmd_end(cb^)
 		nseg^ += 1
 		cb^ = b.ccb[nseg^]
-		cmd_begin(ctx, cb^, true)
+		core.cmd_begin(ctx, cb^, true)
 		append(segs, Seg{cb = cb^, wait_t = wait_t})
 	}
 	append(segs, Seg{cb = cb})
 	vk.CmdFillBuffer(cb, m.acts.buf, vk.DeviceSize(b.cnt) * 4, vk.DeviceSize(m.n_moe * 128 * 4), 0)
-	cmd_barrier(cb)
+	core.cmd_barrier(cb)
 	{
 		E := m.tok_embd
 		push := [7]u32{E.K, E.ql_off, E.qh_off, E.sc_off, E.d_off, b.res, 0}
-		cmd_dispatch(cb, c, m.sh.embed, n, 1, 1, push[:])
-		cmd_barrier(cb)
+		core.cmd_dispatch(cb, c, m.sh.embed, n, 1, 1, push[:])
+		core.cmd_barrier(cb)
 	}
 	ytiles := (n + 32 * PF_EXP_FM - 1) / (32 * PF_EXP_FM)
 	for il in 0 ..< m.n_layer {
@@ -990,19 +991,19 @@ m2_record_batch :: proc(m: ^MoeModel, n: u32, all_logits: bool, segs: ^[dynamic]
 		if !L.is_attn {
 			pf_gemm(m, cb, b.mm_f32, L.in_proj, 3 * M2_EMBD, n, b.x * 2, M2_EMBD, b.big, 3 * M2_EMBD)
 			push := [5]u32{b.big, b.mid * 2, L.conv_w, L.state_off, n}
-			cmd_dispatch(cb, c, b.conv, n * M2_EMBD / 256, 1, 1, push[:])
-			cmd_barrier(cb)
-			cmd_dispatch(cb, c, b.conv_state, M2_EMBD / 256, 1, 1, push[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, b.conv, n * M2_EMBD / 256, 1, 1, push[:])
+			core.cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, b.conv_state, M2_EMBD / 256, 1, 1, push[:])
+			core.cmd_barrier(cb)
 			pf_gemm(m, cb, b.mm_f32, L.out_proj, M2_EMBD, n, b.mid * 2, M2_EMBD, b.op, M2_EMBD)
 		} else {
 			pf_gemm(m, cb, b.mm_f32, L.qkv, M2_QKV, n, b.x * 2, M2_EMBD, b.big, M2_QKV)
-			qp := [12]u32{b.big, L.q_norm, L.k_norm, L.k_off, L.v_off, L.cap, b.q * 2, 0, f32w(m.rope_base), f32w(m.eps), f32w(1.0 / math.sqrt(f32(M2_HD))), 0}
-			cmd_dispatch(cb, c, b.qkrope, n, 48, 1, qp[:])
-			cmd_barrier(cb)
+			qp := [12]u32{b.big, L.q_norm, L.k_norm, L.k_off, L.v_off, L.cap, b.q * 2, 0, core.f32w(m.rope_base), core.f32w(m.eps), core.f32w(1.0 / math.sqrt(f32(M2_HD))), 0}
+			core.cmd_dispatch(cb, c, b.qkrope, n, 48, 1, qp[:])
+			core.cmd_barrier(cb)
 			ap := [8]u32{b.q * 2, L.k_off, L.v_off, L.cap, b.mid * 2, n, 0, 0}
-			cmd_dispatch(cb, c, b.attn, (n + 15) / 16, M2_KV, 1, ap[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, b.attn, (n + 15) / 16, M2_KV, 1, ap[:])
+			core.cmd_barrier(cb)
 			pf_gemm(m, cb, b.mm_f32, L.wo, M2_EMBD, n, b.mid * 2, M2_EMBD, b.op, M2_EMBD)
 		}
 		pf_norm(m, cb, b.norm3, n, b.res, b.op, L.ffn_norm, b.res, b.x * 2)
@@ -1014,7 +1015,7 @@ m2_record_batch :: proc(m: ^MoeModel, n: u32, all_logits: bool, segs: ^[dynamic]
 			if b.ring_n[li] > 0 {
 				// transfer segment: this layer's staged experts into their ring slots
 				tc := b.tcb[li]
-				cmd_begin(c, tc, true)
+				core.cmd_begin(c, tc, true)
 				k := 0
 				for e in 0 ..< M2_NE {
 					w := li * M2_NE + e
@@ -1024,36 +1025,36 @@ m2_record_batch :: proc(m: ^MoeModel, n: u32, all_logits: bool, segs: ^[dynamic]
 					vk.CmdCopyBuffer(tc, m.store[li].buf, b.stage.buf, 1, &region)
 					k += 1
 				}
-				cmd_end(tc)
+				core.cmd_end(tc)
 			}
 			cnt := b.cnt + L.li * 128
-			rp := [9]u32{M2_EMBD, M2_NE, L.router_w, L.router_b, b.res, L.ffn_norm, b.sel, cnt, f32w(m.eps)}
-			cmd_dispatch(cb, c, b.router, n, 1, 1, rp[:])
-			cmd_barrier(cb)
+			rp := [9]u32{M2_EMBD, M2_NE, L.router_w, L.router_b, b.res, L.ffn_norm, b.sel, cnt, core.f32w(m.eps)}
+			core.cmd_dispatch(cb, c, b.router, n, 1, 1, rp[:])
+			core.cmd_barrier(cb)
 			gp := [4]u32{b.x * 2, b.xg * 2, b.sel, cnt}
-			cmd_dispatch(cb, c, b.gather, n, 1, 1, gp[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, b.gather, n, 1, 1, gp[:])
+			core.cmd_barrier(cb)
 			if b.ring_n[li] > 0 do split(b, segs, &cb, &nseg, b.tval + u64(li) + 1, 0, c)
 			segs[len(segs) - 1].sig_c = b.cval + u64(li) + 1
 			tbl := b.ptbl + L.li * M2_NE
 			up := [12]u32{M2_FE, M2_EMBD, b.xg * 2, b.hg * 2, M2_EMBD, M2_FE, cnt, tbl, 0, EXP_GU_D, 0, 0}
-			cmd_dispatch(cb, c, b.exp_gu, 2 * M2_FE / 128, ytiles, M2_NE, up[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, b.exp_gu, 2 * M2_FE / 128, ytiles, M2_NE, up[:])
+			core.cmd_barrier(cb)
 			dp := [12]u32{M2_EMBD, M2_FE, b.hg * 2, b.yg, M2_FE, M2_EMBD, cnt, tbl, EXP_DN_QS, EXP_DN_D, 0, 0}
-			cmd_dispatch(cb, c, b.exp_dn, M2_EMBD / 128, ytiles, M2_NE, dp[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, b.exp_dn, M2_EMBD / 128, ytiles, M2_NE, dp[:])
+			core.cmd_barrier(cb)
 			// the ring slots are free once the expert GEMMs are done: end the segment here (it signals)
 			split(b, segs, &cb, &nseg, 0, 0, c)
 			cp := [4]u32{b.yg, b.ffo, b.sel, cnt}
-			cmd_dispatch(cb, c, b.combine, n, 1, 1, cp[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, b.combine, n, 1, 1, cp[:])
+			core.cmd_barrier(cb)
 		}
 	}
 	E := m.tok_embd
 	if !all_logits {
-		push := [16]u32{E.K, E.N, E.ql_off, E.qh_off, b.res + (n - 1) * M2_EMBD, b.ffo + (n - 1) * M2_EMBD, 0, m.output_norm, a.scratch, a.logits, E.sc_off, E.d_off, 0, 0, 0, f32w(m.eps)}
-		cmd_dispatch(cb, c, m.sh.head, (E.N + 31) / 32, 1, 1, push[:])
-		cmd_barrier(cb)
+		push := [16]u32{E.K, E.N, E.ql_off, E.qh_off, b.res + (n - 1) * M2_EMBD, b.ffo + (n - 1) * M2_EMBD, 0, m.output_norm, a.scratch, a.logits, E.sc_off, E.d_off, 0, 0, 0, core.f32w(m.eps)}
+		core.cmd_dispatch(cb, c, m.sh.head, (E.N + 31) / 32, 1, 1, push[:])
+		core.cmd_barrier(cb)
 		region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.logits * 4), dstOffset = 0, size = N_VOCAB * 4}
 		vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
 	} else {
@@ -1061,18 +1062,18 @@ m2_record_batch :: proc(m: ^MoeModel, n: u32, all_logits: bool, segs: ^[dynamic]
 		for r0: u32 = 0; r0 < n; r0 += PF_LM_ROWS {
 			rows := min(PF_LM_ROWS, n - r0)
 			push := [12]u32{rows, E.N, E.K, b.x * 2 + r0 * M2_EMBD, E.K, b.lm, N_VOCAB, E.ql_off, E.d_off, E.qh_off, E.sc_off, 0}
-			cmd_dispatch(cb, c, b.mm6, (E.N + 127) / 128, 1, 1, push[:])
-			cmd_barrier(cb)
+			core.cmd_dispatch(cb, c, b.mm6, (E.N + 127) / 128, 1, 1, push[:])
+			core.cmd_barrier(cb)
 			region := vk.BufferCopy{srcOffset = vk.DeviceSize(b.lm) * 4, dstOffset = vk.DeviceSize(r0) * N_VOCAB * 4, size = vk.DeviceSize(rows) * N_VOCAB * 4}
 			vk.CmdCopyBuffer(cb, m.acts.buf, b.all_out.buf, 1, &region)
-			cmd_barrier(cb)
+			core.cmd_barrier(cb)
 		}
 	}
 	region := vk.BufferCopy{srcOffset = vk.DeviceSize(b.cnt) * 4, dstOffset = vk.DeviceSize(b.io_cnt) * 4, size = vk.DeviceSize(m.n_moe * 128 * 4)}
 	vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
 	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE, .SHADER_WRITE}, dstAccessMask = {.HOST_READ}}
 	vk.CmdPipelineBarrier(cb, {.TRANSFER, .COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
-	cmd_end(cb)
+	core.cmd_end(cb)
 }
 
 // Prefill `toks` at m.pos. Returns the last token's logits, or (all_logits) every token's logits, row-major.
@@ -1104,7 +1105,7 @@ moe_prefill :: proc(m: ^MoeModel, toks: []i32, all_logits := false) -> []f32 {
 	}
 	ctx := m.ctx
 	assert(int(m.pos) + len(toks) <= int(m.n_ctx), "prompt exceeds the context")
-	if all_logits && b.all_out.buf == 0 do b.all_out = buffer_create(ctx, int(b.ub) * N_VOCAB * 4, .Host)
+	if all_logits && b.all_out.buf == 0 do b.all_out = core.buffer_create(ctx, int(b.ub) * N_VOCAB * 4, .Host)
 	out: [dynamic]f32
 	if all_logits do reserve(&out, len(toks) * N_VOCAB)
 	io := ([^]u32)(m.io.mapped)
@@ -1233,10 +1234,10 @@ MOE_BOS :: 124894 // <|startoftext|>
 
 // MoE prefill ubatch: 2048 unless -ub is given (each ubatch stages the non-resident experts once, so bigger
 // ubatches amortize PCIe: pp2048 1370 -> 2455 t/s on the laptop for 19 fewer cache slots)
-moe_ubatch :: proc(a: Args) -> u32 {return a.ubatch_set ? u32(a.ubatch) : 2048}
+moe_ubatch :: proc(a: core.Args) -> u32 {return a.ubatch_set ? u32(a.ubatch) : 2048}
 
 @(private = "file")
-read_tokens :: proc(a: Args) -> []i32 {
+read_tokens :: proc(a: core.Args) -> []i32 {
 	src := a.tokens
 	if src == "" && a.file != "" {
 		data, err := os.read_entire_file_from_path(a.file, context.allocator)
@@ -1244,14 +1245,14 @@ read_tokens :: proc(a: Args) -> []i32 {
 		src = strings.trim_space(string(data))
 	}
 	toks: [dynamic]i32
-	for s in strings.split(src, ",") do if len(strings.trim_space(s)) > 0 do append(&toks, i32(atoi(strings.trim_space(s))))
+	for s in strings.split(src, ",") do if len(strings.trim_space(s)) > 0 do append(&toks, i32(core.atoi(strings.trim_space(s))))
 	return toks[:]
 }
 
 // Greedy generation from a token prompt (prompt fed through the decode path), with timing and cache statistics.
-cmd_moe_gen :: proc(ctx: ^VkCtx, a: Args) {
+cmd_moe_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	m: MoeModel
-	if os.get_env("GOJO_PROF", context.temp_allocator) != "" do prof.enabled = true
+	if os.get_env("GOJO_PROF", context.temp_allocator) != "" do core.prof.enabled = true
 	n_ctx := a.n_ctx > 0 ? a.n_ctx : 4096
 	if !moe_load(&m, ctx, a.model, u32(n_ctx), a.cache_mib, a.threads, moe_ubatch(a)) do return
 	defer moe_destroy(&m)
@@ -1264,7 +1265,7 @@ cmd_moe_gen :: proc(ctx: ^VkCtx, a: Args) {
 		moe_cpu_stats_reset()
 		t0 := time.tick_now()
 		logits := moe_prefill(&m, prompt)
-		if prof.enabled {
+		if core.prof.enabled {
 			if os.get_env("GOJO_PROF_PF", context.temp_allocator) != "" do moe_prof_report(&m)
 			moe_rerecord_decode(&m) // the prefill recording took over the timestamp queries
 		}
@@ -1278,7 +1279,7 @@ cmd_moe_gen :: proc(ctx: ^VkCtx, a: Args) {
 			logits = moe_decode(&m, best)
 		}
 		tg := time.duration_seconds(time.tick_since(t1))
-		if prof.enabled do moe_prof_report(&m)
+		if core.prof.enabled do moe_prof_report(&m)
 		fmt.eprintfln("rep %d: prompt %d tok %.1f t/s | gen %d tok %.2f t/s", rep, len(prompt), f64(len(prompt)) / tp, a.n_gen, f64(a.n_gen) / tg)
 		moe_stats_print(&m)
 		if rep == reps - 1 do fmt.println(out[:])
@@ -1290,7 +1291,7 @@ cmd_moe_gen :: proc(ctx: ^VkCtx, a: Args) {
 }
 
 // KL divergence against a llama-perplexity --kl-divergence-base file, scoring the second half of each chunk.
-cmd_moe_kld :: proc(ctx: ^VkCtx, a: Args) {
+cmd_moe_kld :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	data, err := os.read_entire_file_from_path(a.file, context.allocator)
 	if err != nil {fmt.eprintln("cannot read", a.file); return}
 	if string(data[:8]) != "_logits_" {fmt.eprintln("not a logits file"); return}
@@ -1308,7 +1309,7 @@ cmd_moe_kld :: proc(ctx: ^VkCtx, a: Args) {
 	if !moe_load(&m, ctx, a.model, u32(n_ctx), a.cache_mib, a.threads, moe_ubatch(a)) do return
 	defer moe_destroy(&m)
 	batched := os.get_env("GOJO_KLD_DECODE", context.temp_allocator) == ""
-	st: KLD_Stats
+	st: core.KLD_Stats
 	t0 := time.tick_now()
 	for c in 0 ..< n_chunk {
 		moe_reset(&m)
@@ -1318,12 +1319,12 @@ cmd_moe_kld :: proc(ctx: ^VkCtx, a: Args) {
 		if tokens[0] == MOE_BOS do toks[0] = MOE_BOS
 		if batched {
 			all := moe_prefill(&m, toks[:n_ctx - 1], true)
-			for i in first ..< n_ctx - 1 do kld_token(all[i * N_VOCAB:][:N_VOCAB], lp[c * per_chunk + (i - first) * nv:][:nv], int(toks[i + 1]), &st)
+			for i in first ..< n_ctx - 1 do core.kld_token(all[i * N_VOCAB:][:N_VOCAB], lp[c * per_chunk + (i - first) * nv:][:nv], int(toks[i + 1]), &st)
 			delete(all)
 		} else {
 			for i in 0 ..< n_ctx - 1 {
 				logits := moe_decode(&m, toks[i])
-				if i >= first do kld_token(logits, lp[c * per_chunk + (i - first) * nv:][:nv], int(toks[i + 1]), &st)
+				if i >= first do core.kld_token(logits, lp[c * per_chunk + (i - first) * nv:][:nv], int(toks[i + 1]), &st)
 			}
 		}
 		fmt.eprintfln("chunk %d/%d  mean KLD %.6f  same top %.2f%%", c + 1, n_chunk, st.sum_kld / f64(st.count), 100 * f64(st.n_same_top) / f64(st.count))
@@ -1351,7 +1352,7 @@ cmd_moe_kld :: proc(ctx: ^VkCtx, a: Args) {
 
 // GPU time per dispatch kind for the last decode step (combine includes the wait for the CPU's experts)
 moe_prof_report :: proc(m: ^MoeModel) {
-	n := prof.n
+	n := core.prof.n
 	ts := make([]u64, n, context.temp_allocator)
 	vk.GetQueryPoolResults(m.ctx.device, m.ctx.query_pool, 0, n, int(n) * 8, raw_data(ts), 8, {._64, .WAIT})
 	totals: map[string]f64
@@ -1360,8 +1361,8 @@ moe_prof_report :: proc(m: ^MoeModel) {
 	defer delete(counts)
 	for i in 1 ..< n {
 		dt := f64(ts[i] - ts[i - 1]) * m.ctx.timestamp_ns / 1000.0
-		totals[prof.names[i]] += dt
-		counts[prof.names[i]] += 1
+		totals[core.prof.names[i]] += dt
+		counts[core.prof.names[i]] += 1
 	}
 	total := f64(ts[n - 1] - ts[0]) * m.ctx.timestamp_ns / 1000.0
 	fmt.eprintfln("GPU time, last step: %.1f us over %d dispatches", total, n - 1)

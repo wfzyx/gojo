@@ -1,0 +1,204 @@
+package gojo_core
+
+import "base:intrinsics"
+import "core:fmt"
+import "core:math"
+import "core:slice"
+import "core:strconv"
+
+Args :: struct {
+	cmd:            string,
+	model:          string,
+	file:           string,
+	n_prompt:       int,
+	n_gen:          int,
+	draft:          int, // MTP / N-gram draft tokens per step (0: plain decode)
+	reps:           int,
+	n_ctx:          int,
+	ubatch:         int,
+	ubatch_set:     bool,
+	chunks:         int,
+	tokens:         string,
+	device:         int,
+	decode_prefill: bool,
+	chunk:          int,
+	cache_mib:      int,
+	threads:        int,
+	generic:        bool,   // force generic reference kernel driver
+	gpu_layers:     int,    // generic dense layer-split (-ngl / --gpu-layers, -1 = auto-fit VRAM)
+	draft_model:    string, // DFlash / DFlash 2 / DSpark draft GGUF (-md / --draft-model)
+	draft_p_min:    f32,    // DSpark confidence truncation threshold (default 0.5)
+}
+
+atoi :: proc(s: string) -> int {
+	v, _ := strconv.parse_int(s)
+	return v
+}
+
+f32w :: proc(f: f32) -> u32 {return transmute(u32)f}
+
+align_up :: proc(x, a: int) -> int {return (x + a - 1) / a * a}
+
+mem_copy :: proc(dst: rawptr, src: rawptr, n: int) {
+	intrinsics.mem_copy(dst, src, n)
+}
+
+// ---------------------------------------------------------------- Repacked Q4_0 / Q6_K weight helpers
+
+Q4Mat :: struct {
+	qs_off: u32, // uvec4 units
+	d_off:  u32, // f16 units
+	N, K:   u32,
+}
+
+Q6Mat :: struct {
+	ql_off, qh_off, sc_off: u32, // u32 word units
+	d_off:                  u32, // f16 units
+	N, K:                   u32,
+}
+
+Packer :: struct {
+	ctx: ^VkCtx,
+	dst: ^Buffer, // device buffer the packed weights are uploaded to
+	up:  Uploader,
+	off: int, // bytes
+}
+
+pk_alloc :: proc(p: ^Packer, size: int) -> int {
+	o := align_up(p.off, 256)
+	p.off = o + size
+	return o
+}
+
+pk_f32 :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> u32 {
+	assert(t.type == .F32)
+	o := pk_alloc(p, len(t.data))
+	if !dry {
+		dst := uploader_alloc(p.ctx, &p.up, p.dst, o, len(t.data))
+		copy(dst, t.data)
+	}
+	return u32(o / 4)
+}
+
+// Concatenate Q4_0 tensors along the row (N) dimension and repack.
+pk_q4 :: proc(p: ^Packer, ts: []^GGUF_Tensor, dry: bool) -> Q4Mat {
+	K := int(ts[0].dims[0])
+	N := 0
+	for t in ts {
+		assert(t.type == .Q4_0, fmt.tprintf("%s is %v, expected Q4_0", t.name, t.type))
+		assert(int(t.dims[0]) == K)
+		N += int(t.dims[1])
+	}
+	nb := K / 32
+	qs_o := pk_alloc(p, N * nb * 16)
+	d_o := pk_alloc(p, N * nb * 2)
+	if !dry {
+		row := 0
+		for t in ts {
+			rows := int(t.dims[1])
+			CH :: 1024
+			for r0 := 0; r0 < rows; r0 += CH {
+				nr := min(CH, rows - r0)
+				uploader_reserve(p.ctx, &p.up, p.dst, nr * nb * 18 + 32)
+				qs := uploader_alloc(p.ctx, &p.up, p.dst, qs_o + (row + r0) * nb * 16, nr * nb * 16)
+				ds := uploader_alloc(p.ctx, &p.up, p.dst, d_o + (row + r0) * nb * 2, nr * nb * 2)
+				for r in 0 ..< nr {
+					for b in 0 ..< nb {
+						src := t.data[((r0 + r) * nb + b) * 18:]
+						copy(ds[(r * nb + b) * 2:][:2], src[0:2])
+						copy(qs[(r * nb + b) * 16:][:16], src[2:18])
+					}
+				}
+			}
+			row += rows
+		}
+	}
+	return {qs_off = u32(qs_o / 16), d_off = u32(d_o / 2), N = u32(N), K = u32(K)}
+}
+
+pk_q6 :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> Q6Mat {
+	assert(t.type == .Q6_K)
+	K := int(t.dims[0])
+	N := int(t.dims[1])
+	nsb := K / 256
+	ql_o := pk_alloc(p, N * K / 2)
+	qh_o := pk_alloc(p, N * K / 4)
+	sc_o := pk_alloc(p, N * K / 16)
+	d_o := pk_alloc(p, N * nsb * 2)
+	if !dry {
+		CH :: 4096
+		for r0 := 0; r0 < N; r0 += CH {
+			nr := min(CH, N - r0)
+			uploader_reserve(p.ctx, &p.up, p.dst, nr * (K / 2 + K / 4 + K / 16 + nsb * 2) + 64)
+			ql := uploader_alloc(p.ctx, &p.up, p.dst, ql_o + r0 * K / 2, nr * K / 2)
+			qh := uploader_alloc(p.ctx, &p.up, p.dst, qh_o + r0 * K / 4, nr * K / 4)
+			sc := uploader_alloc(p.ctx, &p.up, p.dst, sc_o + r0 * K / 16, nr * K / 16)
+			ds := uploader_alloc(p.ctx, &p.up, p.dst, d_o + r0 * nsb * 2, nr * nsb * 2)
+			for r in 0 ..< nr {
+				for s in 0 ..< nsb {
+					src := t.data[((r0 + r) * nsb + s) * 210:]
+					bi := r * nsb + s
+					copy(ql[bi * 128:][:128], src[0:128])
+					copy(qh[bi * 64:][:64], src[128:192])
+					copy(sc[bi * 16:][:16], src[192:208])
+					copy(ds[bi * 2:][:2], src[208:210])
+				}
+			}
+		}
+	}
+	return {ql_off = u32(ql_o / 4), qh_off = u32(qh_o / 4), sc_off = u32(sc_o / 4), d_off = u32(d_o / 2), N = u32(N), K = u32(K)}
+}
+
+// ---------------------------------------------------------------- KL divergence vs llama.cpp base file
+
+KLD_Stats :: struct {
+	sum_kld, sum_kld2:           f64,
+	sum_nll, sum_nll2:           f64,
+	sum_nll_base, sum_nll_base2: f64,
+	sum_nll_nll_base:            f64,
+	sum_p_diff, sum_p_diff2:     f64,
+	max_p_diff:                  f32,
+	n_same_top:                  int,
+	count:                       int,
+	klds:                        [dynamic]f32,
+}
+
+kld_token :: proc(logits: []f32, base: []u16, tok: int, st: ^KLD_Stats) {
+	n_vocab := len(logits)
+	max_logit := logits[0]
+	imax := 0
+	for i in 1 ..< n_vocab {
+		if logits[i] > max_logit {max_logit = logits[i]; imax = i}
+	}
+	sum_exp := 0.0
+	for i in 0 ..< n_vocab do sum_exp += f64(math.exp(logits[i] - max_logit))
+	log_sum_exp := f32(math.ln(sum_exp))
+	hdr := ([^]f32)(raw_data(base))
+	scale := hdr[0]
+	min_log_prob := hdr[1]
+	bp := base[4:]
+	nll := max_logit + log_sum_exp - logits[tok]
+	st.sum_nll += f64(nll); st.sum_nll2 += f64(nll * nll)
+	nll_base := -(scale * f32(bp[tok]) + min_log_prob)
+	st.sum_nll_base += f64(nll_base); st.sum_nll_base2 += f64(nll_base * nll_base)
+	st.sum_nll_nll_base += f64(nll * nll_base)
+	mlse := max_logit + log_sum_exp
+	sum := 0.0
+	imax_base := -1
+	p_log_base_max: f32 = 0
+	for i in 0 ..< n_vocab {
+		p_log_base := scale * f32(bp[i]) + min_log_prob
+		if i == 0 || p_log_base > p_log_base_max {p_log_base_max = p_log_base; imax_base = i}
+		if p_log_base > -16 {
+			p_base := math.exp(p_log_base)
+			sum += f64(p_base * (p_log_base - logits[i] + mlse))
+		}
+	}
+	st.sum_kld += sum; st.sum_kld2 += sum * sum
+	append(&st.klds, f32(sum))
+	st.count += 1
+	if imax == imax_base do st.n_same_top += 1
+	p_diff := math.exp(-nll) - math.exp(-nll_base)
+	st.sum_p_diff += f64(p_diff); st.sum_p_diff2 += f64(p_diff * p_diff)
+	st.max_p_diff = max(st.max_p_diff, abs(p_diff))
+}

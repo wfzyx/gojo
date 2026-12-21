@@ -110,9 +110,9 @@ GOJO_NOADAPT=1 GOJO_SPEC_CHECK=4,2,1,3,4,1,1,2,4,3 ./build/gojo gen -m model.ggu
 
 `gojo` uses a **two-tier architecture** so community contributors can onboard any new model in hours without sacrificing flagship speed:
 
-1. **Generic Reference Driver (`src/generic.odin`, `shaders/generic_*.comp`):**
+1. **Generic Reference Driver (`src/core/generic.odin`, `shaders/generic_*.comp`):**
    Reads raw GGUF bytes directly with zero weight repacking and zero shape/alignment constraints. Use `--generic` to get day-0 inference and exact KLD parity against `llama.cpp`.
-2. **Specialized Arch Backends (`src/<arch>.odin`, `shaders/<arch>_*.comp`):**
+2. **Specialized Arch Backends (`src/models/<arch>.odin`, `shaders/<arch>_*.comp`):**
    Pre-recorded static Vulkan command buffers over a single 5-buffer descriptor set (`weights`, `acts`, `kvbuf`, `params`, `io`), repacked coalesced `uvec4` quant layouts, fused prologues/epilogues, split-K attention, and GPU+CPU MoE offload with lock-free mailboxes.
 
 See **[skills/gojo-kernel-authoring/SKILL.md](skills/gojo-kernel-authoring/SKILL.md)** for the full step-by-step guide (including NVIDIA/AMD Vulkan tuning rules, shared-memory bank-conflict avoidance, MoE mailbox visibility, and pre-commit verification gates) usable by both humans and coding agents.
@@ -126,14 +126,17 @@ gojo/
 ├── build.sh                          # Compiles GLSL -> SPIR-V, C CPU workers, and Odin host
 ├── src/
 │   ├── main.odin                     # Unified arch-dispatched CLI
-│   ├── vkctx.odin                    # Vulkan 1.3 compute + async transfer queue context
-│   ├── gguf.odin                     # Zero-copy mmap GGUF v3 reader
-│   ├── generic.odin                  # Universal raw-GGUF reference driver (--generic)
-│   ├── freeweights.odin              # Always-on orthogonal subspace projection loader & hook
-│   ├── drafter.odin                  # N-gram lookup + DFlash / DFlash 2 / DSpark drafter
-│   ├── qwen4exp.odin                 # qwen4exp specialized MoE offload + MTP backend
-│   ├── lfm2moe.odin                  # lfm2moe specialized MoE offload backend
-│   └── lfm3.odin                     # lfm3 specialized dense + DSpark/DFlash backend
+│   ├── core/                         # Shared runtime & universal fallback (package gojo_core)
+│   │   ├── common.odin               # Args, repacking helpers, KLD evaluator
+│   │   ├── vkctx.odin                # Vulkan 1.3 compute + async transfer queue context
+│   │   ├── gguf.odin                 # Zero-copy mmap GGUF v3 reader
+│   │   ├── generic.odin              # Universal raw-GGUF reference driver (--generic, dense split)
+│   │   ├── freeweights.odin          # Always-on orthogonal subspace projection loader & hook
+│   │   └── drafter.odin              # N-gram lookup + DFlash / DFlash 2 / DSpark drafter
+│   └── models/                       # Specialized arch backends, 1 file per arch (package gojo_models)
+│       ├── qwen4exp.odin             # qwen4exp specialized MoE offload + MTP backend
+│       ├── lfm2moe.odin              # lfm2moe specialized MoE offload backend
+│       └── lfm3.odin                 # lfm3 specialized dense + DSpark/DFlash backend
 ├── cpu/                                       # AVX2/F16C C worker pools (qwen4exp_cpu.c, lfm2moe_cpu.c)
 ├── shaders/                                   # GLSL 4.60 compute shaders (generic_*, ortho_proj, dflash_*, qwen4exp_*, lfm2moe_*, lfm3)
 └── skills/gojo-kernel-authoring/     # Agent & contributor skill for authoring fast arch kernels

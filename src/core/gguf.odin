@@ -1,4 +1,4 @@
-package gojo
+package gojo_core
 
 // Minimal GGUF v3 reader: mmaps the file, parses metadata + tensor infos.
 // Tensor data stays in the mapping and is streamed straight into device memory.

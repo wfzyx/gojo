@@ -1,4 +1,4 @@
-package gojo
+package gojo_core
 
 import "core:fmt"
 import "core:time"
@@ -13,7 +13,7 @@ cmd_pcieprobe :: proc(ctx: ^VkCtx) {
 	vk_bind_buffers(ctx, {&dummy, &dev, &dummy, &dummy, &dummy})
 	hb := ([^]u8)(host.mapped)
 	for i in 0 ..< SZ do hb[i] = u8(i)
-	p := pipeline_create(ctx, "pcieprobe", #load("../build/shaders/pcieprobe.spv"))
+	p := pipeline_create(ctx, "pcieprobe", #load("../../build/shaders/pcieprobe.spv"))
 	cb := cmd_alloc(ctx)
 	for q in 0 ..< 2 {
 		queue := q == 0 ? ctx.queue : ctx.xfer_queue
