@@ -10,8 +10,8 @@ import models "models"
 usage :: proc() {
 	fmt.eprintln(`gojo - Vulkan LLM & MoE inference engine (Odin + Vulkan)
 usage:
-  gojo serve       -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--generic] [-ngl N]
-  gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [--gemm auto|portable|name] [-ngl N]
+  gojo serve       -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--generic] [--disable-freehands] [-ngl N]
+  gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [--disable-freehands] [--gemm auto|portable|name] [-ngl N]
   gojo verify-arch -m model.gguf [--tokens 1,2,3 | -f prompt.ids] [-n 32] [--max-kld 0.005] [--min-speedup 1.0]
   gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [-ngl N]
   gojo bench       -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
@@ -22,7 +22,12 @@ usage:
 
 Architectures are auto-dispatched from GGUF general.architecture:
   qwen4exp, lfm2moe, lfm3, muse-glimmer, qwen35 -> specialized fast kernels (src/models/)
-  any other (or --generic) -> generic reference kernels (src/core/generic.odin)`)
+  any other (or --generic) -> generic reference kernels (src/core/generic.odin)
+  Unsupported architectures (and lfm3 without Q4_0 weights) require an explicit --generic.
+
+Options:
+  --disable-freehands  disable orthogonal subspace projection on all backends
+                       (alias --disable-freeweights; env GOJO_DISABLE_FREEHANDS=1 / GOJO_DISABLE_FREEWEIGHTS=1)`)
 }
 
 parse_args :: proc() -> (a: core.Args, ok: bool) {
@@ -73,6 +78,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--cache-mib": a.cache_mib = core.atoi(v); i += 1
 		case "--threads": a.threads = core.atoi(v); i += 1
 		case "--generic": a.generic = true
+		case "--disable-freehands", "--disable-freeweights": a.disable_freehands = true
 		case "-ngl", "--gpu-layers": a.gpu_layers = core.atoi(v); i += 1
 		case "-md", "--draft-model": a.draft_model = v; i += 1
 		case "--draft-p-min":
@@ -105,6 +111,11 @@ gguf_peek_arch :: proc(path: string) -> (arch: string, is_q4_0: bool) {
 		is_q4_0 = t.type == .Q4_0
 	}
 	return arch, is_q4_0
+}
+
+require_generic_or_exit :: proc(arch, reason: string) {
+	fmt.eprintfln("error: no specialized backend for '%s'%s; pass --generic to explicitly opt into the slower reference backend", arch, reason)
+	os.exit(1)
 }
 
 cmd_verify_arch :: proc(ctx: ^core.VkCtx, a: core.Args) {
@@ -157,6 +168,7 @@ main :: proc() {
 	}
 	a, ok := parse_args()
 	if !ok {usage(); os.exit(1)}
+	core.freeweights_disabled = a.disable_freehands
 	ctx: core.VkCtx
 	core.vk_init(&ctx, a.device)
 	if a.gemm != "" do ctx.gemm_mode = a.gemm
@@ -176,8 +188,8 @@ main :: proc() {
 			case "qwen35":       models.cmd_qwen35_serve(&ctx, a)
 			case "lfm3":
 				if is_q4_0 do models.cmd_lfm3_serve(&ctx, a)
-				else do core.cmd_generic_serve(&ctx, a)
-			case: core.cmd_generic_serve(&ctx, a)
+				else do require_generic_or_exit(arch, " (lfm3 requires Q4_0 weights)")
+			case: require_generic_or_exit(arch, "")
 			}
 		}
 	case "kld":
@@ -192,8 +204,8 @@ main :: proc() {
 			case "qwen35":       models.cmd_qwen35_kld(&ctx, a)
 			case "lfm3":
 				if is_q4_0 do models.cmd_kld(&ctx, a)
-				else do core.cmd_generic_kld(&ctx, a)
-			case: core.cmd_generic_kld(&ctx, a)
+				else do require_generic_or_exit(arch, " (lfm3 requires Q4_0 weights)")
+			case: require_generic_or_exit(arch, "")
 			}
 		}
 	case "gen":
@@ -208,8 +220,8 @@ main :: proc() {
 			case "qwen35":       models.cmd_qwen35_gen(&ctx, a)
 			case "lfm3":
 				if is_q4_0 do models.cmd_gen(&ctx, a)
-				else do core.cmd_generic_gen(&ctx, a)
-			case: core.cmd_generic_gen(&ctx, a)
+				else do require_generic_or_exit(arch, " (lfm3 requires Q4_0 weights)")
+			case: require_generic_or_exit(arch, "")
 			}
 		}
 	case "fw-test":      core.cmd_fw_test(&ctx)

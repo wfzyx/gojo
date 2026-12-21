@@ -191,8 +191,15 @@ fw_try_load :: proc(fw: ^FreeWeights, path: string, arch: string, n_embd, n_laye
 	return true
 }
 
+// Set from --disable-freehands / --disable-freeweights to turn projection off for all backends.
+freeweights_disabled: bool
+
 // Always-on discovery & load for a model. Call before weight packing.
 freeweights_init :: proc(fw: ^FreeWeights, model_path: string, g: ^GGUF_File, arch: string, n_embd, n_layer: u32, explicit_path: string = "", scale_override: f32 = -1) {
+	if freeweights_disabled || os.get_env("GOJO_DISABLE_FREEHANDS", context.temp_allocator) == "1" || os.get_env("GOJO_DISABLE_FREEWEIGHTS", context.temp_allocator) == "1" {
+		fmt.eprintln("freeweights: disabled (--disable-freehands)")
+		return
+	}
 	fw.scale = 1.0
 	if scale_override >= 0 do fw.scale = scale_override
 	if env := os.get_env("GOJO_FW_SCALE", context.temp_allocator); env != "" {

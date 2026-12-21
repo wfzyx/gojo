@@ -25,7 +25,8 @@ Args :: struct {
 	chunk:          int,
 	cache_mib:      int,
 	threads:        int,
-	generic:        bool,   // force generic reference kernel driver
+	generic:        bool,   // force generic reference kernel driver (required when no specialized backend exists)
+	disable_freehands: bool, // disable orthogonal subspace projection (--disable-freehands / --disable-freeweights)
 	gpu_layers:     int,    // generic dense layer-split (-ngl / --gpu-layers, -1 = auto-fit VRAM)
 	draft_model:    string, // DFlash / DFlash 2 / DSpark draft GGUF (-md / --draft-model)
 	draft_p_min:    f32,    // DSpark confidence truncation threshold (default 0.5)
