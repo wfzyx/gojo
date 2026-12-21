@@ -707,25 +707,40 @@ cmd_spectest :: proc(ctx: ^VkCtx, a: Args) {
 	fmt.printfln("decode path agrees with verify path for the first %d/%d tokens", same, G)
 }
 
-// Greedy generation with the PHOTON sidecar: exactness vs plain decoding, and throughput.
+// Greedy generation with PHOTON sidecar (--sidecar), DSpark/DFlash (-md), or Adaptive (both): exactness vs plain + throughput.
 DEBUG_GAP := true
 cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	m: Model
 	m.spec = true
-	sc, ok := sidecar_open(a.sidecar)
-	if !ok do return
-	m.sc = sc
-	sc.use_lookup = os.get_env("GOJO_NOLOOKUP", context.temp_allocator) == ""
-	sc.adaptive = os.get_env("GOJO_NOADAPT", context.temp_allocator) == ""
+	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : 4096)
+	use_lookup := os.get_env("GOJO_NOLOOKUP", context.temp_allocator) == ""
+	if a.sidecar != "" {
+		sc, ok := sidecar_open(a.sidecar)
+		if !ok do return
+		m.sc = sc
+		sc.use_lookup = use_lookup
+		sc.adaptive = os.get_env("GOJO_NOADAPT", context.temp_allocator) == ""
+	}
+	bd: BlockDrafter
+	if a.draft_model != "" {
+		if !dflash_load(&bd, ctx, a.draft_model, n_ctx, a.draft_p_min) do return
+		m.bd = &bd
+	}
+	if m.sc == nil && m.bd == nil {
+		fmt.eprintln("specgen requires --sidecar <path.photon> and/or -md <draft.gguf>")
+		return
+	}
 	if os.get_env("GOJO_NOSPIN", context.temp_allocator) != "" do SPIN_WAIT = false
 	if g := os.get_env("GOJO_CYCLETS", context.temp_allocator); g != "" {CYCLE_TS = true; CYCLE_TS_C = u32(atoi(g))}
-	if !model_load(&m, ctx, a.model, u32(a.n_ctx > 0 ? a.n_ctx : 4096), u32(a.ubatch)) do return
+	if !model_load(&m, ctx, a.model, n_ctx, u32(a.ubatch)) do return
 	prompt: [dynamic]i32
 	for s in strings.split(a.tokens, ",") do append(&prompt, i32(atoi(s)))
 	G := a.n_gen
 	C := u32(a.chunk > 0 ? a.chunk : MMV_T - 1)
 	// plain greedy reference (single-token decode path)
 	model_reset(&m)
+	if m.bd != nil do dflash_reset(m.bd)
+	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	logits := model_prefill(&m, prompt[:], false)
 	ref: [dynamic]i32
 	gap: [dynamic]f32
@@ -741,10 +756,30 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 		if len(ref) < G do logits = model_decode(&m, b)
 	}
 	t_ref := time.duration_seconds(time.since(t0))
+
+	if m.bd != nil {
+		lfm3_dspark_generate(&m, prompt[:], 16, C, use_lookup) // warm-up
+		out, cyc, t_spec, st := lfm3_dspark_generate(&m, prompt[:], G, C, use_lookup)
+		same := 0
+		for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
+		if DEBUG_GAP && same < G {
+			mg: f32 = 1e30
+			for g in gap[:same] do mg = min(mg, g)
+			fmt.printfln("first mismatch at %d: plain %d vs spec %d, plain top1-top2 gap there %.4f (smallest gap before it %.4f)", same, ref[same], out[same], gap[same], mg)
+		}
+		tag := m.sc != nil ? "adaptive (DSpark+PHOTON)" : "dspark"
+		fmt.printfln("plain decode : %d tokens in %.3fs = %.1f t/s", G - 1, t_ref, f64(G - 1) / t_ref)
+		fmt.printfln("%-12s : %d tokens in %.3fs = %.1f t/s, %d cycles, %.2f tokens/cycle (draft %.2fms/cyc, verify %.2fms/cyc)",
+			tag, G - 1, t_spec, f64(G - 1) / t_spec, cyc, f64(G) / f64(cyc),
+			st.n_dspark > 0 ? st.draft_s * 1e3 / f64(st.n_dspark) : 0,
+			cyc > 0 ? st.verify_s * 1e3 / f64(cyc) : 0)
+		fmt.printfln("identical to plain greedy for the first %d/%d tokens (cycles: dspark %d [acc %d], photon %d [acc %d], lookup %d [acc %d], single %d)",
+			same, G, st.n_dspark, st.acc_dspark, st.n_photon, st.acc_photon, st.n_lookup, st.acc_lookup, st.n_single)
+		return
+	}
+
 	spec_generate(&m, prompt[:], 16, C) // warm-up
-	t1 := time.now()
 	out, cyc, t_spec := spec_generate(&m, prompt[:], G, C)
-	_ = t1
 	same := 0
 	for i in 0 ..< G do if out[i] == ref[i] do same += 1; else do break
 	if DEBUG_GAP && same < G {
@@ -756,11 +791,6 @@ cmd_specgen :: proc(ctx: ^VkCtx, a: Args) {
 	fmt.printfln("plain decode : %d tokens in %.3fs = %.1f t/s", G - 1, t_ref, f64(G - 1) / t_ref)
 	fmt.printfln("sidecar C=%d : %d tokens in %.3fs = %.1f t/s, %d cycles, %.2f tokens/cycle", C, G - 1, t_spec, f64(G - 1) / t_spec, cyc, f64(G) / f64(cyc))
 	fmt.printfln("identical to plain greedy for the first %d/%d tokens (cycles: %d drafted, %d prompt-lookup, %d single; tokens from accepted sidecar drafts %d, from lookup %d)", same, G, m.sc.n_draft, m.sc.n_lookup, m.sc.n_single, m.sc.acc_draft, m.sc.acc_lookup)
-	if DEBUG_GAP && same < G {
-		mg: f32 = 1e30
-		for g in gap[:same] do mg = min(mg, g)
-		fmt.printfln("first mismatch at %d: plain %d vs spec %d, plain top1-top2 gap there %.4f (smallest gap before it %.4f)", same, ref[same], out[same], gap[same], mg)
-	}
 }
 
 // Multi-depth drafter features for existing gendata records: per record f16 [3][L][2048] -> GOJO_OUT

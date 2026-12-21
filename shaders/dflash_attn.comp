@@ -23,6 +23,7 @@ layout(push_constant) uniform PC {
     uint  B;          // draft block size
     uint  kv_cap;     // context KV ring capacity
     float scale;      // 1 / sqrt(hd)
+    uint  s_start;    // first context KV position (0 for full attn, max(0, n_ctx_kv - swa_win) for SWA)
 };
 
 shared float s_red[4];
@@ -45,8 +46,8 @@ void main() {
     float acc[8];
     for (uint r = 0u; r < 8u; r++) acc[r] = 0.0;
 
-    // 1. Attend over conditioning context KV [0 .. n_ctx_kv - 1]
-    for (uint s = 0u; s < n_ctx_kv; s++) {
+    // 1. Attend over conditioning context KV [s_start .. n_ctx_kv - 1]
+    for (uint s = s_start; s < n_ctx_kv; s++) {
         uint slot = s % kv_cap;
         uint kbase = ck_off + slot * kv_row_stride + kvh * hd;
         float dot = 0.0;

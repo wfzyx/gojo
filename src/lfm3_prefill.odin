@@ -209,6 +209,21 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 				cmd_barrier(cb)
 			}
 		}
+		if m.bd != nil {
+			n_tap := u32(len(m.bd.target_layer_ids))
+			for tl, ti in m.bd.target_layer_ids do if tl == il {
+				regs := make([]vk.BufferCopy, n, context.temp_allocator)
+				for t in 0 ..< n {
+					regs[t] = vk.BufferCopy{
+						srcOffset = vk.DeviceSize(a.res[cur] + t * N_EMBD) * 4,
+						dstOffset = vk.DeviceSize(a.tap + (t * n_tap + u32(ti)) * N_EMBD) * 4,
+						size = N_EMBD * 4,
+					}
+				}
+				vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, n, raw_data(regs))
+				cmd_barrier(cb)
+			}
+		}
 		if !L.is_attn && m.verify && n <= MMV_T && !NO_MMV && FUSE_CONV {
 			// in_proj with the short conv in its epilogue (writes y f16 and per-token conv history directly)
 			W := L.in_proj
@@ -310,6 +325,10 @@ model_prefill :: proc(m: ^Model, toks: []i32, all_logits: bool) -> []f32 {
 		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
 		cmd_end(cb)
 		submit_wait(c, cb)
+		if m.bd != nil {
+			dflash_inject_from(m.bd, m.acts.buf, a.tap, n, m.pos)
+			vk_bind_buffers(c, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
+		}
 		m.pos += n
 		if all_logits && m.dump_hidden do append(&out, ..([^]f32)(m.io.mapped)[:int(n) * N_EMBD / 2])
 		else if all_logits do append(&out, ..([^]f32)(m.io.mapped)[:int(n) * N_VOCAB])

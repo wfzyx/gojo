@@ -25,7 +25,11 @@ GGML_Type :: enum u32 {
 	Q8_K = 15,
 	IQ4_NL = 20,
 	IQ4_XS = 23,
-	BF16 = 30,
+	I8     = 24,
+	I16    = 25,
+	I32    = 26,
+	I64    = 27,
+	BF16   = 30,
 }
 
 ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
@@ -43,6 +47,10 @@ ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
 	case .Q6_K: return 256, 210
 	case .IQ4_NL: return 32, 18
 	case .IQ4_XS: return 256, 136
+	case .I8:     return 1, 1
+	case .I16:    return 1, 2
+	case .I32:    return 1, 4
+	case .I64:    return 1, 8
 	}
 	fmt.panicf("unsupported ggml type %v", t)
 }

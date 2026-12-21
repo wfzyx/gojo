@@ -1,22 +1,24 @@
 #version 460
 // Auxiliary kernels for DFlash 2 (in-block 2-tap depthwise conv) and DSpark (low-rank Markov head + confidence head).
 #include "common.glsl"
+layout(binding = 4, std430) buffer IOU32 { uint io_u[]; };
 
 layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
-    uint  op;      // 0 = in-block 2-tap conv (DFlash 2), 1 = DSpark Markov bias add, 2 = DSpark confidence head
+    uint  op;      // 0 = in-block 2-tap conv, 1 = Markov bias, 2 = conf dot, 3 = argmax+d2t -> io & prev, 4 = conf bias+sigmoid -> io
     uint  x_off;   // f32 offset in act[]
-    uint  y_off;   // f32 offset in act[]
-    uint  w_off;   // f32 offset in w_f32[] (conv w [2, D] or markov_w2 [V, rank] or conf_proj [D])
-    uint  w2_off;  // f32 offset in w_f32[] (markov_w1 [V, rank] or conf_bias [1], 0xFFFFFFFF = none)
-    uint  D;       // hidden dim (op=0,2) or vocab size V (op=1)
-    uint  B;       // block size (op=0,2) or markov rank R (op=1)
+    uint  y_off;   // f32 offset in act[] (or u32 offset of prev_tok in act_u32[] for op=3)
+    uint  w_off;   // f32/u32 offset in w_f32[]/w_u32[] (conv w, markov_w2, conf_proj, or d2t u32 table for op=3)
+    uint  w2_off;  // f32 offset in w_f32[] (markov_w1 or conf_bias [1], 0xFFFFFFFF = none)
+    uint  D;       // hidden dim (op=0,2) or vocab size V (op=1,3)
+    uint  B;       // block size (op=0,2) or markov rank R (op=1) or io slot index (op=3,4)
     uint  aux;     // prev_tok id (op=1)
     float scale;   // multiplier (default 1.0)
 };
 
 shared float s_red[16];
+shared uint  s_idx[16];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -70,6 +72,52 @@ void main() {
             for (uint s = 0u; s < n_sg; s++) tot += s_red[s];
             if (w2_off != 0xFFFFFFFFu) tot += w_f32[w2_off];
             act[y_off + b] = sigmoid_f(tot);
+        }
+        return;
+    }
+
+    if (op == 3u) {
+        // Argmax over act[x_off .. x_off + D - 1], optional d2t mapping via w_u32[w_off + id] (if w_off != 0xFFFFFFFF).
+        // Writes mapped target token ID to io_u32[B] and act_u32[y_off].
+        // Dispatch: (1, 1, 1), local_size_x = 256.
+        uint n_sg = 256u / gl_SubgroupSize;
+        float best_v = -1e30;
+        uint  best_i = 0u;
+        for (uint i = tid; i < D; i += 256u) {
+            float v = act[x_off + i];
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+        float sg_max = subgroupMax(best_v);
+        uint  sg_i = (best_v == sg_max) ? best_i : 0xFFFFFFFFu;
+        uint  win_i = subgroupMin(sg_i);
+        if (subgroupElect()) {
+            s_red[gl_SubgroupID] = sg_max;
+            s_idx[gl_SubgroupID] = win_i;
+        }
+        barrier();
+        if (tid == 0u) {
+            float gv = s_red[0];
+            uint  gi = s_idx[0];
+            for (uint s = 1u; s < n_sg; s++) {
+                if (s_red[s] > gv || (s_red[s] == gv && s_idx[s] < gi)) {
+                    gv = s_red[s];
+                    gi = s_idx[s];
+                }
+            }
+            uint tgt = (w_off != 0xFFFFFFFFu) ? w_u32[w_off + gi] : gi;
+            io_u[B] = tgt;
+            if (y_off != 0xFFFFFFFFu) act_u[y_off] = tgt;
+        }
+        return;
+    }
+
+    if (op == 4u) {
+        // Confidence scalar post-op: io[B] = sigmoid(act[x_off] + (w2_off != 0xFFFFFFFF ? w_f32[w2_off] : 0.0))
+        // Dispatch: (1, 1, 1)
+        if (tid == 0u) {
+            float v = act[x_off];
+            if (w2_off != 0xFFFFFFFFu) v += w_f32[w2_off];
+            io_f[B] = sigmoid_f(v);
         }
         return;
     }

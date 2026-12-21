@@ -14,8 +14,9 @@ import "core:strings"
 import "core:time"
 import vk "vendor:vulkan"
 
-SPV_DFLASH_ATTN :: #load("../build/shaders/dflash_attn.spv")
-SPV_DFLASH_OPS  :: #load("../build/shaders/dflash_ops.spv")
+SPV_DFLASH_ATTN  :: #load("../build/shaders/dflash_attn.spv")
+SPV_DFLASH_OPS   :: #load("../build/shaders/dflash_ops.spv")
+SPV_DFLASH_Q8_MM :: #load("../build/shaders/dflash_q8_mm.spv")
 
 // ---------------------------------------------------------------- Context N-gram Lookup
 
@@ -57,48 +58,65 @@ Draft_Variant :: enum {
 	DSpark,
 }
 
+DraftMat :: struct {
+	gm:     GenMat,
+	is_q8:  bool,
+	qs_off: u32, // uvec4 units
+	d_off:  u32, // f16 units
+}
+
 BlockDraftLayer :: struct {
+	is_swa:              bool,
 	attn_norm, ffn_norm: u32,
-	wq, wk, wv, wo:      GenMat,
+	wq, wk, wv, wo:      DraftMat,
 	q_norm, k_norm:      u32,
 	conv1, conv2:        u32, // DFlash 2 optional 2-tap in-block conv [2, n_embd] (0xFFFFFFFF = none)
-	ffn_gate, ffn_up, ffn_down: GenMat,
+	ffn_gate, ffn_up, ffn_down: DraftMat,
 	ck_off, cv_off:      u32, // context KV cache offsets in kvbuf (f16)
 }
 
 BlockDrafter :: struct {
-	ctx:              ^VkCtx,
-	variant:          Draft_Variant,
-	n_embd:           u32,
-	n_layer:          u32,
-	n_head:           u32,
-	n_kv:             u32,
-	hd:               u32,
-	n_ff:             u32,
-	block_size:       u32,
-	mask_token_id:    i32,
-	markov_rank:      u32,
-	eps:              f32,
-	rope_base:        f32,
-	p_min:            f32, // DSpark confidence truncation threshold (default 0.5)
-	target_layer_ids: [dynamic]int,
-	fc:               GenMat, // projects concatenated target hidden states -> n_embd
-	hidden_norm:      u32,    // 0xFFFFFFFF if none
-	output_norm:      u32,
-	markov_w1:        u32,    // DSpark low-rank Markov embed [V, rank] (0xFFFFFFFF = none)
-	markov_w2:        u32,    // DSpark low-rank Markov head  [V, rank] (0xFFFFFFFF = none)
-	conf_proj:        u32,    // DSpark confidence head [D] (0xFFFFFFFF = none)
-	conf_bias:        u32,    // DSpark confidence bias [1] (0xFFFFFFFF = none)
-	layers:           []BlockDraftLayer,
-	gguf:             GGUF_File,
+	ctx:                ^VkCtx,
+	variant:            Draft_Variant,
+	n_embd:             u32,
+	n_layer:            u32,
+	n_head:             u32,
+	n_kv:               u32,
+	hd:                 u32,
+	n_ff:               u32,
+	n_vocab_draft:      u32,
+	block_size:         u32,
+	swa_win:            u32,
+	mask_token_id:      i32,
+	sample_from_anchor: bool,
+	markov_rank:        u32,
+	has_markov:         bool,
+	has_conf:           bool,
+	eps:                f32,
+	rope_base:          f32,
+	p_min:              f32, // DSpark confidence truncation threshold (default 0.5)
+	target_layer_ids:   [dynamic]int,
+	fc:                 DraftMat, // projects concatenated target hidden states -> n_embd
+	hidden_norm:        u32,      // 0xFFFFFFFF if none
+	output_norm:        u32,
+	lm_head:            DraftMat, // draft LM head [n_embd, n_vocab_draft]
+	d2t_off:            u32,      // u32 table in w_u32[] mapping draft_id -> target_id (0xFFFFFFFF = identity)
+	markov_w1:          DraftMat, // DSpark low-rank Markov embed [rank, n_vocab]
+	markov_w2:          DraftMat, // DSpark low-rank Markov head  [rank, n_vocab_draft]
+	conf_proj:          DraftMat, // DSpark confidence head [D + rank, 1]
+	conf_bias:          u32,      // DSpark confidence bias [1] (0xFFFFFFFF = none)
+	layers:             []BlockDraftLayer,
+	gguf:               GGUF_File,
 	weights, acts, kvbuf, params, io: Buffer,
-	p_mv, p_gops:     Pipeline,
-	p_attn, p_ops:    Pipeline,
-	work_cb:          vk.CommandBuffer,
-	ctx_pos:          u32,
-	kv_cap:           u32,
+	p_mv, p_gops:       Pipeline,
+	p_attn, p_ops:      Pipeline,
+	p_q8mm:             [9]Pipeline,
+	work_cb:            vk.CommandBuffer,
+	ctx_pos:            u32,
+	kv_cap:             u32,
 	// activation offsets (f32)
-	a_tap, a_ctx, a_x, a_xn, a_q, a_bk, a_bv, a_mid, a_op, a_fg, a_fu, a_fh, a_conf: u32,
+	a_tap, a_ctx, a_x, a_xn, a_q, a_bk, a_bv, a_mid, a_op, a_fg, a_fu, a_fh: u32,
+	a_logits, a_markov, a_cfeat, a_conf, a_prev: u32,
 }
 
 @(private = "file")
@@ -137,8 +155,37 @@ bd_f_opt :: proc(g: ^GGUF_File, keys: []string, def: f64) -> f64 {
 }
 
 @(private = "file")
-bd_pk_raw :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> GenMat {
-	gm := GenMat{type = t.type, K = u32(t.dims[0]), N = u32(t.dims[1]), bias_off = 0xFFFFFFFF}
+bd_pk_mat :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> DraftMat {
+	N := int(t.dims[1] > 0 ? t.dims[1] : 1)
+	K := int(t.dims[0])
+	if t.type == .Q8_0 && K % 32 == 0 {
+		nb := K / 32
+		qs_o := pk_alloc(p, N * nb * 32)
+		d_o := pk_alloc(p, N * nb * 2)
+		if !dry {
+			CH :: 2048
+			for r0 := 0; r0 < N; r0 += CH {
+				nr := min(CH, N - r0)
+				uploader_reserve(p.ctx, &p.up, p.dst, nr * nb * 34 + 64)
+				qs := uploader_alloc(p.ctx, &p.up, p.dst, qs_o + r0 * nb * 32, nr * nb * 32)
+				ds := uploader_alloc(p.ctx, &p.up, p.dst, d_o + r0 * nb * 2, nr * nb * 2)
+				for r in 0 ..< nr {
+					for b in 0 ..< nb {
+						src := t.data[((r0 + r) * nb + b) * 34:]
+						copy(ds[(r * nb + b) * 2:][:2], src[0:2])
+						copy(qs[(r * nb + b) * 32:][:32], src[2:34])
+					}
+				}
+			}
+		}
+		return DraftMat{
+			gm = GenMat{type = t.type, K = u32(K), N = u32(N), bias_off = 0xFFFFFFFF},
+			is_q8 = true,
+			qs_off = u32(qs_o / 16),
+			d_off = u32(d_o / 2),
+		}
+	}
+	gm := GenMat{type = t.type, K = u32(K), N = u32(N), bias_off = 0xFFFFFFFF}
 	off := pk_alloc(p, len(t.data))
 	gm.byte_off = u64(off)
 	if !dry {
@@ -148,7 +195,23 @@ bd_pk_raw :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> GenMat {
 			copy(dst, t.data[o:][:n])
 		}
 	}
-	return gm
+	return DraftMat{gm = gm}
+}
+
+@(private = "file")
+bd_pk_u32_table :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> u32 {
+	n := int(t.dims[0])
+	off := pk_alloc(p, n * 4)
+	if dry do return u32(off / 4)
+	dst := slice.reinterpret([]u32, uploader_alloc(p.ctx, &p.up, p.dst, off, n * 4))
+	if len(t.data) == n * 8 {
+		src := slice.reinterpret([]i64, t.data)
+		for i in 0 ..< n do dst[i] = u32(src[i])
+	} else {
+		src := slice.reinterpret([]i32, t.data)
+		for i in 0 ..< n do dst[i] = u32(src[i])
+	}
+	return u32(off / 4)
 }
 
 @(private = "file")
@@ -175,9 +238,9 @@ bd_pk_f32 :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> u32 {
 bd_pack_weights :: proc(bd: ^BlockDrafter, p: ^Packer, dry: bool) {
 	g := &bd.gguf
 	if t := bd_opt_t(g, {"fc.weight", "dflash_fc.weight", "dflash.fc.weight"}); t != nil {
-		bd.fc = bd_pk_raw(p, t, dry)
+		bd.fc = bd_pk_mat(p, t, dry)
 	}
-	if t := bd_opt_t(g, {"hidden_norm.weight", "dflash_hidden_norm.weight", "dflash.hidden_norm.weight"}); t != nil {
+	if t := bd_opt_t(g, {"enc.output_norm.weight", "hidden_norm.weight", "dflash_hidden_norm.weight", "dflash.hidden_norm.weight"}); t != nil {
 		bd.hidden_norm = bd_pk_f32(p, t, dry)
 	} else {
 		bd.hidden_norm = 0xFFFFFFFF
@@ -187,20 +250,26 @@ bd_pack_weights :: proc(bd: ^BlockDrafter, p: ^Packer, dry: bool) {
 	} else {
 		bd.output_norm = 0xFFFFFFFF
 	}
-	if t := bd_opt_t(g, {"markov_w1", "markov_w1.weight", "markov_head.markov_w1.weight"}); t != nil {
-		bd.markov_w1 = bd_pk_f32(p, t, dry)
-	} else {
-		bd.markov_w1 = 0xFFFFFFFF
+	if t := bd_opt_t(g, {"output.weight", "lm_head.weight"}); t != nil {
+		bd.lm_head = bd_pk_mat(p, t, dry)
+		bd.n_vocab_draft = bd.lm_head.gm.N
 	}
-	if t := bd_opt_t(g, {"markov_w2", "markov_w2.weight", "markov_head.markov_w2.weight"}); t != nil {
-		bd.markov_w2 = bd_pk_f32(p, t, dry)
+	if t := bd_opt_t(g, {"d2t"}); t != nil {
+		bd.d2t_off = bd_pk_u32_table(p, t, dry)
 	} else {
-		bd.markov_w2 = 0xFFFFFFFF
+		bd.d2t_off = 0xFFFFFFFF
 	}
-	if t := bd_opt_t(g, {"conf_proj", "conf_proj.weight", "confidence_head.proj.weight"}); t != nil {
-		bd.conf_proj = bd_pk_f32(p, t, dry)
-	} else {
-		bd.conf_proj = 0xFFFFFFFF
+	if t := bd_opt_t(g, {"markov_w1.weight", "markov_w1", "markov_head.markov_w1.weight"}); t != nil {
+		bd.markov_w1 = bd_pk_mat(p, t, dry)
+		bd.markov_rank = bd.markov_w1.gm.K
+		bd.has_markov = true
+	}
+	if t := bd_opt_t(g, {"markov_w2.weight", "markov_w2", "markov_head.markov_w2.weight"}); t != nil {
+		bd.markov_w2 = bd_pk_mat(p, t, dry)
+	}
+	if t := bd_opt_t(g, {"conf_proj.weight", "conf_proj", "confidence_head.proj.weight"}); t != nil {
+		bd.conf_proj = bd_pk_mat(p, t, dry)
+		bd.has_conf = true
 	}
 	if t := bd_opt_t(g, {"conf_proj.bias", "confidence_head.proj.bias"}); t != nil {
 		bd.conf_bias = bd_pk_f32(p, t, dry)
@@ -213,10 +282,10 @@ bd_pack_weights :: proc(bd: ^BlockDrafter, p: ^Packer, dry: bool) {
 		tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
 		L.attn_norm = bd_pk_f32(p, gguf_tensor(g, tn(il, "attn_norm.weight")), dry)
 		L.ffn_norm = bd_pk_f32(p, gguf_tensor(g, tn(il, "ffn_norm.weight")), dry)
-		L.wq = bd_pk_raw(p, gguf_tensor(g, tn(il, "attn_q.weight")), dry)
-		L.wk = bd_pk_raw(p, gguf_tensor(g, tn(il, "attn_k.weight")), dry)
-		L.wv = bd_pk_raw(p, gguf_tensor(g, tn(il, "attn_v.weight")), dry)
-		L.wo = bd_pk_raw(p, gguf_tensor(g, tn(il, "attn_output.weight")), dry)
+		L.wq = bd_pk_mat(p, gguf_tensor(g, tn(il, "attn_q.weight")), dry)
+		L.wk = bd_pk_mat(p, gguf_tensor(g, tn(il, "attn_k.weight")), dry)
+		L.wv = bd_pk_mat(p, gguf_tensor(g, tn(il, "attn_v.weight")), dry)
+		L.wo = bd_pk_mat(p, gguf_tensor(g, tn(il, "attn_output.weight")), dry)
 		L.q_norm = 0xFFFFFFFF
 		L.k_norm = 0xFFFFFFFF
 		if t := bd_opt_t(g, {tn(il, "attn_q_norm.weight")}); t != nil do L.q_norm = bd_pk_f32(p, t, dry)
@@ -225,9 +294,9 @@ bd_pack_weights :: proc(bd: ^BlockDrafter, p: ^Packer, dry: bool) {
 		L.conv2 = 0xFFFFFFFF
 		if t := bd_opt_t(g, {tn(il, "conv1.weight"), tn(il, "in_block_conv1.weight")}); t != nil do L.conv1 = bd_pk_f32(p, t, dry)
 		if t := bd_opt_t(g, {tn(il, "conv2.weight"), tn(il, "in_block_conv2.weight")}); t != nil do L.conv2 = bd_pk_f32(p, t, dry)
-		L.ffn_gate = bd_pk_raw(p, gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
-		L.ffn_up = bd_pk_raw(p, gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
-		L.ffn_down = bd_pk_raw(p, gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
+		L.ffn_gate = bd_pk_mat(p, gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
+		L.ffn_up = bd_pk_mat(p, gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
+		L.ffn_down = bd_pk_mat(p, gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
 		if !dry do uploader_flush(bd.ctx, &p.up)
 	}
 }
@@ -252,14 +321,19 @@ dflash_load :: proc(bd: ^BlockDrafter, ctx: ^VkCtx, path: string, n_ctx: u32, p_
 	bd.hd = u32(bd_u_opt(g, {ak(arch, "attention.key_length")}, u64(bd.n_embd / bd.n_head)))
 	bd.n_ff = u32(bd_u_opt(g, {ak(arch, "feed_forward_length")}, u64(bd.n_embd * 3)))
 	bd.block_size = u32(bd_u_opt(g, {ak(arch, "block_size"), "dflash.block_size", "dspark.block_size"}, 8))
-	bd.mask_token_id = i32(bd_u_opt(g, {ak(arch, "mask_token_id"), "dflash.mask_token_id", "dspark.noise_token_id"}, 0))
+	bd.swa_win = u32(bd_u_opt(g, {ak(arch, "attention.sliding_window"), "dflash.attention.sliding_window"}, 0))
+	bd.mask_token_id = i32(bd_u_opt(g, {"tokenizer.ggml.mask_token_id", ak(arch, "mask_token_id"), "dflash.mask_token_id", "dspark.noise_token_id"}, 0))
+	bd.sample_from_anchor = true
+	if v, has := g.kv["dflash.sample_from_anchor"]; has {
+		if b, is_b := v.(bool); is_b do bd.sample_from_anchor = b
+	}
 	bd.markov_rank = u32(bd_u_opt(g, {"dspark.markov_rank", ak(arch, "markov_rank")}, 256))
 	bd.eps = f32(bd_f_opt(g, {ak(arch, "attention.layer_norm_rms_epsilon")}, 1e-6))
 	bd.rope_base = f32(bd_f_opt(g, {ak(arch, "rope.freq_base")}, 1000000.0))
 	bd.p_min = p_min
 	bd.kv_cap = n_ctx
 
-	for k in ([]string{ak(arch, "target_layer_ids"), "dflash.target_layer_ids", "dspark.target_layer_ids"}) {
+	for k in ([]string{ak(arch, "target_layers"), "dflash.target_layers", ak(arch, "target_layer_ids"), "dflash.target_layer_ids", "dspark.target_layer_ids"}) {
 		if v, has := g.kv[k]; has {
 			if arr, is_arr := v.([]GGUF_Value); is_arr {
 				for x in arr do append(&bd.target_layer_ids, int(gv_int(x)))
@@ -278,6 +352,13 @@ dflash_load :: proc(bd: ^BlockDrafter, ctx: ^VkCtx, path: string, n_ctx: u32, p_
 	}
 
 	bd.layers = make([]BlockDraftLayer, bd.n_layer)
+	if v, has := g.kv[ak(arch, "attention.sliding_window_pattern")]; has {
+		if arr, is_arr := v.([]GGUF_Value); is_arr {
+			for il in 0 ..< min(int(bd.n_layer), len(arr)) {
+				if b, is_b := arr[il].(bool); is_b do bd.layers[il].is_swa = b
+			}
+		}
+	}
 	p := Packer{ctx = ctx, dst = &bd.weights}
 	bd_pack_weights(bd, &p, true)
 	wsize := align_up(p.off, 256)
@@ -297,13 +378,13 @@ dflash_load :: proc(bd: ^BlockDrafter, ctx: ^VkCtx, path: string, n_ctx: u32, p_
 	}
 	bd.kvbuf = buffer_create(ctx, max(int(kvo) * 2, 256), .Device)
 
-	// Activation plan for block size B
-	B := bd.block_size
+	// Activation plan for block size B (and inject micro-batch up to B)
+	B := max(bd.block_size, 8)
 	o: u32 = 0
 	A :: proc(o: ^u32, n: u32) -> u32 {r := o^; o^ += (n + 63) &~ 63; return r}
 	n_tap := max(u32(len(bd.target_layer_ids)), 1)
-	bd.a_tap = A(&o, n_tap * bd.n_embd)
-	bd.a_ctx = A(&o, bd.n_embd)
+	bd.a_tap = A(&o, B * n_tap * bd.n_embd)
+	bd.a_ctx = A(&o, B * bd.n_embd)
 	bd.a_x = A(&o, B * bd.n_embd)
 	bd.a_xn = A(&o, B * bd.n_embd)
 	bd.a_q = A(&o, B * bd.n_head * bd.hd)
@@ -314,21 +395,225 @@ dflash_load :: proc(bd: ^BlockDrafter, ctx: ^VkCtx, path: string, n_ctx: u32, p_
 	bd.a_fg = A(&o, B * bd.n_ff)
 	bd.a_fu = A(&o, B * bd.n_ff)
 	bd.a_fh = A(&o, B * bd.n_ff)
+	bd.a_logits = A(&o, B * max(bd.n_vocab_draft, 1))
+	bd.a_markov = A(&o, max(bd.markov_rank, 64))
+	bd.a_cfeat = A(&o, bd.n_embd + max(bd.markov_rank, 64))
 	bd.a_conf = A(&o, B)
+	bd.a_prev = A(&o, 64)
 	bd.acts = buffer_create(ctx, int(o) * 4, .Device)
 	bd.params = buffer_create(ctx, 256, .Device_Host)
-	bd.io = buffer_create(ctx, int(B * bd.n_embd) * 4, .Host)
+	bd.io = buffer_create(ctx, align_up(int(B * 2) * 4, 256), .Host)
 
 	bd.p_mv = pipeline_create(ctx, "generic_mv", SPV_GEN_MV)
 	bd.p_gops = pipeline_create(ctx, "generic_ops", SPV_GEN_OPS)
 	bd.p_attn = pipeline_create(ctx, "dflash_attn", SPV_DFLASH_ATTN)
 	bd.p_ops = pipeline_create(ctx, "dflash_ops", SPV_DFLASH_OPS)
+	for m in u32(1) ..= 8 {
+		bd.p_q8mm[m] = pipeline_create(ctx, "dflash_q8_mm", SPV_DFLASH_Q8_MM, {m})
+	}
 	bd.work_cb = cmd_alloc(ctx)
 
-	fmt.eprintfln("drafter [%v]: %dL d=%d h=%d/%d B=%d taps=%v | %.1f MiB loaded in %.2fs",
-		bd.variant, bd.n_layer, bd.n_embd, bd.n_head, bd.n_kv, bd.block_size, bd.target_layer_ids,
-		f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
+	fmt.eprintfln("drafter [%v]: %dL d=%d h=%d/%d B=%d V=%d mask=%d swa=%d taps=%v | %.1f MiB loaded in %.2fs",
+		bd.variant, bd.n_layer, bd.n_embd, bd.n_head, bd.n_kv, bd.block_size, bd.n_vocab_draft, bd.mask_token_id,
+		bd.swa_win, bd.target_layer_ids, f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
 	return true
+}
+
+@(private = "file")
+bd_mm :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, W: DraftMat, M, x_off, y_off: u32, mode: u32 = 0) {
+	if W.is_q8 && M >= 1 && M <= 8 {
+		pc := [11]u32{W.qs_off, W.d_off, W.gm.N, W.gm.K, M, x_off, y_off, 0, 0, mode, 0}
+		cmd_dispatch(cb, bd.ctx, bd.p_q8mm[M], (W.gm.N + 3) / 4, 1, 1, pc[:])
+	} else {
+		pc := [12]u32{u32(W.gm.byte_off), u32(W.gm.byte_off >> 32), u32(W.gm.type), W.gm.N, W.gm.K, x_off, y_off, mode == 1 ? 2 : 0, 0, 0, f32w(1.0), W.gm.bias_off}
+		cmd_dispatch(cb, bd.ctx, bd.p_mv, W.gm.N, M, 1, pc[:])
+	}
+	cmd_barrier(cb)
+}
+
+@(private = "file")
+bd_gops :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, gx, gy, gz: u32, op, a, b, c, w, w2, p0, p1, p2, p3: u32, f0: f32 = 0, f1: f32 = 0) {
+	pc := [12]u32{op, a, b, c, w, w2, p0, p1, p2, p3, f32w(f0), f32w(f1)}
+	cmd_dispatch(cb, bd.ctx, bd.p_gops, gx, gy, gz, pc[:])
+	cmd_barrier(cb)
+}
+
+dflash_reset :: proc(bd: ^BlockDrafter) {
+	vk_bind_buffers(bd.ctx, {&bd.weights, &bd.acts, &bd.kvbuf, &bd.params, &bd.io})
+	cb := bd.work_cb
+	cmd_begin(bd.ctx, cb, true)
+	vk.CmdFillBuffer(cb, bd.kvbuf.buf, 0, vk.DeviceSize(vk.WHOLE_SIZE), 0)
+	cmd_end(cb)
+	submit_wait(bd.ctx, cb)
+	bd.ctx_pos = 0
+}
+
+// Record KV injection for `m_tok` (1..8) tokens whose concatenated target features are in `bd.acts[bd.a_tap]`
+// starting at `inj_pos`. Assumes `bd` buffers are bound.
+dflash_record_inject :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, m_tok: u32, inj_pos: u32) {
+	pos_val := inj_pos
+	vk.CmdUpdateBuffer(cb, bd.params.buf, 0, 4, &pos_val)
+	cmd_barrier(cb)
+	// 1. fc: [m_tok, n_tap * n_embd] -> a_ctx [m_tok, n_embd]
+	bd_mm(bd, cb, bd.fc, m_tok, bd.a_tap, bd.a_ctx)
+	// 2. hidden_norm (enc.output_norm) in-place on a_ctx
+	if bd.hidden_norm != 0xFFFFFFFF {
+		bd_gops(bd, cb, 1, m_tok, 1, 0, bd.a_ctx, 0, bd.a_ctx, bd.hidden_norm, 0xFFFFFFFF, bd.n_embd, bd.n_embd, 0, 0, bd.eps)
+	}
+	// 3. Project context K/V per layer, apply k_norm + NeoX RoPE, store to kvbuf
+	for &L in bd.layers {
+		bd_mm(bd, cb, L.wk, m_tok, bd.a_ctx, bd.a_bk)
+		bd_mm(bd, cb, L.wv, m_tok, bd.a_ctx, bd.a_bv)
+		bd_gops(bd, cb, bd.n_kv, m_tok, 1, 4, bd.a_bk, 0, 0, L.k_norm, 0xFFFFFFFF, bd.n_kv, 0, bd.hd, 1, bd.rope_base, bd.eps)
+		bd_gops(bd, cb, (bd.n_kv * bd.hd + 255) / 256, m_tok, 1, 5, bd.a_bk, bd.a_bv, L.ck_off, L.cv_off, 0, bd.n_kv * bd.hd, 0, bd.kv_cap, 0)
+	}
+	bd.ctx_pos = inj_pos + m_tok
+}
+
+// Inject `n_tok` concatenated target features from `src_buf` at f32 offset `src_f32_off` (chunked by <= 8).
+dflash_inject_from :: proc(bd: ^BlockDrafter, src_buf: vk.Buffer, src_f32_off: u32, n_tok: u32, pos0: u32) {
+	n_tap := u32(len(bd.target_layer_ids))
+	row_f32 := n_tap * bd.n_embd
+	vk_bind_buffers(bd.ctx, {&bd.weights, &bd.acts, &bd.kvbuf, &bd.params, &bd.io})
+	for s := u32(0); s < n_tok; s += 8 {
+		m_tok := min(u32(8), n_tok - s)
+		cb := bd.work_cb
+		cmd_begin(bd.ctx, cb, true)
+		reg := vk.BufferCopy{
+			srcOffset = vk.DeviceSize(src_f32_off + s * row_f32) * 4,
+			dstOffset = vk.DeviceSize(bd.a_tap) * 4,
+			size = vk.DeviceSize(m_tok * row_f32) * 4,
+		}
+		vk.CmdCopyBuffer(cb, src_buf, bd.acts.buf, 1, &reg)
+		cmd_barrier(cb)
+		dflash_record_inject(bd, cb, m_tok, pos0 + s)
+		cmd_end(cb)
+		submit_wait(bd.ctx, cb)
+	}
+}
+
+// Combined optional KV inject (n_inj <= 8) + full DSpark/DFlash block draft (B tokens) in ONE submit.
+// Expects:
+//   - if n_inj > 0: `tap_buf[tap_f32_off ..]` holds n_inj concatenated target features [n_inj, n_tap * n_embd] f32
+//   - `emb_buf[emb_f32_off ..]` holds B target embeddings [B, n_embd] f32 for [anchor_tok, mask, mask, ...]
+// Returns drafted target token IDs in `out_toks[0..B-1]` and confidences in `out_conf[0..B-1]`.
+dflash_draft_step :: proc(
+	bd: ^BlockDrafter,
+	anchor_tok: i32,
+	pos: u32,
+	tap_buf: vk.Buffer, tap_f32_off: u32, n_inj: u32, inj_pos: u32,
+	emb_buf: vk.Buffer, emb_f32_off: u32,
+	out_toks: []i32, out_conf: []f32,
+) {
+	B := bd.block_size
+	n_tap := u32(len(bd.target_layer_ids))
+	vk_bind_buffers(bd.ctx, {&bd.weights, &bd.acts, &bd.kvbuf, &bd.params, &bd.io})
+	cb := bd.work_cb
+	cmd_begin(bd.ctx, cb, true)
+
+	if n_inj > 0 {
+		reg := vk.BufferCopy{
+			srcOffset = vk.DeviceSize(tap_f32_off) * 4,
+			dstOffset = vk.DeviceSize(bd.a_tap) * 4,
+			size = vk.DeviceSize(n_inj * n_tap * bd.n_embd) * 4,
+		}
+		vk.CmdCopyBuffer(cb, tap_buf, bd.acts.buf, 1, &reg)
+		cmd_barrier(cb)
+		dflash_record_inject(bd, cb, n_inj, inj_pos)
+	}
+
+	// Copy block embeddings [B, n_embd] -> bd.a_x
+	ereg := vk.BufferCopy{
+		srcOffset = vk.DeviceSize(emb_f32_off) * 4,
+		dstOffset = vk.DeviceSize(bd.a_x) * 4,
+		size = vk.DeviceSize(B * bd.n_embd) * 4,
+	}
+	vk.CmdCopyBuffer(cb, emb_buf, bd.acts.buf, 1, &ereg)
+	pos_val := pos
+	vk.CmdUpdateBuffer(cb, bd.params.buf, 0, 4, &pos_val)
+	cmd_barrier(cb)
+
+	scale := f32(1.0 / math.sqrt(f64(bd.hd)))
+	for &L in bd.layers {
+		// 1. attn_norm
+		bd_gops(bd, cb, 1, B, 1, 0, bd.a_x, 0, bd.a_xn, L.attn_norm, 0xFFFFFFFF, bd.n_embd, bd.n_embd, 0, 0, bd.eps)
+		// 2. Q, K, V projections
+		bd_mm(bd, cb, L.wq, B, bd.a_xn, bd.a_q)
+		bd_mm(bd, cb, L.wk, B, bd.a_xn, bd.a_bk)
+		bd_mm(bd, cb, L.wv, B, bd.a_xn, bd.a_bv)
+		// 3. Q/K RMSNorm + NeoX RoPE
+		bd_gops(bd, cb, bd.n_head, B, 1, 4, bd.a_q, 0, 0, L.q_norm, 0xFFFFFFFF, bd.n_head, 0, bd.hd, 1, bd.rope_base, bd.eps)
+		bd_gops(bd, cb, bd.n_kv, B, 1, 4, bd.a_bk, 0, 0, L.k_norm, 0xFFFFFFFF, bd.n_kv, 0, bd.hd, 1, bd.rope_base, bd.eps)
+		// 4. Non-causal cross+self block attention
+		s_start: u32 = (L.is_swa && bd.swa_win > 0 && bd.ctx_pos > bd.swa_win) ? (bd.ctx_pos - bd.swa_win) : 0
+		pa := [14]u32{bd.a_q, bd.a_bk, bd.a_bv, L.ck_off, L.cv_off, bd.a_mid, bd.n_head, bd.n_kv, bd.hd, bd.ctx_pos, B, bd.kv_cap, f32w(scale), s_start}
+		cmd_dispatch(cb, bd.ctx, bd.p_attn, bd.n_head, B, 1, pa[:])
+		cmd_barrier(cb)
+		// 5. O proj + residual add
+		bd_mm(bd, cb, L.wo, B, bd.a_mid, bd.a_op)
+		bd_gops(bd, cb, (B * bd.n_embd + 255) / 256, 1, 1, 1, bd.a_x, bd.a_op, bd.a_x, 0, 0, B * bd.n_embd, 0, 0, 0, 1.0)
+		// 6. FFN norm + SwiGLU FFN + residual add
+		bd_gops(bd, cb, 1, B, 1, 0, bd.a_x, 0, bd.a_xn, L.ffn_norm, 0xFFFFFFFF, bd.n_embd, bd.n_embd, 0, 0, bd.eps)
+		bd_mm(bd, cb, L.ffn_gate, B, bd.a_xn, bd.a_fg)
+		bd_mm(bd, cb, L.ffn_up, B, bd.a_xn, bd.a_fu)
+		bd_gops(bd, cb, (bd.n_ff + 255) / 256, B, 1, 2, bd.a_fg, bd.a_fu, bd.a_fh, 0, 0, bd.n_ff, 0, 0, 0)
+		bd_mm(bd, cb, L.ffn_down, B, bd.a_fh, bd.a_op)
+		bd_gops(bd, cb, (B * bd.n_embd + 255) / 256, 1, 1, 1, bd.a_x, bd.a_op, bd.a_x, 0, 0, B * bd.n_embd, 0, 0, 0, 1.0)
+	}
+
+	// Final norm + draft LM head -> a_logits [B, n_vocab_draft]
+	bd_gops(bd, cb, 1, B, 1, 0, bd.a_x, 0, bd.a_xn, bd.output_norm, 0xFFFFFFFF, bd.n_embd, bd.n_embd, 0, 0, bd.eps)
+	bd_mm(bd, cb, bd.lm_head, B, bd.a_xn, bd.a_logits)
+
+	// Sequential Markov + Confidence + Argmax chain across the B block positions (zero CPU-GPU syncs!)
+	prev_u := u32(anchor_tok)
+	vk.CmdUpdateBuffer(cb, bd.acts.buf, vk.DeviceSize(bd.a_prev) * 4, 4, &prev_u)
+	cmd_barrier(cb)
+
+	start_i: u32 = bd.sample_from_anchor ? 0 : 1
+	end_i := min(B, start_i + u32(len(out_toks)))
+	for i := start_i; i < end_i; i += 1 {
+		out_slot := i - start_i
+		lg_off := bd.a_logits + i * bd.n_vocab_draft
+		if bd.has_markov {
+			// markov_w1[act_u[a_prev]] -> a_markov [rank]
+			pm1 := [11]u32{bd.markov_w1.qs_off, bd.markov_w1.d_off, bd.markov_w1.gm.N, bd.markov_w1.gm.K, 1, 0, bd.a_markov, 0, 0, 3, bd.a_prev}
+			cmd_dispatch(cb, bd.ctx, bd.p_q8mm[1], 1, 1, 1, pm1[:])
+			cmd_barrier(cb)
+			// logits[i] += markov_w2 @ a_markov
+			bd_mm(bd, cb, bd.markov_w2, 1, bd.a_markov, lg_off, 1)
+		}
+		// Confidence head BEFORE updating a_prev (uses markov_w1[prev(i)] and output_norm(h[i]))
+		if bd.has_conf {
+			r1 := vk.BufferCopy{srcOffset = vk.DeviceSize(bd.a_xn + i * bd.n_embd) * 4, dstOffset = vk.DeviceSize(bd.a_cfeat) * 4, size = vk.DeviceSize(bd.n_embd) * 4}
+			r2 := vk.BufferCopy{srcOffset = vk.DeviceSize(bd.a_markov) * 4, dstOffset = vk.DeviceSize(bd.a_cfeat + bd.n_embd) * 4, size = vk.DeviceSize(bd.markov_rank) * 4}
+			if bd.has_markov {
+				regs := [2]vk.BufferCopy{r1, r2}
+				vk.CmdCopyBuffer(cb, bd.acts.buf, bd.acts.buf, 2, &regs[0])
+			} else {
+				vk.CmdCopyBuffer(cb, bd.acts.buf, bd.acts.buf, 1, &r1)
+			}
+			cmd_barrier(cb)
+			bd_mm(bd, cb, bd.conf_proj, 1, bd.a_cfeat, bd.a_conf)
+			pc4 := [9]u32{4, bd.a_conf, 0, 0, bd.conf_bias, 1, B + out_slot, 0, f32w(1.0)}
+			cmd_dispatch(cb, bd.ctx, bd.p_ops, 1, 1, 1, pc4[:])
+		}
+		// Argmax(logits[i]) -> d2t -> io_u[out_slot] & act_u[a_prev]
+		pa3 := [9]u32{3, lg_off, bd.a_prev, bd.d2t_off, 0xFFFFFFFF, bd.n_vocab_draft, out_slot, 0, f32w(1.0)}
+		cmd_dispatch(cb, bd.ctx, bd.p_ops, 1, 1, 1, pa3[:])
+		cmd_barrier(cb)
+	}
+
+	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.SHADER_WRITE}, dstAccessMask = {.HOST_READ}}
+	vk.CmdPipelineBarrier(cb, {.COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+	cmd_end(cb)
+	submit_wait(bd.ctx, cb)
+
+	iu := ([^]u32)(bd.io.mapped)
+	if_ := ([^]f32)(bd.io.mapped)
+	n_out := int(B - start_i)
+	for i in 0 ..< min(n_out, len(out_toks)) do out_toks[i] = i32(iu[i])
+	for i in 0 ..< min(n_out, len(out_conf)) do out_conf[i] = bd.has_conf ? if_[int(B) + i] : 1.0
 }
 
 // DFlash 2 pairwise path selector:
@@ -438,7 +723,7 @@ cmd_draft_test :: proc(ctx: ^VkCtx) {
 		vk_bind_buffers(ctx, {&dummy, &ab, &kvb, &dummy, &dummy})
 		p_attn := pipeline_create(ctx, "dflash_attn", SPV_DFLASH_ATTN)
 		cb := cmd_alloc(ctx)
-		push := [13]u32{q_off, bk_off, bv_off, 0, u32(len(ck)), out_off, NH, NKV, HD, NCTX, B, KVCAP, f32w(scale)}
+		push := [14]u32{q_off, bk_off, bv_off, 0, u32(len(ck)), out_off, NH, NKV, HD, NCTX, B, KVCAP, f32w(scale), 0}
 		cmd_begin(ctx, cb, true)
 		cmd_dispatch(cb, ctx, p_attn, NH, B, 1, push[:])
 		cmd_end(cb)

@@ -1,0 +1,133 @@
+#version 460
+// Fast specialized tiled repacked Q8_0 multi-token matmul & row lookup for DFlash / DFlash 2 / DSpark.
+// BM (specialization constant 0) is the exact token count (1..8) so acc[BM] stays 100% in registers
+// with zero local-memory spills, and s_x[BM][128] uses f16vec4 (8 KB at BM=8, 1 KB at BM=1) for high occupancy.
+//
+// Dispatch:
+//   mode == 0 (matmul, write):      ((N + 3) / 4, 1, 1), local_size_x = 128
+//   mode == 1 (matmul, add to Y):   ((N + 3) / 4, 1, 1), local_size_x = 128
+//   mode == 3 (Q8_0 embed lookup):  (1, 1, 1), local_size_x = 128
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BM = 1;
+
+layout(push_constant) uniform PC {
+    uint qs_off;   // uvec4 offset of repacked int8 qs in w_u4[]
+    uint d_off;    // f16 offset of repacked f16 scales in w_f16[]
+    uint N;        // output rows (or vocab size for mode 3)
+    uint K;        // inner dim (multiple of 32)
+    uint M;        // unused when BM > 0 (kept for ABI compatibility)
+    uint x_off;    // f32 offset of X in act[] (multiple of 4)
+    uint y_off;    // f32 offset of Y in act[]
+    uint x_stride; // f32 stride of X per token (0 => K, multiple of 4)
+    uint y_stride; // f32 stride of Y per token (0 => N)
+    uint mode;     // 0=write, 1=add, 3=row lookup via act_u[aux]
+    uint aux;      // mode 3: u32 offset in act_u[] holding row index
+};
+
+shared f16vec4 s_x[BM][128];
+shared float s_red[4][32];
+
+vec4 unpack_i8x4(uint w) {
+    return vec4(
+        float(bitfieldExtract(int(w),  0, 8)),
+        float(bitfieldExtract(int(w),  8, 8)),
+        float(bitfieldExtract(int(w), 16, 8)),
+        float(bitfieldExtract(int(w), 24, 8))
+    );
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (mode == 3u) {
+        uint row = act_u[aux];
+        uint nb = K >> 5u;
+        uint qrow = qs_off + row * (nb << 1u);
+        uint drow = d_off + row * nb;
+        for (uint half_i = tid; half_i < (nb << 1u); half_i += 128u) {
+            uint blk = half_i >> 1u;
+            float d = float(w_f16[drow + blk]);
+            uvec4 q = w_u4[qrow + half_i];
+            uint k0 = half_i << 4u;
+            for (uint w = 0u; w < 4u; w++) {
+                vec4 v = unpack_i8x4(q[w]) * d;
+                uint base = y_off + k0 + w * 4u;
+                act[base + 0u] = v.x;
+                act[base + 1u] = v.y;
+                act[base + 2u] = v.z;
+                act[base + 3u] = v.w;
+            }
+        }
+        return;
+    }
+
+    uint warp = tid >> 5u;   // 0..3 (4 output rows per WG)
+    uint lane = tid & 31u;   // 0..31 (32 lanes per row = 16 Q8_0 blocks = 512 elems per tile)
+    uint n = gl_WorkGroupID.x * 4u + warp;
+
+    uint nb = K >> 5u;
+    uint n_half = nb << 1u;
+    uint qrow = qs_off + n * n_half;
+    uint drow = d_off + n * nb;
+    uint xs4 = ((x_stride != 0u) ? x_stride : K) >> 2u;
+    uint x0_4 = x_off >> 2u;
+    uint ys = (y_stride != 0u) ? y_stride : N;
+
+    float acc[BM];
+    [[unroll]] for (uint t = 0u; t < BM; t++) acc[t] = 0.0;
+
+    for (uint k_base = 0u; k_base < K; k_base += 512u) {
+        uint k4 = k_base >> 2u;
+        uint k_rem4 = min(128u, (K - k_base) >> 2u);
+        if (tid < k_rem4) {
+            [[unroll]] for (uint t = 0u; t < BM; t++) {
+                s_x[t][tid] = f16vec4(act4[x0_4 + t * xs4 + k4 + tid]);
+            }
+        }
+        barrier();
+
+        uint h = (k_base >> 4u) + lane;
+        if (n < N && h < n_half) {
+            float d = float(w_f16[drow + (h >> 1u)]);
+            uvec4 q = w_u4[qrow + h];
+            vec4 w0 = unpack_i8x4(q.x) * d;
+            vec4 w1 = unpack_i8x4(q.y) * d;
+            vec4 w2 = unpack_i8x4(q.z) * d;
+            vec4 w3 = unpack_i8x4(q.w) * d;
+            uint s0 = lane << 2u;
+            [[unroll]] for (uint t = 0u; t < BM; t++) {
+                acc[t] += dot(w0, vec4(s_x[t][s0 + 0u])) + dot(w1, vec4(s_x[t][s0 + 1u]))
+                        + dot(w2, vec4(s_x[t][s0 + 2u])) + dot(w3, vec4(s_x[t][s0 + 3u]));
+            }
+        }
+        barrier();
+    }
+
+    if (n >= N) return;
+
+    if (gl_SubgroupSize == 32u) {
+        [[unroll]] for (uint t = 0u; t < BM; t++) {
+            float tot = subgroupAdd(acc[t]);
+            if (lane == 0u) {
+                uint idx = y_off + t * ys + n;
+                if (mode == 1u) act[idx] += tot;
+                else act[idx] = tot;
+            }
+        }
+    } else {
+        [[unroll]] for (uint t = 0u; t < BM; t++) {
+            s_red[warp][lane] = acc[t];
+            barrier();
+            if (lane == 0u) {
+                float tot = 0.0;
+                for (uint i = 0u; i < 32u; i++) tot += s_red[warp][i];
+                uint idx = y_off + t * ys + n;
+                if (mode == 1u) act[idx] += tot;
+                else act[idx] = tot;
+            }
+            barrier();
+        }
+    }
+}

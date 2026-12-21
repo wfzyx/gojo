@@ -81,6 +81,7 @@ Act :: struct {
 	big:      u32, // [M, 15360] (gate|up) or [M, 6144] (bcx) or [M, 3088]
 	cand:     u32, // spec: LM-head argmax candidates [LMH_WG][MMV_T][2]
 	feat:     u32, // multi-depth features f16 [3][M][2048] (normed inputs of FEAT_LAYERS)
+	tap:      u32, // DFlash/DSpark target-layer taps f32 [M][n_tap * 2048]
 	total:    u32,
 }
 
@@ -106,6 +107,7 @@ Model :: struct {
 	spec:        bool, // chunk verification support (conv state history)
 	feat_on:     bool, // capture multi-depth features in batched passes
 	sc:          ^Sidecar,
+	bd:          ^BlockDrafter,
 	fw:          FreeWeights,
 	sc_gstart:   u32,
 	verify:      bool, // record_batch in verify mode: keep per-token conv history, defer the state commit
@@ -322,6 +324,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	a.big = A(&o, M * 3 * N_EMBD)                 // f32 [M, 6144] / [M, 3088]
 	if m.spec do a.cand = A(&o, LMH_WG * MMV_T * 2)
 	if m.spec || m.feat_on do a.feat = A(&o, 3 * M * N_EMBD / 2) * 2
+	if m.bd != nil do a.tap = A(&o, M * u32(len(m.bd.target_layer_ids)) * N_EMBD)
 	if m.sc != nil do sidecar_plan(m, &o)
 	ci: u32 = 0
 	for &L in m.layers {
@@ -347,6 +350,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 }
 
 model_reset :: proc(m: ^Model) {
+	vk_bind_buffers(m.ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	// zero conv states and caches
 	cb := m.work_cb
 	cmd_begin(m.ctx, cb, true)
@@ -492,6 +496,21 @@ params_set :: proc(m: ^Model, pos: u32, tokens: []i32) {
 	(cast(^u32)&p[4])^ = u32(len(tokens))
 	(cast(^u32)&p[8])^ = pos + u32(len(tokens))
 	mem.copy(&p[16], raw_data(tokens), len(tokens) * 4)
+}
+
+// Embed `toks` using LFM3's token_embd into m.acts[m.act.res[0]] ([len(toks), N_EMBD] f32).
+model_embed_tokens :: proc(m: ^Model, toks: []i32) {
+	c := m.ctx
+	vk_bind_buffers(c, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
+	params_set(m, m.pos, toks)
+	cb := m.work_cb
+	cmd_begin(c, cb, true)
+	E := m.tok_embd
+	push := [7]u32{E.K, E.ql_off, E.qh_off, E.sc_off, E.d_off, m.act.res[0], 0}
+	cmd_dispatch(cb, c, m.sh.embed, u32(len(toks)), 1, 1, push[:])
+	cmd_barrier(cb)
+	cmd_end(cb)
+	submit_wait(c, cb)
 }
 
 // Decode one token; logits land in m.io (host).
