@@ -4,7 +4,7 @@
 // compute (address table entry 0), and posts the request to the host mailbox.
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     uint x_off, w_off, sg_off, sel_off;

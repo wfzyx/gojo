@@ -3,7 +3,7 @@
 // en = rmsnorm(embedding row) * enorm; out[s] = [en ; hn_s] (4096 per stream), which eh_proj maps to stream s.
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     uint h_off, h_stride, emb_p, out_off;

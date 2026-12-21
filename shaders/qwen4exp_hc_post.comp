@@ -2,7 +2,7 @@
 // Hyper-connection combine: R[s][i] += 2 * sigmoid(inject[s]) * out[i].
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint r_off, out_off, inj_off, fs; } pc;
 void main() {

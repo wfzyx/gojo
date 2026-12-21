@@ -19,8 +19,8 @@ SPV_CONV3_B :: #load("../build/shaders/conv3_b.spv")
 SPV_QKROPE64_B :: #load("../build/shaders/qkrope64_b.spv")
 SPV_ATTN_PRE64 :: #load("../build/shaders/attn_pre64.spv")
 SPV_ROUTER_B :: #load("../build/shaders/router_b.spv")
-SPV_MOE_GATHER :: #load("../build/shaders/moe_gather.spv")
-SPV_MOE_COMBINE_B :: #load("../build/shaders/moe_combine_b.spv")
+SPV_MOE_GATHER :: #load("../build/shaders/lfm2moe_gather.spv")
+SPV_MOE_COMBINE_B :: #load("../build/shaders/lfm2moe_combine_b.spv")
 SPV_MM_EXP :: #load("../build/shaders/mm_exp.spv")
 
 PF_MIN := -1 // >= 0: prompts shorter than this go through the decode path; -1: decide per prompt from measured rates

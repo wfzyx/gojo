@@ -118,7 +118,7 @@ Follow `gojo`'s core Vulkan pattern (`src/vkctx.odin`):
 - Split the KV sequence across `ATT_SPLITS` (e.g., 16) workgroups per KV head, writing `(m, l, acc)` partials to `act[]`, followed by a tiny combine dispatch (`<arch>_attn_comb.comp`).
 
 #### Step 4.5: MoE Expert Offload (if model > VRAM)
-Reuse the proven pattern from `src/qx.odin` + `cpu/qx_cpu.c`:
+Reuse the proven pattern from `src/qwen4exp.odin` + `cpu/qwen4exp_cpu.c`:
 - Keep dense weights + active expert cache in VRAM; store full expert weights in pinned host RAM (`Mem_Kind.Host`).
 - **Cache policy defaults:** `decay = 0.95`, `margin = 1.0`, `spare = 20` (clamped by `min(spare, nwant/8)`), one-pass swap planner, background async transfer queue (`ctx.xfer_queue`).
 - **GPU↔CPU mailbox visibility:**

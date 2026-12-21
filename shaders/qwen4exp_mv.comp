@@ -14,7 +14,7 @@
 // from the activation buffer (XG = 1).
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x_id = 6) in;
 layout(constant_id = 0) const uint TYPE = 8;
 layout(constant_id = 1) const uint MODE = 0;

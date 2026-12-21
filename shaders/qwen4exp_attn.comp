@@ -5,7 +5,7 @@
 // qkv layout: per query head [q 256 | gate 256] (8192), then k (512), then v (512).
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     uint qkv_off, qn_off, kn_off, k_off;

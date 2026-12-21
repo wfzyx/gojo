@@ -23,7 +23,7 @@
 
 ### Qwen4-35B-A3B UD-Q4_K_M (35.2 GB, MoE Offload)
 
-5-prompt interleaved decode means (512 greedy tokens: `q4bench`, `qchat0`, `qchat1`, `qchat3`, `qchat5`):
+5-prompt interleaved decode means (512 greedy tokens: `q4bench`, `qchat0`, `qchat1`, `qchat3`, `qchat5`). Competitors were run on their **preferred native vendor backends** (**CUDA** on RTX 3070 Ti, **ROCm/HIP** on RX 7900 XT) against `gojo` on pure **Vulkan**:
 
 | Engine | Tower (RX 7900 XT 20 GB) | Laptop (RTX 3070 Ti 8 GB) | KLD vs llama.cpp CUDA base |
 |---|---:|---:|---|
@@ -123,10 +123,10 @@ gojo/
 │   ├── generic.odin                  # Universal raw-GGUF reference driver (--generic)
 │   ├── freeweights.odin              # Always-on orthogonal subspace projection loader & hook
 │   ├── drafter.odin                  # N-gram lookup + DFlash / DFlash 2 / DSpark drafter
-│   ├── qx.odin / qx_prefill.odin     # qwen4exp specialized MoE offload + MTP backend
-│   ├── moe.odin / moe_prefill.odin   # lfm2moe specialized MoE offload backend
-│   └── model.odin / prefill.odin     # lfm3 specialized dense + PHOTON sidecar backend
-├── cpu/                              # AVX2/F16C C worker pools for offloaded MoE experts
-├── shaders/                          # GLSL 4.60 compute shaders (generic_*, ortho_proj, dflash_*, qx_*, moe_*, lfm3)
+│   ├── qwen4exp.odin / qwen4exp_prefill.odin  # qwen4exp specialized MoE offload + MTP backend
+│   ├── lfm2moe.odin / lfm2moe_prefill.odin    # lfm2moe specialized MoE offload backend
+│   └── lfm3.odin / lfm3_prefill.odin          # lfm3 specialized dense + PHOTON sidecar backend
+├── cpu/                                       # AVX2/F16C C worker pools (qwen4exp_cpu.c, lfm2moe_cpu.c)
+├── shaders/                                   # GLSL 4.60 compute shaders (generic_*, ortho_proj, dflash_*, qwen4exp_*, lfm2moe_*, lfm3)
 └── skills/gojo-kernel-authoring/     # Agent & contributor skill for authoring fast arch kernels
 ```

@@ -6,7 +6,7 @@ mkdir -p build/shaders
 for f in shaders/*.comp; do
   n=$(basename "${f%.comp}")
   out=build/shaders/$n.spv
-  if [[ ! -f $out || $f -nt $out || shaders/common.glsl -nt $out || shaders/prologue.glsl -nt $out || shaders/rope.glsl -nt $out || shaders/moe_common.glsl -nt $out || shaders/qx_common.glsl -nt $out ]]; then
+  if [[ ! -f $out || $f -nt $out || shaders/common.glsl -nt $out || shaders/prologue.glsl -nt $out || shaders/rope.glsl -nt $out || shaders/moe_common.glsl -nt $out || shaders/qwen4exp_common.glsl -nt $out ]]; then
     glslc --target-env=vulkan1.3 -O -Ishaders -o "$out" "$f"
   fi
 done
@@ -19,15 +19,15 @@ fi
 # PORTABLE=1: generic x86-64-v3 (AVX2/FMA/F16C) CPU code, for other machines -> build/gojo-port
 march=native; out=build/gojo; oflags=""
 if [[ ${PORTABLE:-0} == 1 ]]; then march=x86-64-v3; out=build/gojo-port; oflags="-microarch:x86-64-v3"; fi
-if [[ ! -f build/libmoecpu.a || cpu/moe_cpu.c -nt build/libmoecpu.a || "$(cat build/libmoecpu.march 2>/dev/null)" != "$march" ]]; then
-  cc -O3 -fPIE -march=$march -mf16c -fno-math-errno -c -o build/moe_cpu.o cpu/moe_cpu.c
-  ar rcs build/libmoecpu.a build/moe_cpu.o
-  echo "$march" > build/libmoecpu.march
+if [[ ! -f build/liblfm2moe_cpu.a || cpu/lfm2moe_cpu.c -nt build/liblfm2moe_cpu.a || "$(cat build/liblfm2moe_cpu.march 2>/dev/null)" != "$march" ]]; then
+  cc -O3 -fPIE -march=$march -mf16c -fno-math-errno -c -o build/lfm2moe_cpu.o cpu/lfm2moe_cpu.c
+  ar rcs build/liblfm2moe_cpu.a build/lfm2moe_cpu.o
+  echo "$march" > build/liblfm2moe_cpu.march
 fi
-if [[ ! -f build/libqxcpu.a || cpu/qx_cpu.c -nt build/libqxcpu.a || cpu/qx_kern.h -nt build/libqxcpu.a || "$(cat build/libqxcpu.march 2>/dev/null)" != "$march" ]]; then
-  cc -O3 -fPIE -march=$march -mf16c -fno-math-errno -c -o build/qx_cpu.o cpu/qx_cpu.c
-  ar rcs build/libqxcpu.a build/qx_cpu.o
-  echo "$march" > build/libqxcpu.march
+if [[ ! -f build/libqwen4exp_cpu.a || cpu/qwen4exp_cpu.c -nt build/libqwen4exp_cpu.a || cpu/qwen4exp_kern.h -nt build/libqwen4exp_cpu.a || "$(cat build/libqwen4exp_cpu.march 2>/dev/null)" != "$march" ]]; then
+  cc -O3 -fPIE -march=$march -mf16c -fno-math-errno -c -o build/qwen4exp_cpu.o cpu/qwen4exp_cpu.c
+  ar rcs build/libqwen4exp_cpu.a build/qwen4exp_cpu.o
+  echo "$march" > build/libqwen4exp_cpu.march
 fi
 odin build src -out:$out -o:speed $oflags -extra-linker-flags:"-lm -lpthread" ${ODIN_FLAGS:-}
 echo "built $out"

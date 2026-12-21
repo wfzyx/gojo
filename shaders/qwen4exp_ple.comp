@@ -7,7 +7,7 @@
 //   R[s] += gated + silu(conv)
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     uint key_off, val_off, r_off, nk_off;

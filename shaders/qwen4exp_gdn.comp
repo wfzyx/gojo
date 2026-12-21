@@ -7,7 +7,7 @@
 //   out_j = (S^T q)_j, then rmsnorm over j * ssm_norm * sigmoid(z)
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 128) in;
 layout(push_constant) uniform PC {
     uint qkvz_off, ba_off, cv_off, fs;

@@ -6,7 +6,7 @@
 // Partial sums and arrival counters live in scratch (act[pc.scr_off ..], using the unused gate buffer).
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint NT = 1;
 

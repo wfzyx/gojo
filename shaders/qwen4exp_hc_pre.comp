@@ -2,7 +2,7 @@
 // Hyper-connection pre-mix, step 1: xn[s] = rmsnorm(R[s]) * w[s] for each of the 4 residual streams (WG = stream).
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint r_off, w_off, xn_off, fs; float eps; } pc;
 shared float red[32];

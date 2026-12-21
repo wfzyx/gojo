@@ -3,7 +3,7 @@
 // State: the last 3 inputs per channel (oldest first).
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 // state: the last 3 committed inputs per channel; pend: this layer's inputs of the previous step (8192 per token)
 layout(push_constant) uniform PC { uint in_off, conv_w, state_off, out_off; uint fs, ntok, pend_off, pad; } pc;

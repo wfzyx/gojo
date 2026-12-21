@@ -24,7 +24,7 @@ import "core:sys/posix"
 import "core:time"
 import vk "vendor:vulkan"
 
-foreign import qxcpu "../build/libqxcpu.a"
+foreign import qxcpu "../build/libqwen4exp_cpu.a"
 
 Qx_Fields :: struct {
 	qs, qh, meta, d2: u32,
@@ -843,21 +843,21 @@ qx_cache_update :: proc(m: ^QxModel, plan := true) {
 
 // ---------------------------------------------------------------- graph
 
-SPV_QX_MV :: #load("../build/shaders/qx_mv.spv")
-SPV_QX_HC_PRE :: #load("../build/shaders/qx_hc_pre.spv")
-SPV_QX_HC_MIX :: #load("../build/shaders/qx_hc_mix.spv")
-SPV_QX_HC_DI :: #load("../build/shaders/qx_hc_di.spv")
-SPV_QX_HC_UP_MIX :: #load("../build/shaders/qx_hc_up_mix.spv")
-SPV_QX_HC_POST :: #load("../build/shaders/qx_hc_post.spv")
-SPV_QX_EMBED :: #load("../build/shaders/qx_embed.spv")
-SPV_QX_GDN_CONV :: #load("../build/shaders/qx_gdn_conv.spv")
-SPV_QX_GDN :: #load("../build/shaders/qx_gdn.spv")
-SPV_QX_ATTN :: #load("../build/shaders/qx_attn.spv")
-SPV_QX_ATTN_COMB :: #load("../build/shaders/qx_attn_comb.spv")
-SPV_QX_ROUTER :: #load("../build/shaders/qx_router.spv")
-SPV_QX_MOE_COMB :: #load("../build/shaders/qx_moe_comb.spv")
-SPV_QX_PLE :: #load("../build/shaders/qx_ple.spv")
-SPV_QX_MTP_IN :: #load("../build/shaders/qx_mtp_in.spv")
+SPV_QX_MV :: #load("../build/shaders/qwen4exp_mv.spv")
+SPV_QX_HC_PRE :: #load("../build/shaders/qwen4exp_hc_pre.spv")
+SPV_QX_HC_MIX :: #load("../build/shaders/qwen4exp_hc_mix.spv")
+SPV_QX_HC_DI :: #load("../build/shaders/qwen4exp_hc_di.spv")
+SPV_QX_HC_UP_MIX :: #load("../build/shaders/qwen4exp_hc_up_mix.spv")
+SPV_QX_HC_POST :: #load("../build/shaders/qwen4exp_hc_post.spv")
+SPV_QX_EMBED :: #load("../build/shaders/qwen4exp_embed.spv")
+SPV_QX_GDN_CONV :: #load("../build/shaders/qwen4exp_gdn_conv.spv")
+SPV_QX_GDN :: #load("../build/shaders/qwen4exp_gdn.spv")
+SPV_QX_ATTN :: #load("../build/shaders/qwen4exp_attn.spv")
+SPV_QX_ATTN_COMB :: #load("../build/shaders/qwen4exp_attn_comb.spv")
+SPV_QX_ROUTER :: #load("../build/shaders/qwen4exp_router.spv")
+SPV_QX_MOE_COMB :: #load("../build/shaders/qwen4exp_moe_comb.spv")
+SPV_QX_PLE :: #load("../build/shaders/qwen4exp_ple.spv")
+SPV_QX_MTP_IN :: #load("../build/shaders/qwen4exp_mtp_in.spv")
 
 QX_MV_MODE_DENSE :: 0
 QX_MV_MODE_SWIGLU :: 1

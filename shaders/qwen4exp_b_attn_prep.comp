@@ -3,7 +3,7 @@
 // position p_pos + tok, q scaled (written back in place into the qkv rows), k and v into the f16 KV cache.
 // qkv row: per query head [q 256 | gate 256] (8192), then k (512), then v (512). Grid (2, n).
 #include "common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC {
     uint qkv_off, qn_off, kn_off, k_off;

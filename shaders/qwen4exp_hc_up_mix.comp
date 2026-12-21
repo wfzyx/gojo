@@ -4,7 +4,7 @@
 // 8 lanes per element (1 Q8_0 block of 32 per lane), 4 elements per 32-lane subgroup, 16 per WG (128 WGs x 128 threads).
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint NT = 1;
 

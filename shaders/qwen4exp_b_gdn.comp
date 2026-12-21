@@ -2,7 +2,7 @@
 // Qwen4 prefill: Gated DeltaNet recurrence over the ubatch's tokens in order (see qx_gdn.comp), the state kept in
 // registers. WG = value head (32), thread = value dim. Output gated-rmsnormed, f16 rows of 4096.
 #include "common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 128) in;
 layout(push_constant) uniform PC {
     uint qkvz_off, ba_off, cv_off, n;

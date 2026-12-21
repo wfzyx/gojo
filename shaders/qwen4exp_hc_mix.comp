@@ -2,7 +2,7 @@
 // Hyper-connection pre-mix, step 3: mixed[i] = mean over streams of xn[s][i] * sigmoid(gate[s][i]).
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint xn_off, gate_off, out_off, fs; } pc;
 void main() {

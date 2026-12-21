@@ -7,7 +7,7 @@
 // The GPU posts every layer (ncpu may be 0), so the workers walk the layers in order. A step covers layers [l0, l1)
 // and ntok tokens; token t of layer l uses record l * tmax + t (spec decode verifies several tokens per step).
 #define _GNU_SOURCE
-#include "qx_kern.h"
+#include "qwen4exp_kern.h"
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>

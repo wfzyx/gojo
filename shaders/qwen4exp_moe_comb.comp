@@ -4,7 +4,7 @@
 //   here: the GPU only stalls on the CPU at this point); R[s] += 2 sigmoid(inject[s]) y.
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint ypart_off, ysh_off, sel_off, tbl_off; uint mb_resp, r_off, inj_off, fs; } pc;
 shared bool ok;

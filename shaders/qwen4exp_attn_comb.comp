@@ -2,7 +2,7 @@
 // Combine split attention partials for one query head and apply the sigmoid output gate.
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint part_off, S, qkv_off, out_off; uint fs, pad0, pad1, pad2; } pc;
 void main() {

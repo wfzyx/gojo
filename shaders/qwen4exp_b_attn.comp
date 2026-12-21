@@ -3,7 +3,7 @@
 // cache positions 0 .. p_pos + tok, online softmax; out = softmax(q k) v * sigmoid(gate) as f16 rows of 4096.
 // WG = (h, tok), 8 subgroups of 32 striding over the keys, lane owns 8 dims. Grid (2, n).
 #include "common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint qkv_off, k_off, v_off, cap; uint out_off, pos_add, pad1, pad2; } pc;
 shared float qn[8][256];

@@ -2,7 +2,7 @@
 // Qwen4 prefill: hyper-connection pre-mix step 1, xn[tok][s] = rmsnorm(R[tok][s]) * w[s] (f32 and f16 copies).
 // Grid (4 streams, n tokens).
 #include "common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint r_off, w_off, xn_off, xnh_off; float eps; } pc;
 shared float red[32];

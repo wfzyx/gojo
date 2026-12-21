@@ -19,7 +19,7 @@ import "core:strconv"
 import "core:time"
 import vk "vendor:vulkan"
 
-foreign import moecpu "../build/libmoecpu.a"
+foreign import moecpu "../build/liblfm2moe_cpu.a"
 
 Moe_Cpu_Cfg :: struct {
 	nlayers, ne, K, F:                              i32,
@@ -558,9 +558,9 @@ SPV_MV_Q6_M :: #load("../build/shaders/matvec_q6k.spv")
 SPV_EMBED_M :: #load("../build/shaders/embed_q6k.spv")
 SPV_ATTN64 :: #load("../build/shaders/attn_dec64.spv")
 SPV_ATTN_COMB64 :: #load("../build/shaders/attn_comb64.spv")
-SPV_MOE_ROUTER :: #load("../build/shaders/moe_router.spv")
-SPV_MOE_EXPERT :: #load("../build/shaders/moe_expert.spv")
-SPV_MOE_COMBINE :: #load("../build/shaders/moe_combine.spv")
+SPV_MOE_ROUTER :: #load("../build/shaders/lfm2moe_router.spv")
+SPV_MOE_EXPERT :: #load("../build/shaders/lfm2moe_expert.spv")
+SPV_MOE_COMBINE :: #load("../build/shaders/lfm2moe_combine.spv")
 
 MOE_GX_GU: u32 = 48
 MOE_GX_DN: u32 = 64

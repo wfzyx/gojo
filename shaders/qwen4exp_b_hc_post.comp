@@ -1,7 +1,7 @@
 #version 450
 // Qwen4 prefill: hyper-connection combine, R[tok][s] += 2 sigmoid(inject[tok][s]) * out[tok]. Grid (8, n).
 #include "common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint r_off, out_off, inj_off, inj_ld; } pc;
 void main() {

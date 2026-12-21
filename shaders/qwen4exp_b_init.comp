@@ -2,7 +2,7 @@
 // Qwen4 prefill: token inputs. inp[tok] = [embedding 2048 | PLE row 2048] (f32, from the host) ->
 // R[tok][s] = embedding for the 4 streams; pleh[tok] = PLE row as f16 (input of the PLE projections). Grid (8, n).
 #include "common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint inp_off, r_off, pleh_off, pad; } pc;
 void main() {

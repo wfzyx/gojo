@@ -2,7 +2,7 @@
 // Token input: R[s] = embedding row (host-dequantised into params) for every stream; PLE input row copied to act.
 #include "common.glsl"
 #include "moe_common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint emb_p, r_off, ple_p, ple_off; uint fs, pad0, pad1, pad2; } pc;
 void main() {

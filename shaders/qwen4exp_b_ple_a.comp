@@ -2,7 +2,7 @@
 // Qwen4 prefill, PLE step 1 per (stream s, token) (see qx_ple.comp): the gated value g is added to R; the normed
 // conv input xc goes to xc[tok][s]. Grid (4, n).
 #include "common.glsl"
-#include "qx_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint key_off, val_off, r_off, nk_off; uint nq_off, nc_off, xc_off; float eps; } pc;
 shared float red[3][8];
