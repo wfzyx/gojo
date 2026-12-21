@@ -47,6 +47,7 @@ GenLayer :: struct {
 	out_proj:       GenMat,
 	conv_w:         u32, // f32 offset in weights
 	state_off:      u32, // f32 offset in acts
+	state_bak:      u32, // f32 backup offset in acts (speculative rollback)
 	// ffn (SwiGLU / GeGLU)
 	ffn_gate:       GenMat,
 	ffn_up:         GenMat,
@@ -354,6 +355,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	for &L in m.layers {
 		if !L.is_attn && m.l_cache > 1 {
 			L.state_off = A(&o, m.n_embd * (m.l_cache - 1))
+			L.state_bak = A(&o, m.n_embd * (m.l_cache - 1))
 		}
 	}
 	a.total = o
@@ -546,6 +548,26 @@ gen_parse_prompt :: proc(a: Args) -> [dynamic]i32 {
 	return out
 }
 
+// Snapshot / restore ShortConv rolling state for lossless speculative verify rollback.
+@(private = "file")
+generic_save_state :: proc(m: ^GenModel, restore: bool) {
+	if m.l_cache <= 1 do return
+	sz := vk.DeviceSize(m.n_embd * (m.l_cache - 1) * 4)
+	cb := m.work_cb
+	cmd_begin(m.ctx, cb, true)
+	any_sc := false
+	for &L in m.layers {
+		if L.is_attn do continue
+		any_sc = true
+		src := restore ? L.state_bak : L.state_off
+		dst := restore ? L.state_off : L.state_bak
+		r := vk.BufferCopy{srcOffset = vk.DeviceSize(src) * 4, dstOffset = vk.DeviceSize(dst) * 4, size = sz}
+		vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &r)
+	}
+	cmd_end(cb)
+	if any_sc do submit_wait(m.ctx, cb)
+}
+
 cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {
 	prompt := gen_parse_prompt(a)
 	defer delete(prompt)
@@ -562,20 +584,84 @@ cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {
 	pf_ms := time.duration_milliseconds(time.since(t_pf))
 
 	tok := i32(gen_argmax(logits))
+	hist := make([dynamic]i32, 0, len(prompt) + a.n_gen)
+	defer delete(hist)
+	append(&hist, ..prompt[:])
+	append(&hist, tok)
 	gen_toks := make([dynamic]i32, 0, a.n_gen)
 	defer delete(gen_toks)
 	append(&gen_toks, tok)
 
+	n_draft_prop, n_draft_acc: int
+	max_draft := min(a.draft, int(m.ubatch) - 1)
+	draft_buf := make([]i32, max(max_draft, 1))
+	verify_buf := make([]i32, max(max_draft + 1, 1))
+	defer {delete(draft_buf); delete(verify_buf)}
+
 	t_gen := time.now()
-	for _ in 1 ..< a.n_gen {
-		lg := generic_forward(&m, []i32{tok}, false)
-		tok = i32(gen_argmax(lg))
-		append(&gen_toks, tok)
+	for len(gen_toks) < a.n_gen {
+		k := 0
+		if max_draft > 0 {
+			rem := a.n_gen - len(gen_toks)
+			k = ngram_lookup_propose(hist[:], draft_buf[:min(max_draft, rem - 1)])
+		}
+		if k == 0 {
+			lg := generic_forward(&m, []i32{tok}, false)
+			tok = i32(gen_argmax(lg))
+			append(&gen_toks, tok)
+			append(&hist, tok)
+			continue
+		}
+
+		// Speculative verify: [tok, draft[0..k-1]] in one batched pass
+		pos_before := m.pos
+		generic_save_state(&m, false)
+		verify_buf[0] = tok
+		for i in 0 ..< k do verify_buf[1 + i] = draft_buf[i]
+		n_draft_prop += k
+
+		lg_all := generic_forward(&m, verify_buf[:1 + k], true)
+		nv := int(m.n_vocab)
+		acc := 0
+		next_tok := i32(gen_argmax(lg_all[:nv]))
+		for i in 0 ..< k {
+			if next_tok != draft_buf[i] do break
+			acc += 1
+			next_tok = i32(gen_argmax(lg_all[(1 + i) * nv:(2 + i) * nv]))
+		}
+		n_draft_acc += acc
+
+		// Roll back rejected suffix (for KV layers this is just m.pos; for ShortConv restore + replay accepted)
+		if acc < k {
+			m.pos = pos_before
+			if m.l_cache > 1 {
+				generic_save_state(&m, true)
+				_ = generic_forward(&m, verify_buf[:1 + acc], false)
+			} else {
+				m.pos = pos_before + u32(1 + acc)
+			}
+		}
+		for i in 0 ..< acc {
+			append(&gen_toks, draft_buf[i])
+			append(&hist, draft_buf[i])
+		}
+		if len(gen_toks) < a.n_gen {
+			tok = next_tok
+			append(&gen_toks, tok)
+			append(&hist, tok)
+		}
 	}
 	gen_ms := time.duration_milliseconds(time.since(t_gen))
-	fmt.printfln("generic [%s]: prefill %d tok in %.1f ms (%.1f t/s) | gen %d tok in %.1f ms (%.2f t/s)",
-		m.arch, len(prompt), pf_ms, f64(len(prompt)) * 1000.0 / max(pf_ms, 0.001),
-		len(gen_toks), gen_ms, f64(max(len(gen_toks) - 1, 1)) * 1000.0 / max(gen_ms, 0.001))
+	if n_draft_prop > 0 {
+		fmt.printfln("generic [%s]: prefill %d tok in %.1f ms (%.1f t/s) | gen %d tok in %.1f ms (%.2f t/s) | ngram draft %d/%d accepted (%.1f%%)",
+			m.arch, len(prompt), pf_ms, f64(len(prompt)) * 1000.0 / max(pf_ms, 0.001),
+			len(gen_toks), gen_ms, f64(max(len(gen_toks) - 1, 1)) * 1000.0 / max(gen_ms, 0.001),
+			n_draft_acc, n_draft_prop, 100.0 * f64(n_draft_acc) / f64(n_draft_prop))
+	} else {
+		fmt.printfln("generic [%s]: prefill %d tok in %.1f ms (%.1f t/s) | gen %d tok in %.1f ms (%.2f t/s)",
+			m.arch, len(prompt), pf_ms, f64(len(prompt)) * 1000.0 / max(pf_ms, 0.001),
+			len(gen_toks), gen_ms, f64(max(len(gen_toks) - 1, 1)) * 1000.0 / max(gen_ms, 0.001))
+	}
 	for t, i in gen_toks {
 		if i > 0 do fmt.print(",")
 		fmt.print(t)

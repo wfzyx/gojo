@@ -10,6 +10,8 @@ package gojo
 import "core:fmt"
 import "core:math"
 import "core:slice"
+import "core:strings"
+import "core:time"
 import vk "vendor:vulkan"
 
 SPV_DFLASH_ATTN :: #load("../build/shaders/dflash_attn.spv")
@@ -88,7 +90,245 @@ BlockDrafter :: struct {
 	conf_proj:        u32,    // DSpark confidence head [D] (0xFFFFFFFF = none)
 	conf_bias:        u32,    // DSpark confidence bias [1] (0xFFFFFFFF = none)
 	layers:           []BlockDraftLayer,
+	gguf:             GGUF_File,
+	weights, acts, kvbuf, params, io: Buffer,
+	p_mv, p_gops:     Pipeline,
 	p_attn, p_ops:    Pipeline,
+	work_cb:          vk.CommandBuffer,
+	ctx_pos:          u32,
+	kv_cap:           u32,
+	// activation offsets (f32)
+	a_tap, a_ctx, a_x, a_xn, a_q, a_bk, a_bv, a_mid, a_op, a_fg, a_fu, a_fh, a_conf: u32,
+}
+
+@(private = "file")
+bd_opt_t :: proc(g: ^GGUF_File, names: []string) -> ^GGUF_Tensor {
+	for n in names {
+		if t, ok := &g.tensors[n]; ok do return t
+	}
+	return nil
+}
+
+@(private = "file")
+bd_u_opt :: proc(g: ^GGUF_File, keys: []string, def: u64) -> u64 {
+	for k in keys {
+		if v, ok := g.kv[k]; ok {
+			#partial switch x in v {
+			case u64: return x
+			case i64: return u64(x)
+			}
+		}
+	}
+	return def
+}
+
+@(private = "file")
+bd_f_opt :: proc(g: ^GGUF_File, keys: []string, def: f64) -> f64 {
+	for k in keys {
+		if v, ok := g.kv[k]; ok {
+			#partial switch x in v {
+			case f64: return x
+			case u64: return f64(x)
+			case i64: return f64(x)
+			}
+		}
+	}
+	return def
+}
+
+@(private = "file")
+bd_pk_raw :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> GenMat {
+	gm := GenMat{type = t.type, K = u32(t.dims[0]), N = u32(t.dims[1]), bias_off = 0xFFFFFFFF}
+	off := pk_alloc(p, len(t.data))
+	gm.byte_off = u64(off)
+	if !dry {
+		for o := 0; o < len(t.data); o += 32 << 20 {
+			n := min(32 << 20, len(t.data) - o)
+			dst := uploader_alloc(p.ctx, &p.up, p.dst, off + o, n)
+			copy(dst, t.data[o:][:n])
+		}
+	}
+	return gm
+}
+
+@(private = "file")
+bd_pk_f32 :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> u32 {
+	n := int(t.dims[0] * t.dims[1])
+	off := pk_alloc(p, n * 4)
+	if dry do return u32(off / 4)
+	dst := slice.reinterpret([]f32, uploader_alloc(p.ctx, &p.up, p.dst, off, n * 4))
+	#partial switch t.type {
+	case .F32:  copy(dst, slice.reinterpret([]f32, t.data)[:n])
+	case .F16:
+		src := slice.reinterpret([]f16, t.data)
+		for i in 0 ..< n do dst[i] = f32(src[i])
+	case .BF16:
+		src := slice.reinterpret([]u16, t.data)
+		for i in 0 ..< n do dst[i] = transmute(f32)(u32(src[i]) << 16)
+	case:
+		fmt.panicf("drafter: unsupported f32 tensor type %v for %s", t.type, t.name)
+	}
+	return u32(off / 4)
+}
+
+@(private = "file")
+bd_pack_weights :: proc(bd: ^BlockDrafter, p: ^Packer, dry: bool) {
+	g := &bd.gguf
+	if t := bd_opt_t(g, {"fc.weight", "dflash_fc.weight", "dflash.fc.weight"}); t != nil {
+		bd.fc = bd_pk_raw(p, t, dry)
+	}
+	if t := bd_opt_t(g, {"hidden_norm.weight", "dflash_hidden_norm.weight", "dflash.hidden_norm.weight"}); t != nil {
+		bd.hidden_norm = bd_pk_f32(p, t, dry)
+	} else {
+		bd.hidden_norm = 0xFFFFFFFF
+	}
+	if t := bd_opt_t(g, {"output_norm.weight", "norm.weight"}); t != nil {
+		bd.output_norm = bd_pk_f32(p, t, dry)
+	} else {
+		bd.output_norm = 0xFFFFFFFF
+	}
+	if t := bd_opt_t(g, {"markov_w1", "markov_w1.weight", "markov_head.markov_w1.weight"}); t != nil {
+		bd.markov_w1 = bd_pk_f32(p, t, dry)
+	} else {
+		bd.markov_w1 = 0xFFFFFFFF
+	}
+	if t := bd_opt_t(g, {"markov_w2", "markov_w2.weight", "markov_head.markov_w2.weight"}); t != nil {
+		bd.markov_w2 = bd_pk_f32(p, t, dry)
+	} else {
+		bd.markov_w2 = 0xFFFFFFFF
+	}
+	if t := bd_opt_t(g, {"conf_proj", "conf_proj.weight", "confidence_head.proj.weight"}); t != nil {
+		bd.conf_proj = bd_pk_f32(p, t, dry)
+	} else {
+		bd.conf_proj = 0xFFFFFFFF
+	}
+	if t := bd_opt_t(g, {"conf_proj.bias", "confidence_head.proj.bias"}); t != nil {
+		bd.conf_bias = bd_pk_f32(p, t, dry)
+	} else {
+		bd.conf_bias = 0xFFFFFFFF
+	}
+
+	for il in 0 ..< int(bd.n_layer) {
+		L := &bd.layers[il]
+		tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
+		L.attn_norm = bd_pk_f32(p, gguf_tensor(g, tn(il, "attn_norm.weight")), dry)
+		L.ffn_norm = bd_pk_f32(p, gguf_tensor(g, tn(il, "ffn_norm.weight")), dry)
+		L.wq = bd_pk_raw(p, gguf_tensor(g, tn(il, "attn_q.weight")), dry)
+		L.wk = bd_pk_raw(p, gguf_tensor(g, tn(il, "attn_k.weight")), dry)
+		L.wv = bd_pk_raw(p, gguf_tensor(g, tn(il, "attn_v.weight")), dry)
+		L.wo = bd_pk_raw(p, gguf_tensor(g, tn(il, "attn_output.weight")), dry)
+		L.q_norm = 0xFFFFFFFF
+		L.k_norm = 0xFFFFFFFF
+		if t := bd_opt_t(g, {tn(il, "attn_q_norm.weight")}); t != nil do L.q_norm = bd_pk_f32(p, t, dry)
+		if t := bd_opt_t(g, {tn(il, "attn_k_norm.weight")}); t != nil do L.k_norm = bd_pk_f32(p, t, dry)
+		L.conv1 = 0xFFFFFFFF
+		L.conv2 = 0xFFFFFFFF
+		if t := bd_opt_t(g, {tn(il, "conv1.weight"), tn(il, "in_block_conv1.weight")}); t != nil do L.conv1 = bd_pk_f32(p, t, dry)
+		if t := bd_opt_t(g, {tn(il, "conv2.weight"), tn(il, "in_block_conv2.weight")}); t != nil do L.conv2 = bd_pk_f32(p, t, dry)
+		L.ffn_gate = bd_pk_raw(p, gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
+		L.ffn_up = bd_pk_raw(p, gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
+		L.ffn_down = bd_pk_raw(p, gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
+		if !dry do uploader_flush(bd.ctx, &p.up)
+	}
+}
+
+// Load a DFlash / DFlash 2 / DSpark GGUF draft model checkpoint.
+dflash_load :: proc(bd: ^BlockDrafter, ctx: ^VkCtx, path: string, n_ctx: u32, p_min: f32 = 0.5) -> bool {
+	bd.ctx = ctx
+	ok: bool
+	bd.gguf, ok = gguf_open(path)
+	if !ok do return false
+	g := &bd.gguf
+
+	arch := "dflash"
+	if v, has := g.kv["general.architecture"]; has {
+		if s, is_s := v.(string); is_s do arch = s
+	}
+	ak :: proc(a, k: string) -> string {return fmt.tprintf("%s.%s", a, k)}
+	bd.n_embd = u32(bd_u_opt(g, {ak(arch, "embedding_length"), "dflash.embedding_length", "dspark.embedding_length"}, 2048))
+	bd.n_layer = u32(bd_u_opt(g, {ak(arch, "block_count"), "dflash.block_count", "dspark.block_count"}, 4))
+	bd.n_head = u32(bd_u_opt(g, {ak(arch, "attention.head_count"), "dflash.attention.head_count"}, 16))
+	bd.n_kv = u32(bd_u_opt(g, {ak(arch, "attention.head_count_kv"), "dflash.attention.head_count_kv"}, u64(bd.n_head)))
+	bd.hd = u32(bd_u_opt(g, {ak(arch, "attention.key_length")}, u64(bd.n_embd / bd.n_head)))
+	bd.n_ff = u32(bd_u_opt(g, {ak(arch, "feed_forward_length")}, u64(bd.n_embd * 3)))
+	bd.block_size = u32(bd_u_opt(g, {ak(arch, "block_size"), "dflash.block_size", "dspark.block_size"}, 8))
+	bd.mask_token_id = i32(bd_u_opt(g, {ak(arch, "mask_token_id"), "dflash.mask_token_id", "dspark.noise_token_id"}, 0))
+	bd.markov_rank = u32(bd_u_opt(g, {"dspark.markov_rank", ak(arch, "markov_rank")}, 256))
+	bd.eps = f32(bd_f_opt(g, {ak(arch, "attention.layer_norm_rms_epsilon")}, 1e-6))
+	bd.rope_base = f32(bd_f_opt(g, {ak(arch, "rope.freq_base")}, 1000000.0))
+	bd.p_min = p_min
+	bd.kv_cap = n_ctx
+
+	for k in ([]string{ak(arch, "target_layer_ids"), "dflash.target_layer_ids", "dspark.target_layer_ids"}) {
+		if v, has := g.kv[k]; has {
+			if arr, is_arr := v.([]GGUF_Value); is_arr {
+				for x in arr do append(&bd.target_layer_ids, int(gv_int(x)))
+				break
+			}
+		}
+	}
+
+	// Auto-detect variant from tensors
+	if bd_opt_t(g, {"markov_w1", "markov_w1.weight", "conf_proj", "conf_proj.weight"}) != nil {
+		bd.variant = .DSpark
+	} else if bd_opt_t(g, {"blk.0.conv1.weight", "blk.0.in_block_conv1.weight"}) != nil {
+		bd.variant = .DFlash2
+	} else {
+		bd.variant = .DFlash
+	}
+
+	bd.layers = make([]BlockDraftLayer, bd.n_layer)
+	p := Packer{ctx = ctx, dst = &bd.weights}
+	bd_pack_weights(bd, &p, true)
+	wsize := align_up(p.off, 256)
+	bd.weights = buffer_create(ctx, max(wsize, 256), .Device)
+	t0 := time.now()
+	p.off = 0
+	uploader_init(ctx, &p.up, 32 << 20)
+	bd_pack_weights(bd, &p, false)
+	uploader_destroy(ctx, &p.up)
+	gguf_close(&bd.gguf)
+
+	// Context KV cache per draft layer
+	kvo: u32 = 0
+	for &L in bd.layers {
+		L.ck_off = kvo; kvo += bd.kv_cap * bd.n_kv * bd.hd
+		L.cv_off = kvo; kvo += bd.kv_cap * bd.n_kv * bd.hd
+	}
+	bd.kvbuf = buffer_create(ctx, max(int(kvo) * 2, 256), .Device)
+
+	// Activation plan for block size B
+	B := bd.block_size
+	o: u32 = 0
+	A :: proc(o: ^u32, n: u32) -> u32 {r := o^; o^ += (n + 63) &~ 63; return r}
+	n_tap := max(u32(len(bd.target_layer_ids)), 1)
+	bd.a_tap = A(&o, n_tap * bd.n_embd)
+	bd.a_ctx = A(&o, bd.n_embd)
+	bd.a_x = A(&o, B * bd.n_embd)
+	bd.a_xn = A(&o, B * bd.n_embd)
+	bd.a_q = A(&o, B * bd.n_head * bd.hd)
+	bd.a_bk = A(&o, B * bd.n_kv * bd.hd)
+	bd.a_bv = A(&o, B * bd.n_kv * bd.hd)
+	bd.a_mid = A(&o, B * max(bd.n_embd, bd.n_head * bd.hd))
+	bd.a_op = A(&o, B * bd.n_embd)
+	bd.a_fg = A(&o, B * bd.n_ff)
+	bd.a_fu = A(&o, B * bd.n_ff)
+	bd.a_fh = A(&o, B * bd.n_ff)
+	bd.a_conf = A(&o, B)
+	bd.acts = buffer_create(ctx, int(o) * 4, .Device)
+	bd.params = buffer_create(ctx, 256, .Device_Host)
+	bd.io = buffer_create(ctx, int(B * bd.n_embd) * 4, .Host)
+
+	bd.p_mv = pipeline_create(ctx, "generic_mv", SPV_GEN_MV)
+	bd.p_gops = pipeline_create(ctx, "generic_ops", SPV_GEN_OPS)
+	bd.p_attn = pipeline_create(ctx, "dflash_attn", SPV_DFLASH_ATTN)
+	bd.p_ops = pipeline_create(ctx, "dflash_ops", SPV_DFLASH_OPS)
+	bd.work_cb = cmd_alloc(ctx)
+
+	fmt.eprintfln("drafter [%v]: %dL d=%d h=%d/%d B=%d taps=%v | %.1f MiB loaded in %.2fs",
+		bd.variant, bd.n_layer, bd.n_embd, bd.n_head, bd.n_kv, bd.block_size, bd.target_layer_ids,
+		f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
+	return true
 }
 
 // DFlash 2 pairwise path selector:

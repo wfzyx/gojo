@@ -1,87 +1,132 @@
 # gojo
 
-An LFM3 inference engine in Odin + Vulkan built on ideas from PHOTON (hierarchical chunk latents with
-bounded local state). Target: LFM3-1.7B Q4_0 GGUF on an RTX 3070 Ti Laptop GPU.
+**A high-performance, Vulkan-only LLM & MoE-offload inference engine written in Odin + GLSL.**
 
-## Design
+`gojo` runs models that exceed VRAM via GPU+CPU hybrid MoE expert offload, speculative decoding, and pre-recorded static Vulkan compute graphs—on both **NVIDIA** and **AMD (RADV)** GPUs—while preserving **exact `llama.cpp` KLD parity**.
 
-**Base engine: LFM3 math, unchanged.** These are PHOTON's inference-system ideas:
+---
 
-- **Bounded local state.** Short-conv layers keep a 6-tap state. Sliding-window attention layers keep a ring
-  buffer (window + ubatch, rounded to 64). Only the 6 global-attention layers grow a KV cache.
-- **Chunk-parallel prefill.**
-  - Tensor-core GEMMs with Q4_0 decoded on load (NV_cooperative_matrix2, vector decode).
-  - One-pass flash attention that folds the 4 query heads of a KV head into tile rows.
-- **Decode.**
-  - Fused matvecs (norm and residual prologues, conv/swiglu epilogues).
-  - A command buffer recorded once and replayed, with the position held in a params buffer.
+## Highlights
 
-**PHOTON sidecar (`model.photon`): chunk drafting with exact verification.** LFM3's final normed hidden state at a
-position is the *chunk latent*. A small local decoder (the sidecar, about 19M params plus the draft head) works
-from that latent:
+- **Fastest Vulkan MoE Offload Engine:** On **Qwen4-35B-A3B UD-Q4_K_M** (35.2 GB model), `gojo` reaches **175.9 t/s** on RX 7900 XT (20 GB) and **72.1 t/s** on RTX 3070 Ti Laptop (8 GB), leading `Strata + MTP` by **+43% to +51%** on AMD and **+5% to +8%** (bit-exact) on NVIDIA.
+- **Exact `llama.cpp` KLD Parity:** Verified across prefill and decode (`KLD 0.0222–0.0244` on Qwen4-35B-A3B vs `0.0232` for `llama.cpp` Vulkan), with bit-exact multi-token speculative verification (`GOJO_SPEC_CHECK` `mean KL = 0.000000`).
+- **Auto-Dispatched Architectures + Universal Generic Fallback:** Reads `general.architecture` from GGUF metadata and dispatches to specialized fast kernels (`qwen4exp`, `lfm2moe`, `lfm3`) or falls back automatically to raw-GGUF **generic Vulkan kernels** (`--generic`) so new architectures run on day 0 with zero weight repacking.
+- **Speculative Decoding:**
+  - **Native MTP** (`--draft N`) with cost-aware adaptive draft length (`SpecCost`) and bit-exact rollback.
+  - **Context N-gram Lookup** (zero-weight prompt/context lookup drafting).
+  - **Unified Block-Parallel Drafter** kernels & loader for **DFlash / DFlash 2 / DSpark** (`-md draft.gguf`, non-causal block attention, 2-tap in-block conv, pairwise path selector, low-rank Markov head, and confidence-scheduled truncation).
+- **Always-On `freeweights` Orthogonal Subspace Projection:** Zero-weight-edit runtime projection ($x \leftarrow x - s \sum_j (x \cdot d_j) d_j$, FP64 double Gram-Schmidt) automatically enabled whenever a compatible `.gguf` direction map is present next to the model or in `~/.cache/llama-decensor/`—zero overhead when absent.
 
-- It autoregressively predicts the next latents and tokens of the chunk. This is PHOTON's top-down local decoder.
-- It runs as a single persistent megakernel: one workgroup per SM, grid barriers between phases, all C draft
-  steps in one dispatch.
-- LFM3 then verifies the whole chunk (C+1 tokens) in one batched pass:
-  - multi-token matvecs that read every weight once;
-  - fused LM-head argmax;
-  - per-token conv-state history, so any accepted prefix can be committed.
-- Every emitted token is LFM3's own greedy choice. Outputs are identical to plain greedy decoding, so there is
-  no KLD change. The sidecar only changes speed.
+---
 
-A whole cycle (commit, draft, verify) is one pre-recorded command buffer. The host writes 5 words and reads back
-C+1 tokens.
+## Benchmarks
 
-## Tools
+### Qwen4-35B-A3B UD-Q4_K_M (35.2 GB, MoE Offload)
 
-- `tools/ref_lfm3.py`: exact float64 reference.
-- `tools/ref_to_kld.py`: writes llama.cpp KLD-base files.
-- `gojo gendata`: self-distillation data (greedy continuations plus per-position latents).
-- `tools/train_sidecar.py`: trains the sidecar (PyTorch). It unrolls on its own predicted latents.
-- `tools/export_sidecar.py`: converts a checkpoint to the `.photon` format (Q4_0, repacked for gojo).
+5-prompt interleaved decode means (512 greedy tokens: `q4bench`, `qchat0`, `qchat1`, `qchat3`, `qchat5`):
 
-## Commands
+| Engine | Tower (RX 7900 XT 20 GB) | Laptop (RTX 3070 Ti 8 GB) | KLD vs llama.cpp CUDA base |
+|---|---:|---:|---|
+| **gojo `--draft 1` (cold `rep 0`, no profile)** | **166.9 t/s** | 66.5 t/s | `0.0222–0.0226` (lap), `0.0243–0.0244` (tower) |
+| **gojo `--draft 1` (cold `rep 0`, profiled)** | **170.9 t/s** | **70.3 t/s** | same |
+| **gojo `--draft 1` (warm `rep 1`, no prof / prof)** | **175.9** / 173.3 t/s | 70.3 / **71.2 t/s** | same |
+| **gojo `--draft 3` (adaptive, cold / warm)** | **168.4 / 175.8 t/s** | 67.3 / **72.1 t/s** | same |
+| **gojo plain (`--draft 0`, cold / warm)** | **131.6 / 135.6 t/s** | 62.0 / 62.8 t/s | same |
+| Strata + MTP (`--spec 3 --spec-min-p 0.5`, default) | 116.4 t/s | 71.0 t/s *(non-exact `ADAPT_FETCH=2`)* | unmeasurable |
+| Strata + MTP (`STRATA_ADAPT_FETCH=0`, bit-exact) | — | 66.8 t/s | unmeasurable |
+| PolyStrata (default MTP) | 107.8 t/s | 64.2 t/s | `0.0279` |
+| llama.cpp Vulkan | 61.9 t/s | ~19–33 t/s | `0.0232` |
 
+### LFM3-1.7B Q4_0 (Dense, RTX 3070 Ti Laptop 8 GB)
+
+| Metric | gojo | llama.cpp Vulkan | Delta |
+|---|---:|---:|---:|
+| Prefill `pp512` | 10.10–10.33k t/s | 9.36–10.04k t/s | **+5%** |
+| Decode `tg64` (plain) | 258–262 t/s | 213–218 t/s | **+21%** |
+| Decode (6 chat prompts, PHOTON sidecar) | 333–377 t/s | 205–213 t/s | **+70%** |
+| KLD vs BF16 (wikitext, 40×512) | `0.1992` | `0.1994` | same |
+
+---
+
+## Building
+
+Requirements: `odin`, `glslc` (shaderc), `cc` (C compiler with AVX2/F16C), and a Vulkan 1.3 driver (`libvulkan.so.1`).
+
+```bash
+# Native build -> build/gojo
+./build.sh
+
+# Portable x86-64-v3 build (for deploying to another Linux machine) -> build/gojo-port
+PORTABLE=1 ./build.sh
 ```
-gojo bench    -m model.gguf [-p 512] [-n 128]
-gojo kld      -m model.gguf -f base.kld
-gojo specgen  -m model.gguf --sidecar model.photon --tokens 1,2,3 [-n 256] [--chunk 7]
-gojo spectest -m model.gguf --tokens ...    (verification exactness test with an oracle drafter)
+
+---
+
+## Usage
+
+Architectures are auto-dispatched from GGUF `general.architecture` (`qwen4exp`, `lfm2moe`, `lfm3`, or `generic` fallback):
+
+```bash
+# Generate tokens (auto-dispatches fast kernels or generic fallback)
+./build/gojo gen -m model.gguf -f prompt.ids -n 512 -r 2 --draft 3
+
+# Force the universal generic reference driver (any quant: F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS)
+./build/gojo gen --generic -m model.gguf --tokens 1,2,3 -n 64 --draft 4
+
+# Measure KL divergence vs a llama.cpp .kld baseline (add GOJO_KLD_DECODE=1 for decode KLD)
+./build/gojo kld -m model.gguf -f base.kld --chunks 4
+
+# Verify bit-exact multi-token speculative verification (must report mean KL 0.000000)
+GOJO_NOADAPT=1 GOJO_SPEC_CHECK=4,2,1,3,4,1,1,2,4,3 ./build/gojo gen -m model.gguf -f prompt.ids
+
+# Run built-in GPU self-tests
+./build/gojo fw-test      # freeweights FP64 Gram-Schmidt + ortho_proj.comp
+./build/gojo draft-test   # N-gram lookup + DFlash / DFlash 2 / DSpark GPU kernels
 ```
 
-## Adaptive cycles
+### Key Environment Variables
 
-The engine measures tokens/second for each cycle type as it runs, then uses whichever is fastest at the moment:
-- **Drafter:** the sidecar drafts the chunk and LFM3 checks it.
-- **Context lookup:** if the last 3 tokens appeared earlier, the tokens that followed them are proposed and checked.
-- **Single-token:** a 1-token check (fused LM-head argmax, with no copy of the logits back to the host). It runs a
-  little faster than plain decoding.
+| Variable | Description |
+|---|---|
+| `GOJO_PROF=1` / `GOJO_PROF_T=T` | Print per-kernel GPU timestamp breakdown for `T=1` (or `T`-token verify). |
+| `GOJO_SPEC_CHECK=4,2,1,...` | Verify multi-token decode logits match `T=1` decode bit-for-bit (`KL = 0`). |
+| `GOJO_KLD_DECODE=1` | Evaluate KLD using the decode path instead of batched prefill. |
+| `GOJO_MOE_PROFILE=file` | Load initial MoE expert cache ranking (`GOJO_MOE_PROFILE_OUT=file` writes it). |
+| `GOJO_DECAY` / `GOJO_MARGIN` / `GOJO_SPARE` | Tune MoE expert cache adaptivity (defaults: `0.95` / `1.0` / `20`). |
+| `GOJO_FREEWEIGHTS=path` / `GOJO_FW_SCALE=f` | Override auto-discovered `freeweights` `.gguf` map or projection strength (default `1.0`; `0` disables). |
+| `GOJO_NO_SDMA=1` | Opt out of automatic `RADV_EXPERIMENTAL=transfer_queue` on AMD RADV. |
 
-It tries the drafter again from time to time. On ordinary chat text the drafter rarely pays off, so the engine mostly
-runs single-token cycles. On text that repeats its context, it runs drafter and lookup cycles.
+---
 
-## Results (RTX 3070 Ti Laptop, on AC power, LFM3-1.7B-QAD-Q4_0, llama.cpp Vulkan with flash attention)
+## Architecture & Adding New Models
 
-| | gojo | llama.cpp | gojo vs llama.cpp |
-|---|---|---|---|
-| Prefill pp512 (3 alternating runs) | 10.10–10.33k t/s | 9.36–10.04k t/s | +5% (+1–8% per pair) |
-| Prefill pp4096 (3 alternating runs, 1024-token batches) | 9.44–9.86k t/s | 8.99–9.37k t/s | +5% (+1–5% per pair) |
-| Decode tg64 (bench, plain decoding) | 258–262 t/s | 213–218 t/s | +21% |
-| Decode, 6 chat prompts, 256 tokens (eval time of the 255 tokens after the first, both engines) | 333–377 t/s (PHOTON engine, drafter tf2, adaptive) | 205–213 t/s (llama-completion, greedy, --ignore-eos) | +70% |
-| Peak VRAM, 4096 context | 1218 MiB with the tf2 sidecar (1153 MiB without) | 1322–1330 MiB | −8% (−13% without the sidecar) |
-| Decode, same 6 chat prompts, PHOTON drafter only (prompt lookup off) | 332–371 t/s (plain decoding on the same runs: 252–256 t/s) | 205–213 t/s | +68% (+38% over gojo's plain decoding) |
-| KLD vs BF16 (wikitext, 40×512) | 0.1992 | 0.1994 | −0.1% (same) |
+`gojo` uses a **two-tier architecture** so community contributors can onboard any new model in hours without sacrificing flagship speed:
 
-Percentages compare range midpoints. Prefill gojo led in every alternating pair (pp512 by 1–8%, pp4096 by 1–5%). Both engines' prefill matmuls run at
-about 35 TFLOPS, roughly this GPU's tensor-core peak, so the lead comes from the work around them. The drafter-only
-row shows what the PHOTON sidecar contributes by itself: +30–45% over plain decoding.
+1. **Generic Reference Driver (`src/generic.odin`, `shaders/generic_*.comp`):**
+   Reads raw GGUF bytes directly with zero weight repacking and zero shape/alignment constraints. Use `--generic` to get day-0 inference and exact KLD parity against `llama.cpp`.
+2. **Specialized Arch Backends (`src/<arch>.odin`, `shaders/<arch>_*.comp`):**
+   Pre-recorded static Vulkan command buffers over a single 5-buffer descriptor set (`weights`, `acts`, `kvbuf`, `params`, `io`), repacked coalesced `uvec4` quant layouts, fused prologues/epilogues, split-K attention, and GPU+CPU MoE offload with lock-free mailboxes.
 
-The speculative path emits only tokens the LFM3 check picks as its greedy choice. In one of 6 chat runs it differed
-from gojo's plain decoding path at token 197, where the top two logits were 0.0014 apart. The batched check sums in a
-different order from single-token decoding, so it can flip ties that close. The check pass's logits are within
-KLD ~4e-6 of the decode path.
+See **[skills/gojo-kernel-authoring/SKILL.md](skills/gojo-kernel-authoring/SKILL.md)** for the full step-by-step guide (including NVIDIA/AMD Vulkan tuning rules, shared-memory bank-conflict avoidance, MoE mailbox visibility, and pre-commit verification gates) usable by both humans and coding agents.
 
-On text that repeats its context, lookup and drafter cycles reach 3–5 accepted tokens per cycle and 500–700 t/s. Do not
-benchmark on raw wikitext continuations: LFM3's greedy output there collapses into loops, which inflates every
-speculative number.
+---
+
+## Repository Layout
+
+```text
+gojo/
+├── build.sh                          # Compiles GLSL -> SPIR-V, C CPU workers, and Odin host
+├── src/
+│   ├── main.odin                     # Unified arch-dispatched CLI
+│   ├── vkctx.odin                    # Vulkan 1.3 compute + async transfer queue context
+│   ├── gguf.odin                     # Zero-copy mmap GGUF v3 reader
+│   ├── generic.odin                  # Universal raw-GGUF reference driver (--generic)
+│   ├── freeweights.odin              # Always-on orthogonal subspace projection loader & hook
+│   ├── drafter.odin                  # N-gram lookup + DFlash / DFlash 2 / DSpark drafter
+│   ├── qx.odin / qx_prefill.odin     # qwen4exp specialized MoE offload + MTP backend
+│   ├── moe.odin / moe_prefill.odin   # lfm2moe specialized MoE offload backend
+│   └── model.odin / prefill.odin     # lfm3 specialized dense + PHOTON sidecar backend
+├── cpu/                              # AVX2/F16C C worker pools for offloaded MoE experts
+├── shaders/                          # GLSL 4.60 compute shaders (generic_*, ortho_proj, dflash_*, qx_*, moe_*, lfm3)
+└── skills/gojo-kernel-authoring/     # Agent & contributor skill for authoring fast arch kernels
+```
