@@ -7,14 +7,15 @@
 //   mode == 0 (matvec/matmul): (N, M, 1), local_size_x = 64. Y[t, n] = dot(W[n, :], X[t, :]) (+ optional bias/add)
 //   mode == 1 (embed lookup):  (1, M, 1), local_size_x = 64. Y[t, 0..K-1] = dequant(W[p_tokens[t], :])
 #include "common.glsl"
+#extension GL_EXT_buffer_reference : require
 
-layout(binding = 0, std430) readonly buffer WU8 { uint8_t w_u8[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { uint u[]; };
 
 layout(local_size_x = 64) in;
 
 layout(push_constant) uniform PC {
-    uint  w_byte_lo; // byte offset of weight tensor in binding 0 (low 32 bits)
-    uint  w_byte_hi; // byte offset high 32 bits (for >4 GiB weight buffers)
+    uint  w_byte_lo; // 64-bit GPU BDA of weight tensor (low 32 bits)
+    uint  w_byte_hi; // 64-bit GPU BDA of weight tensor (high 32 bits)
     uint  w_type;    // GGML_Type enum
     uint  N;         // output rows (or vocab size for embed)
     uint  K;         // inner dimension
@@ -32,17 +33,17 @@ const float KVALUES_IQ4NL[16] = float[16](
        1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
 );
 
-// Read bytes via w_u32[] (addresses up to 16 GiB with 32-bit GLSL index)
-uint rd_u8(uint64_t b)  { return (w_u32[uint(b >> 2ul)] >> ((uint(b) & 3u) * 8u)) & 255u; }
-int  rd_i8(uint64_t b)  { uint v = rd_u8(b); return v >= 128u ? int(v) - 256 : int(v); }
-uint rd_u16(uint64_t b) { return rd_u8(b) | (rd_u8(b + 1ul) << 8u); }
-uint rd_u32(uint64_t b) {
-    return rd_u8(b) | (rd_u8(b + 1ul) << 8u) |
-           (rd_u8(b + 2ul) << 16u) | (rd_u8(b + 3ul) << 24u);
+// Read bytes via 64-bit BDA (no 4 GiB maxStorageBufferRange limit)
+uint rd_u8(WRef w, uint64_t b)  { return (w.u[uint(b >> 2ul)] >> ((uint(b) & 3u) * 8u)) & 255u; }
+int  rd_i8(WRef w, uint64_t b)  { uint v = rd_u8(w, b); return v >= 128u ? int(v) - 256 : int(v); }
+uint rd_u16(WRef w, uint64_t b) { return rd_u8(w, b) | (rd_u8(w, b + 1ul) << 8u); }
+uint rd_u32(WRef w, uint64_t b) {
+    return rd_u8(w, b) | (rd_u8(w, b + 1ul) << 8u) |
+           (rd_u8(w, b + 2ul) << 16u) | (rd_u8(w, b + 3ul) << 24u);
 }
-float rd_f16(uint64_t b)  { return unpackHalf2x16(rd_u16(b)).x; }
-float rd_bf16(uint64_t b) { return uintBitsToFloat(rd_u16(b) << 16u); }
-float rd_f32(uint64_t b)  { return uintBitsToFloat(rd_u32(b)); }
+float rd_f16(WRef w, uint64_t b)  { return unpackHalf2x16(rd_u16(w, b)).x; }
+float rd_bf16(WRef w, uint64_t b) { return uintBitsToFloat(rd_u16(w, b) << 16u); }
+float rd_f32(WRef w, uint64_t b)  { return uintBitsToFloat(rd_u32(w, b)); }
 
 uint row_bytes(uint ty, uint k) {
     if (ty == 0u)  return k * 4u;               // F32
@@ -58,18 +59,18 @@ uint row_bytes(uint ty, uint k) {
     return k * 4u;
 }
 
-// Dequantize one element k of a row starting at byte offset `row_b`.
-float dequant_elem(uint ty, uint64_t row_b, uint k) {
-    if (ty == 0u)  return rd_f32(row_b + uint64_t(k) * 4ul);
-    if (ty == 1u)  return rd_f16(row_b + uint64_t(k) * 2ul);
-    if (ty == 30u) return rd_bf16(row_b + uint64_t(k) * 2ul);
+// Dequantize one element k of a row starting at relative byte offset `row_b`.
+float dequant_elem(WRef w, uint ty, uint64_t row_b, uint k) {
+    if (ty == 0u)  return rd_f32(w, row_b + uint64_t(k) * 4ul);
+    if (ty == 1u)  return rd_f16(w, row_b + uint64_t(k) * 2ul);
+    if (ty == 30u) return rd_bf16(w, row_b + uint64_t(k) * 2ul);
     if (ty == 2u) {
         // Q4_0: 32 elems / 18 bytes: f16 d, 16 bytes qs
         uint blk = k >> 5u;
         uint j = k & 31u;
         uint64_t p = row_b + uint64_t(blk) * 18ul;
-        float d = rd_f16(p);
-        uint q = rd_u8(p + 2ul + uint64_t(j & 15u));
+        float d = rd_f16(w, p);
+        uint q = rd_u8(w, p + 2ul + uint64_t(j & 15u));
         int v = int((j < 16u) ? (q & 15u) : (q >> 4u)) - 8;
         return d * float(v);
     }
@@ -78,15 +79,15 @@ float dequant_elem(uint ty, uint64_t row_b, uint k) {
         uint blk = k >> 5u;
         uint j = k & 31u;
         uint64_t p = row_b + uint64_t(blk) * 34ul;
-        return rd_f16(p) * float(rd_i8(p + 2ul + uint64_t(j)));
+        return rd_f16(w, p) * float(rd_i8(w, p + 2ul + uint64_t(j)));
     }
     if (ty == 20u) {
         // IQ4_NL: 32 elems / 18 bytes: f16 d, 16 bytes qs (LUT)
         uint blk = k >> 5u;
         uint j = k & 31u;
         uint64_t p = row_b + uint64_t(blk) * 18ul;
-        float d = rd_f16(p);
-        uint q = rd_u8(p + 2ul + uint64_t(j & 15u));
+        float d = rd_f16(w, p);
+        uint q = rd_u8(w, p + 2ul + uint64_t(j & 15u));
         uint idx = (j < 16u) ? (q & 15u) : (q >> 4u);
         return d * KVALUES_IQ4NL[idx];
     }
@@ -95,19 +96,19 @@ float dequant_elem(uint ty, uint64_t row_b, uint k) {
         uint blk = k >> 8u;
         uint j = k & 255u;
         uint64_t p = row_b + uint64_t(blk) * 144ul;
-        float d = rd_f16(p);
-        float dmin = rd_f16(p + 2ul);
+        float d = rd_f16(w, p);
+        float dmin = rd_f16(w, p + 2ul);
         uint sb = j >> 5u; // 0..7 (32-elem sub-block)
         uint sc, mn;
         if (sb < 4u) {
-            sc = rd_u8(p + 4ul + uint64_t(sb)) & 63u;
-            mn = rd_u8(p + 8ul + uint64_t(sb)) & 63u;
+            sc = rd_u8(w, p + 4ul + uint64_t(sb)) & 63u;
+            mn = rd_u8(w, p + 8ul + uint64_t(sb)) & 63u;
         } else {
-            sc = (rd_u8(p + 12ul + uint64_t(sb - 4u)) & 15u) | ((rd_u8(p + 4ul + uint64_t(sb - 4u)) >> 6u) << 4u);
-            mn = (rd_u8(p + 12ul + uint64_t(sb - 4u)) >> 4u) | ((rd_u8(p + 8ul + uint64_t(sb - 4u)) >> 6u) << 4u);
+            sc = (rd_u8(w, p + 12ul + uint64_t(sb - 4u)) & 15u) | ((rd_u8(w, p + 4ul + uint64_t(sb - 4u)) >> 6u) << 4u);
+            mn = (rd_u8(w, p + 12ul + uint64_t(sb - 4u)) >> 4u) | ((rd_u8(w, p + 8ul + uint64_t(sb - 4u)) >> 6u) << 4u);
         }
         uint pair = sb >> 1u; // 0..3 (64-elem pair sharing 32 bytes)
-        uint qbyte = rd_u8(p + 16ul + uint64_t(pair * 32u + (j & 31u)));
+        uint qbyte = rd_u8(w, p + 16ul + uint64_t(pair * 32u + (j & 31u)));
         uint q = ((sb & 1u) == 0u) ? (qbyte & 15u) : (qbyte >> 4u);
         return d * float(sc) * float(q) - dmin * float(mn);
     }
@@ -116,21 +117,21 @@ float dequant_elem(uint ty, uint64_t row_b, uint k) {
         uint blk = k >> 8u;
         uint j = k & 255u;
         uint64_t p = row_b + uint64_t(blk) * 176ul;
-        float d = rd_f16(p);
-        float dmin = rd_f16(p + 2ul);
+        float d = rd_f16(w, p);
+        float dmin = rd_f16(w, p + 2ul);
         uint sb = j >> 5u;
         uint sc, mn;
         if (sb < 4u) {
-            sc = rd_u8(p + 4ul + uint64_t(sb)) & 63u;
-            mn = rd_u8(p + 8ul + uint64_t(sb)) & 63u;
+            sc = rd_u8(w, p + 4ul + uint64_t(sb)) & 63u;
+            mn = rd_u8(w, p + 8ul + uint64_t(sb)) & 63u;
         } else {
-            sc = (rd_u8(p + 12ul + uint64_t(sb - 4u)) & 15u) | ((rd_u8(p + 4ul + uint64_t(sb - 4u)) >> 6u) << 4u);
-            mn = (rd_u8(p + 12ul + uint64_t(sb - 4u)) >> 4u) | ((rd_u8(p + 8ul + uint64_t(sb - 4u)) >> 6u) << 4u);
+            sc = (rd_u8(w, p + 12ul + uint64_t(sb - 4u)) & 15u) | ((rd_u8(w, p + 4ul + uint64_t(sb - 4u)) >> 6u) << 4u);
+            mn = (rd_u8(w, p + 12ul + uint64_t(sb - 4u)) >> 4u) | ((rd_u8(w, p + 8ul + uint64_t(sb - 4u)) >> 6u) << 4u);
         }
         uint pair = sb >> 1u;
-        uint qbyte = rd_u8(p + 48ul + uint64_t(pair * 32u + (j & 31u)));
+        uint qbyte = rd_u8(w, p + 48ul + uint64_t(pair * 32u + (j & 31u)));
         uint ql = ((sb & 1u) == 0u) ? (qbyte & 15u) : (qbyte >> 4u);
-        uint qh = (rd_u8(p + 16ul + uint64_t(j & 31u)) >> sb) & 1u;
+        uint qh = (rd_u8(w, p + 16ul + uint64_t(j & 31u)) >> sb) & 1u;
         return d * float(sc) * float(ql | (qh << 4u)) - dmin * float(mn);
     }
     if (ty == 14u) {
@@ -138,18 +139,18 @@ float dequant_elem(uint ty, uint64_t row_b, uint k) {
         uint blk = k >> 8u;
         uint j = k & 255u;
         uint64_t p = row_b + uint64_t(blk) * 210ul;
-        float d = rd_f16(p + 208ul);
+        float d = rd_f16(w, p + 208ul);
         uint half_i = j >> 7u;      // 0..1 (128-elem half)
         uint rem = j & 127u;
         uint quad = rem >> 5u;      // 0..3 (32-elem quarter)
         uint l = rem & 31u;
         uint ql_off = half_i * 64u + (quad & 1u) * 32u + l;
         uint qh_off = half_i * 32u + l;
-        uint ql_b = rd_u8(p + uint64_t(ql_off));
+        uint ql_b = rd_u8(w, p + uint64_t(ql_off));
         uint ql = (quad < 2u) ? (ql_b & 15u) : (ql_b >> 4u);
-        uint qh = (rd_u8(p + 128ul + uint64_t(qh_off)) >> (quad * 2u)) & 3u;
+        uint qh = (rd_u8(w, p + 128ul + uint64_t(qh_off)) >> (quad * 2u)) & 3u;
         int q = int(ql | (qh << 4u)) - 32;
-        int sc = rd_i8(p + 192ul + uint64_t(j >> 4u));
+        int sc = rd_i8(w, p + 192ul + uint64_t(j >> 4u));
         return d * float(sc) * float(q);
     }
     if (ty == 23u) {
@@ -157,14 +158,14 @@ float dequant_elem(uint ty, uint64_t row_b, uint k) {
         uint blk = k >> 8u;
         uint j = k & 255u;
         uint64_t p = row_b + uint64_t(blk) * 136ul;
-        float d = rd_f16(p);
+        float d = rd_f16(w, p);
         uint sb = j >> 5u; // 0..7
-        uint sh = rd_u16(p + 2ul);
-        uint sl = rd_u8(p + 4ul + uint64_t(sb >> 1u));
+        uint sh = rd_u16(w, p + 2ul);
+        uint sl = rd_u8(w, p + 4ul + uint64_t(sb >> 1u));
         uint sl4 = ((sb & 1u) == 0u) ? (sl & 15u) : (sl >> 4u);
         uint sh2 = (sh >> (2u * sb)) & 3u;
         int ls = int(sl4 | (sh2 << 4u)) - 32;
-        uint qbyte = rd_u8(p + 8ul + uint64_t(sb * 16u + (j & 15u)));
+        uint qbyte = rd_u8(w, p + 8ul + uint64_t(sb * 16u + (j & 15u)));
         uint idx = ((j & 31u) < 16u) ? (qbyte & 15u) : (qbyte >> 4u);
         return d * float(ls) * KVALUES_IQ4NL[idx];
     }
@@ -176,17 +177,17 @@ shared float s_red[4];
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint t = gl_WorkGroupID.y;
-    uint64_t w_base = (uint64_t(w_byte_hi) << 32ul) | uint64_t(w_byte_lo);
+    WRef w = WRef((uint64_t(w_byte_hi) << 32ul) | uint64_t(w_byte_lo));
     uint64_t rb = uint64_t(row_bytes(w_type, K));
 
     if (mode == 1u) {
         // Embed lookup: row = p_tokens[t]
         uint tok = uint(p_tokens[t]);
-        uint64_t row_b = w_base + uint64_t(tok) * rb;
+        uint64_t row_b = uint64_t(tok) * rb;
         uint ys = (y_stride != 0u) ? y_stride : K;
         uint ybase = y_off + t * ys;
         for (uint k = tid; k < K; k += 64u) {
-            act[ybase + k] = dequant_elem(w_type, row_b, k) * scale;
+            act[ybase + k] = dequant_elem(w, w_type, row_b, k) * scale;
         }
         return;
     }
@@ -196,11 +197,11 @@ void main() {
     uint xs = (x_stride != 0u) ? x_stride : K;
     uint ys = (y_stride != 0u) ? y_stride : N;
     uint xbase = x_off + t * xs;
-    uint64_t row_b = w_base + uint64_t(n) * rb;
+    uint64_t row_b = uint64_t(n) * rb;
 
     float acc = 0.0;
     for (uint k = tid; k < K; k += 64u) {
-        acc += dequant_elem(w_type, row_b, k) * act[xbase + k];
+        acc += dequant_elem(w, w_type, row_b, k) * act[xbase + k];
     }
     acc = subgroupAdd(acc);
     uint n_sg = 64u / gl_SubgroupSize;

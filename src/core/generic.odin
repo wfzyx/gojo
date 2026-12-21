@@ -165,6 +165,7 @@ GenModel :: struct {
 	// host scratch buffers for CPU-offloaded dense layers & MoE experts
 	hx, hxn, hq, hk, hv, hagate, hbcx, hmid, hop, hfg, hfu, hfh, hrouter, heout: []f32,
 	weights, acts, kvbuf, params, io: Buffer,
+	w_bda:        u64,
 	act:          GenAct,
 	p_mv, p_ops, p_attn: Pipeline,
 	fw:           FreeWeights,
@@ -371,31 +372,59 @@ vk_vram_bytes :: proc(ctx: ^VkCtx) -> int {
 @(private = "file")
 gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 	g := &m.gguf
-	m.tok_embd = gen_pk_raw(p, gguf_tensor(g, "token_embd.weight"), dry)
+	tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
+
+	// Phase 1: Pack all small F32 tensors (norms, biases, conv_w, rope_freqs, freeweights) FIRST
+	// so every w_f32[] descriptor offset stays in the first few MiB (well below 4 GiB maxStorageBufferRange).
 	m.output_norm = gen_pk_f32(p, gguf_tensor(g, "output_norm.weight"), dry)
-	if ot := gen_opt_t(g, "output.weight"); ot != nil {
-		m.output = gen_pk_raw(p, ot, dry)
-	} else {
-		m.output = m.tok_embd // tied embeddings
-	}
 	if rf := gen_opt_t(g, "rope_freqs.weight"); rf != nil {
 		m.rope_freqs = gen_pk_f32(p, rf, dry)
 		if !dry && m.n_gpu < m.n_layer do m.h_rope_freqs = gen_tensor_to_f32(rf)
 	} else {
 		m.rope_freqs = 0xFFFFFFFF
 	}
+	for il in 0 ..< int(m.n_layer) {
+		L := &m.layers[il]
+		if !L.on_gpu do continue
+		L.attn_norm = gen_pk_f32(p, gguf_tensor(g, tn(il, "attn_norm.weight")), dry)
+		L.ffn_norm = gen_pk_f32(p, gguf_tensor(g, tn(il, "ffn_norm.weight")), dry)
+		if t := gen_opt_t(g, tn(il, "post_attention_norm.weight")); t != nil do L.post_attn_norm = gen_pk_f32(p, t, dry)
+		else do L.post_attn_norm = 0xFFFFFFFF
+		if t := gen_opt_t(g, tn(il, "post_ffw_norm.weight")); t != nil do L.post_ffn_norm = gen_pk_f32(p, t, dry)
+		else do L.post_ffn_norm = 0xFFFFFFFF
+		if !L.is_mla && !L.is_gdn {
+			if !L.is_attn {
+				L.conv_w = gen_pk_f32(p, gguf_tensor(g, tn(il, "shortconv.conv.weight")), dry)
+			} else {
+				if t := gen_opt_t(g, tn(il, "attn_q_norm.weight")); t != nil do L.q_norm = gen_pk_f32(p, t, dry)
+				else do L.q_norm = 0xFFFFFFFF
+				if t := gen_opt_t(g, tn(il, "attn_k_norm.weight")); t != nil do L.k_norm = gen_pk_f32(p, t, dry)
+				else do L.k_norm = 0xFFFFFFFF
+				if b := gen_opt_t(g, tn(il, "attn_q.bias")); b != nil do L.wq.bias_off = gen_pk_f32(p, b, dry)
+				else do L.wq.bias_off = 0xFFFFFFFF
+				if b := gen_opt_t(g, tn(il, "attn_k.bias")); b != nil do L.wk.bias_off = gen_pk_f32(p, b, dry)
+				else do L.wk.bias_off = 0xFFFFFFFF
+				if b := gen_opt_t(g, tn(il, "attn_v.bias")); b != nil do L.wv.bias_off = gen_pk_f32(p, b, dry)
+				else do L.wv.bias_off = 0xFFFFFFFF
+				if b := gen_opt_t(g, tn(il, "attn_output.bias")); b != nil do L.wo.bias_off = gen_pk_f32(p, b, dry)
+				else do L.wo.bias_off = 0xFFFFFFFF
+			}
+		}
+	}
+	freeweights_pack(&m.fw, p, dry)
+	if !dry do uploader_flush(m.ctx, &p.up)
+
+	// Phase 2: Pack large quantized weight matrices (addressed via 64-bit BDA, no 4 GiB limit).
+	m.tok_embd = gen_pk_raw(p, gguf_tensor(g, "token_embd.weight"), dry)
+	if ot := gen_opt_t(g, "output.weight"); ot != nil {
+		m.output = gen_pk_raw(p, ot, dry)
+	} else {
+		m.output = m.tok_embd // tied embeddings
+	}
 
 	for il in 0 ..< int(m.n_layer) {
 		L := &m.layers[il]
-		tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
 		if L.on_gpu {
-			L.attn_norm = gen_pk_f32(p, gguf_tensor(g, tn(il, "attn_norm.weight")), dry)
-			L.ffn_norm = gen_pk_f32(p, gguf_tensor(g, tn(il, "ffn_norm.weight")), dry)
-			if t := gen_opt_t(g, tn(il, "post_attention_norm.weight")); t != nil do L.post_attn_norm = gen_pk_f32(p, t, dry)
-			else do L.post_attn_norm = 0xFFFFFFFF
-			if t := gen_opt_t(g, tn(il, "post_ffw_norm.weight")); t != nil do L.post_ffn_norm = gen_pk_f32(p, t, dry)
-			else do L.post_ffn_norm = 0xFFFFFFFF
-
 			if L.is_mla {
 				if !dry do L.mla = gen_load_mla(g, il, m.n_ctx, m.q_lora_rank, m.kv_lora_rank, m.qk_nope_hd, m.qk_rope_hd, m.v_hd_mla)
 			} else if L.is_gdn {
@@ -411,20 +440,16 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 				}
 			} else if !L.is_attn {
 				L.in_proj = gen_pk_raw(p, gguf_tensor(g, tn(il, "shortconv.in_proj.weight")), dry)
-				L.conv_w = gen_pk_f32(p, gguf_tensor(g, tn(il, "shortconv.conv.weight")), dry)
 				L.out_proj = gen_pk_raw(p, gguf_tensor(g, tn(il, "shortconv.out_proj.weight")), dry)
 			} else {
-				L.wq = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_q.weight")), dry, gen_opt_t(g, tn(il, "attn_q.bias")))
-				L.wk = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_k.weight")), dry, gen_opt_t(g, tn(il, "attn_k.bias")))
-				L.wv = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_v.weight")), dry, gen_opt_t(g, tn(il, "attn_v.bias")))
-				L.wo = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_output.weight")), dry, gen_opt_t(g, tn(il, "attn_output.bias")))
+				qb, kb, vb, ob := L.wq.bias_off, L.wk.bias_off, L.wv.bias_off, L.wo.bias_off
+				L.wq = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_q.weight")), dry); L.wq.bias_off = qb
+				L.wk = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_k.weight")), dry); L.wk.bias_off = kb
+				L.wv = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_v.weight")), dry); L.wv.bias_off = vb
+				L.wo = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_output.weight")), dry); L.wo.bias_off = ob
 				if gt := gen_opt_t(g, tn(il, "attn_gate.weight")); gt != nil {
 					L.wgate = gen_pk_raw(p, gt, dry)
 				}
-				if t := gen_opt_t(g, tn(il, "attn_q_norm.weight")); t != nil do L.q_norm = gen_pk_f32(p, t, dry)
-				else do L.q_norm = 0xFFFFFFFF
-				if t := gen_opt_t(g, tn(il, "attn_k_norm.weight")); t != nil do L.k_norm = gen_pk_f32(p, t, dry)
-				else do L.k_norm = 0xFFFFFFFF
 			}
 			if !L.is_moe {
 				L.ffn_gate = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
@@ -473,7 +498,6 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 			}
 		}
 	}
-	freeweights_pack(&m.fw, p, dry)
 }
 
 generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32, gpu_layers: int = -1, threads: int = 0) -> bool {
@@ -599,7 +623,8 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	p := Packer{ctx = ctx, dst = &m.weights}
 	gen_load_weights(m, &p, true)
 	wsize := align_up(p.off, 256)
-	m.weights = buffer_create(ctx, max(wsize, 256), .Device)
+	m.weights = buffer_create(ctx, max(wsize, 256), .Device, bda = true)
+	m.w_bda = buffer_address(ctx, m.weights)
 	t0 := time.now()
 	p.off = 0
 	uploader_init(ctx, &p.up, 64 << 20)
@@ -716,8 +741,9 @@ generic_reset :: proc(m: ^GenModel) {
 
 @(private = "file")
 gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, mode: u32 = 0, scale: f32 = 1.0) {
+	addr := m.w_bda + W.byte_off
 	push := [12]u32{
-		u32(W.byte_off), u32(W.byte_off >> 32), u32(W.type), W.N, W.K,
+		u32(addr), u32(addr >> 32), u32(W.type), W.N, W.K,
 		x_off, y_off, mode, 0, 0, f32w(scale), W.bias_off,
 	}
 	gx := mode == 1 ? u32(1) : W.N

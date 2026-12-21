@@ -377,8 +377,10 @@ buffer_destroy :: proc(ctx: ^VkCtx, b: ^Buffer) {
 vk_bind_buffers :: proc(ctx: ^VkCtx, bufs: [NUM_BINDINGS]^Buffer) {
 	infos: [NUM_BINDINGS]vk.DescriptorBufferInfo
 	writes: [NUM_BINDINGS]vk.WriteDescriptorSet
+	max_range := u64(ctx.props.limits.maxStorageBufferRange) & ~u64(255)
 	for i in 0 ..< NUM_BINDINGS {
-		infos[i] = {buffer = bufs[i].buf, offset = 0, range = vk.DeviceSize(vk.WHOLE_SIZE)}
+		rng := u64(bufs[i].size) > max_range ? vk.DeviceSize(max_range) : vk.DeviceSize(vk.WHOLE_SIZE)
+		infos[i] = {buffer = bufs[i].buf, offset = 0, range = rng}
 		writes[i] = {
 			sType           = .WRITE_DESCRIPTOR_SET,
 			dstSet          = ctx.desc_set,
