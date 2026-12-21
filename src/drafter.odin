@@ -9,6 +9,7 @@ package gojo
 
 import "core:fmt"
 import "core:math"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:time"
@@ -116,7 +117,7 @@ BlockDrafter :: struct {
 	kv_cap:             u32,
 	// activation offsets (f32)
 	a_tap, a_ctx, a_x, a_xn, a_q, a_bk, a_bv, a_mid, a_op, a_fg, a_fu, a_fh: u32,
-	a_logits, a_markov, a_cfeat, a_conf, a_prev: u32,
+	a_logits, a_markov, a_cfeat, a_conf, a_prev, a_cand, a_xq, a_xd: u32,
 }
 
 @(private = "file")
@@ -400,6 +401,10 @@ dflash_load :: proc(bd: ^BlockDrafter, ctx: ^VkCtx, path: string, n_ctx: u32, p_
 	bd.a_cfeat = A(&o, bd.n_embd + max(bd.markov_rank, 64))
 	bd.a_conf = A(&o, B)
 	bd.a_prev = A(&o, 64)
+	bd.a_cand = A(&o, 256)
+	max_k := max(n_tap * bd.n_embd, max(bd.n_ff, bd.n_embd + max(bd.markov_rank, 64)))
+	bd.a_xq = A(&o, B * (max_k / 4))
+	bd.a_xd = A(&o, B * (max_k / 32))
 	bd.acts = buffer_create(ctx, int(o) * 4, .Device)
 	bd.params = buffer_create(ctx, 256, .Device_Host)
 	bd.io = buffer_create(ctx, align_up(int(B * 2) * 4, 256), .Host)
@@ -420,15 +425,28 @@ dflash_load :: proc(bd: ^BlockDrafter, ctx: ^VkCtx, path: string, n_ctx: u32, p_
 }
 
 @(private = "file")
-bd_mm :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, W: DraftMat, M, x_off, y_off: u32, mode: u32 = 0) {
+bd_quant_x :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, M, K, x_off: u32) {
+	pc := [11]u32{0, 0, 0, K, M, x_off, bd.a_xq, 0, 0, 4, bd.a_xd}
+	cmd_dispatch(cb, bd.ctx, bd.p_q8mm[1], (K + 511) / 512, M, 1, pc[:])
+	cmd_barrier(cb)
+}
+
+@(private = "file")
+bd_mm_q :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, W: DraftMat, M, x_f32_off, y_off: u32, mode: u32 = 0, barrier := true) {
 	if W.is_q8 && M >= 1 && M <= 8 {
-		pc := [11]u32{W.qs_off, W.d_off, W.gm.N, W.gm.K, M, x_off, y_off, 0, 0, mode, 0}
+		pc := [11]u32{W.qs_off, W.d_off, W.gm.N, W.gm.K, M, bd.a_xq, y_off, 0, 0, mode, bd.a_xd}
 		cmd_dispatch(cb, bd.ctx, bd.p_q8mm[M], (W.gm.N + 3) / 4, 1, 1, pc[:])
 	} else {
-		pc := [12]u32{u32(W.gm.byte_off), u32(W.gm.byte_off >> 32), u32(W.gm.type), W.gm.N, W.gm.K, x_off, y_off, mode == 1 ? 2 : 0, 0, 0, f32w(1.0), W.gm.bias_off}
+		pc := [12]u32{u32(W.gm.byte_off), u32(W.gm.byte_off >> 32), u32(W.gm.type), W.gm.N, W.gm.K, x_f32_off, y_off, mode == 1 ? 2 : 0, 0, 0, f32w(1.0), W.gm.bias_off}
 		cmd_dispatch(cb, bd.ctx, bd.p_mv, W.gm.N, M, 1, pc[:])
 	}
-	cmd_barrier(cb)
+	if barrier do cmd_barrier(cb)
+}
+
+@(private = "file")
+bd_mm :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, W: DraftMat, M, x_off, y_off: u32, mode: u32 = 0) {
+	if W.is_q8 && M >= 1 && M <= 8 do bd_quant_x(bd, cb, M, W.gm.K, x_off)
+	bd_mm_q(bd, cb, W, M, x_off, y_off, mode, true)
 }
 
 @(private = "file")
@@ -461,9 +479,10 @@ dflash_record_inject :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, m_tok: u32
 		bd_gops(bd, cb, 1, m_tok, 1, 0, bd.a_ctx, 0, bd.a_ctx, bd.hidden_norm, 0xFFFFFFFF, bd.n_embd, bd.n_embd, 0, 0, bd.eps)
 	}
 	// 3. Project context K/V per layer, apply k_norm + NeoX RoPE, store to kvbuf
+	bd_quant_x(bd, cb, m_tok, bd.n_embd, bd.a_ctx)
 	for &L in bd.layers {
-		bd_mm(bd, cb, L.wk, m_tok, bd.a_ctx, bd.a_bk)
-		bd_mm(bd, cb, L.wv, m_tok, bd.a_ctx, bd.a_bv)
+		bd_mm_q(bd, cb, L.wk, m_tok, bd.a_ctx, bd.a_bk, 0, false)
+		bd_mm_q(bd, cb, L.wv, m_tok, bd.a_ctx, bd.a_bv, 0, true)
 		bd_gops(bd, cb, bd.n_kv, m_tok, 1, 4, bd.a_bk, 0, 0, L.k_norm, 0xFFFFFFFF, bd.n_kv, 0, bd.hd, 1, bd.rope_base, bd.eps)
 		bd_gops(bd, cb, (bd.n_kv * bd.hd + 255) / 256, m_tok, 1, 5, bd.a_bk, bd.a_bv, L.ck_off, L.cv_off, 0, bd.n_kv * bd.hd, 0, bd.kv_cap, 0)
 	}
@@ -507,9 +526,14 @@ dflash_draft_step :: proc(
 ) {
 	B := bd.block_size
 	n_tap := u32(len(bd.target_layer_ids))
+	prof_on := os.get_env("GOJO_DRAFT_PROF", context.temp_allocator) != ""
 	vk_bind_buffers(bd.ctx, {&bd.weights, &bd.acts, &bd.kvbuf, &bd.params, &bd.io})
 	cb := bd.work_cb
 	cmd_begin(bd.ctx, cb, true)
+	if prof_on {
+		vk.CmdResetQueryPool(cb, bd.ctx.query_pool, 0, 16)
+		vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, bd.ctx.query_pool, 0)
+	}
 
 	if n_inj > 0 {
 		reg := vk.BufferCopy{
@@ -521,6 +545,7 @@ dflash_draft_step :: proc(
 		cmd_barrier(cb)
 		dflash_record_inject(bd, cb, n_inj, inj_pos)
 	}
+	if prof_on do vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, bd.ctx.query_pool, 1)
 
 	// Copy block embeddings [B, n_embd] -> bd.a_x
 	ereg := vk.BufferCopy{
@@ -535,35 +560,40 @@ dflash_draft_step :: proc(
 
 	scale := f32(1.0 / math.sqrt(f64(bd.hd)))
 	for &L in bd.layers {
-		// 1. attn_norm
+		// 1. attn_norm + quantize once for Q/K/V
 		bd_gops(bd, cb, 1, B, 1, 0, bd.a_x, 0, bd.a_xn, L.attn_norm, 0xFFFFFFFF, bd.n_embd, bd.n_embd, 0, 0, bd.eps)
-		// 2. Q, K, V projections
-		bd_mm(bd, cb, L.wq, B, bd.a_xn, bd.a_q)
-		bd_mm(bd, cb, L.wk, B, bd.a_xn, bd.a_bk)
-		bd_mm(bd, cb, L.wv, B, bd.a_xn, bd.a_bv)
-		// 3. Q/K RMSNorm + NeoX RoPE
-		bd_gops(bd, cb, bd.n_head, B, 1, 4, bd.a_q, 0, 0, L.q_norm, 0xFFFFFFFF, bd.n_head, 0, bd.hd, 1, bd.rope_base, bd.eps)
+		bd_quant_x(bd, cb, B, bd.n_embd, bd.a_xn)
+		// 2. Q, K, V projections (independent — single barrier after all 3)
+		bd_mm_q(bd, cb, L.wq, B, bd.a_xn, bd.a_q, 0, false)
+		bd_mm_q(bd, cb, L.wk, B, bd.a_xn, bd.a_bk, 0, false)
+		bd_mm_q(bd, cb, L.wv, B, bd.a_xn, bd.a_bv, 0, true)
+		// 3. Q/K RMSNorm + NeoX RoPE (independent — single barrier)
+		pc_q := [12]u32{4, bd.a_q, 0, 0, L.q_norm, 0xFFFFFFFF, bd.n_head, 0, bd.hd, 1, f32w(bd.rope_base), f32w(bd.eps)}
+		cmd_dispatch(cb, bd.ctx, bd.p_gops, bd.n_head, B, 1, pc_q[:])
 		bd_gops(bd, cb, bd.n_kv, B, 1, 4, bd.a_bk, 0, 0, L.k_norm, 0xFFFFFFFF, bd.n_kv, 0, bd.hd, 1, bd.rope_base, bd.eps)
 		// 4. Non-causal cross+self block attention
 		s_start: u32 = (L.is_swa && bd.swa_win > 0 && bd.ctx_pos > bd.swa_win) ? (bd.ctx_pos - bd.swa_win) : 0
 		pa := [14]u32{bd.a_q, bd.a_bk, bd.a_bv, L.ck_off, L.cv_off, bd.a_mid, bd.n_head, bd.n_kv, bd.hd, bd.ctx_pos, B, bd.kv_cap, f32w(scale), s_start}
-		cmd_dispatch(cb, bd.ctx, bd.p_attn, bd.n_head, B, 1, pa[:])
+		cmd_dispatch(cb, bd.ctx, bd.p_attn, bd.n_head, (B + 3) / 4, 1, pa[:])
 		cmd_barrier(cb)
 		// 5. O proj + residual add
 		bd_mm(bd, cb, L.wo, B, bd.a_mid, bd.a_op)
 		bd_gops(bd, cb, (B * bd.n_embd + 255) / 256, 1, 1, 1, bd.a_x, bd.a_op, bd.a_x, 0, 0, B * bd.n_embd, 0, 0, 0, 1.0)
-		// 6. FFN norm + SwiGLU FFN + residual add
+		// 6. FFN norm + quantize once for gate/up + SwiGLU FFN + residual add
 		bd_gops(bd, cb, 1, B, 1, 0, bd.a_x, 0, bd.a_xn, L.ffn_norm, 0xFFFFFFFF, bd.n_embd, bd.n_embd, 0, 0, bd.eps)
-		bd_mm(bd, cb, L.ffn_gate, B, bd.a_xn, bd.a_fg)
-		bd_mm(bd, cb, L.ffn_up, B, bd.a_xn, bd.a_fu)
+		bd_quant_x(bd, cb, B, bd.n_embd, bd.a_xn)
+		bd_mm_q(bd, cb, L.ffn_gate, B, bd.a_xn, bd.a_fg, 0, false)
+		bd_mm_q(bd, cb, L.ffn_up, B, bd.a_xn, bd.a_fu, 0, true)
 		bd_gops(bd, cb, (bd.n_ff + 255) / 256, B, 1, 2, bd.a_fg, bd.a_fu, bd.a_fh, 0, 0, bd.n_ff, 0, 0, 0)
 		bd_mm(bd, cb, L.ffn_down, B, bd.a_fh, bd.a_op)
 		bd_gops(bd, cb, (B * bd.n_embd + 255) / 256, 1, 1, 1, bd.a_x, bd.a_op, bd.a_x, 0, 0, B * bd.n_embd, 0, 0, 0, 1.0)
 	}
 
 	// Final norm + draft LM head -> a_logits [B, n_vocab_draft]
+	if prof_on do vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, bd.ctx.query_pool, 2)
 	bd_gops(bd, cb, 1, B, 1, 0, bd.a_x, 0, bd.a_xn, bd.output_norm, 0xFFFFFFFF, bd.n_embd, bd.n_embd, 0, 0, bd.eps)
 	bd_mm(bd, cb, bd.lm_head, B, bd.a_xn, bd.a_logits)
+	if prof_on do vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, bd.ctx.query_pool, 3)
 
 	// Sequential Markov + Confidence + Argmax chain across the B block positions (zero CPU-GPU syncs!)
 	prev_u := u32(anchor_tok)
@@ -583,8 +613,8 @@ dflash_draft_step :: proc(
 			// logits[i] += markov_w2 @ a_markov
 			bd_mm(bd, cb, bd.markov_w2, 1, bd.a_markov, lg_off, 1)
 		}
-		// Confidence head BEFORE updating a_prev (uses markov_w1[prev(i)] and output_norm(h[i]))
-		if bd.has_conf {
+		// Confidence head BEFORE updating a_prev (only needed when p_min > 0)
+		if bd.has_conf && bd.p_min > 0 {
 			r1 := vk.BufferCopy{srcOffset = vk.DeviceSize(bd.a_xn + i * bd.n_embd) * 4, dstOffset = vk.DeviceSize(bd.a_cfeat) * 4, size = vk.DeviceSize(bd.n_embd) * 4}
 			r2 := vk.BufferCopy{srcOffset = vk.DeviceSize(bd.a_markov) * 4, dstOffset = vk.DeviceSize(bd.a_cfeat + bd.n_embd) * 4, size = vk.DeviceSize(bd.markov_rank) * 4}
 			if bd.has_markov {
@@ -598,16 +628,29 @@ dflash_draft_step :: proc(
 			pc4 := [9]u32{4, bd.a_conf, 0, 0, bd.conf_bias, 1, B + out_slot, 0, f32w(1.0)}
 			cmd_dispatch(cb, bd.ctx, bd.p_ops, 1, 1, 1, pc4[:])
 		}
-		// Argmax(logits[i]) -> d2t -> io_u[out_slot] & act_u[a_prev]
-		pa3 := [9]u32{3, lg_off, bd.a_prev, bd.d2t_off, 0xFFFFFFFF, bd.n_vocab_draft, out_slot, 0, f32w(1.0)}
-		cmd_dispatch(cb, bd.ctx, bd.p_ops, 1, 1, 1, pa3[:])
+		// Parallel 2-stage Argmax(logits[i]) -> d2t -> io_u[out_slot] & act_u[a_prev]
+		pa5 := [9]u32{5, lg_off, bd.a_cand, 0, 0xFFFFFFFF, bd.n_vocab_draft, 0, 0, f32w(1.0)}
+		cmd_dispatch(cb, bd.ctx, bd.p_ops, 64, 1, 1, pa5[:])
+		cmd_barrier(cb)
+		pa6 := [9]u32{6, bd.a_cand, bd.a_prev, bd.d2t_off, 0xFFFFFFFF, 64, out_slot, 0, f32w(1.0)}
+		cmd_dispatch(cb, bd.ctx, bd.p_ops, 1, 1, 1, pa6[:])
 		cmd_barrier(cb)
 	}
 
+	if prof_on do vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, bd.ctx.query_pool, 4)
 	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.SHADER_WRITE}, dstAccessMask = {.HOST_READ}}
 	vk.CmdPipelineBarrier(cb, {.COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
 	cmd_end(cb)
 	submit_wait(bd.ctx, cb)
+	if prof_on {
+		tsv: [5]u64
+		if vk.GetQueryPoolResults(bd.ctx.device, bd.ctx.query_pool, 0, 5, 40, &tsv[0], 8, {._64, .WAIT}) == .SUCCESS {
+			ns := bd.ctx.timestamp_ns * 1e-3 // us
+			fmt.eprintfln("draft prof (us): inject=%.0f layers=%.0f lm_head=%.0f markov+argmax=%.0f total=%.0f",
+				f64(tsv[1] - tsv[0]) * ns, f64(tsv[2] - tsv[1]) * ns, f64(tsv[3] - tsv[2]) * ns,
+				f64(tsv[4] - tsv[3]) * ns, f64(tsv[4] - tsv[0]) * ns)
+		}
+	}
 
 	iu := ([^]u32)(bd.io.mapped)
 	if_ := ([^]f32)(bd.io.mapped)
@@ -725,7 +768,7 @@ cmd_draft_test :: proc(ctx: ^VkCtx) {
 		cb := cmd_alloc(ctx)
 		push := [14]u32{q_off, bk_off, bv_off, 0, u32(len(ck)), out_off, NH, NKV, HD, NCTX, B, KVCAP, f32w(scale), 0}
 		cmd_begin(ctx, cb, true)
-		cmd_dispatch(cb, ctx, p_attn, NH, B, 1, push[:])
+		cmd_dispatch(cb, ctx, p_attn, NH, (B + 3) / 4, 1, push[:])
 		cmd_end(cb)
 		submit_wait(ctx, cb)
 

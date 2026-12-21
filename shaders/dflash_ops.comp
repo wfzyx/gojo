@@ -112,12 +112,68 @@ void main() {
     }
 
     if (op == 4u) {
-        // Confidence scalar post-op: io[B] = sigmoid(act[x_off] + (w2_off != 0xFFFFFFFF ? w_f32[w2_off] : 0.0))
+        // Confidence scalar post-op: io_f[B] = sigmoid(act[x_off] + (w2_off != 0xFFFFFFFF ? w_f32[w2_off] : 0.0))
         // Dispatch: (1, 1, 1)
         if (tid == 0u) {
             float v = act[x_off];
             if (w2_off != 0xFFFFFFFFu) v += w_f32[w2_off];
             io_f[B] = sigmoid_f(v);
+        }
+        return;
+    }
+
+    if (op == 5u) {
+        // Parallel argmax stage 1: dispatch (64, 1, 1), local_size_x = 256.
+        // Reduces act[x_off .. x_off + D - 1] -> 64 (val, idx) pairs at act[y_off + wg*2], act_u[y_off + wg*2 + 1].
+        uint wg = gl_WorkGroupID.x;
+        uint n_sg = 256u / gl_SubgroupSize;
+        float best_v = -1e30;
+        uint  best_i = 0u;
+        uint stride = 64u * 256u;
+        for (uint i = wg * 256u + tid; i < D; i += stride) {
+            float v = act[x_off + i];
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+        float sg_max = subgroupMax(best_v);
+        uint  sg_i = (best_v == sg_max) ? best_i : 0xFFFFFFFFu;
+        uint  win_i = subgroupMin(sg_i);
+        if (subgroupElect()) {
+            s_red[gl_SubgroupID] = sg_max;
+            s_idx[gl_SubgroupID] = win_i;
+        }
+        barrier();
+        if (tid == 0u) {
+            float gv = s_red[0];
+            uint  gi = s_idx[0];
+            for (uint s = 1u; s < n_sg; s++) {
+                if (s_red[s] > gv || (s_red[s] == gv && s_idx[s] < gi)) {
+                    gv = s_red[s];
+                    gi = s_idx[s];
+                }
+            }
+            act[y_off + wg * 2u] = gv;
+            act_u[y_off + wg * 2u + 1u] = gi;
+        }
+        return;
+    }
+
+    if (op == 6u) {
+        // Parallel argmax stage 2: dispatch (1, 1, 1), local_size_x = 256.
+        // Reduces 64 (val, idx) pairs at act[x_off ..] -> maps via d2t (w_off) -> io_u[B] and act_u[y_off].
+        if (tid == 0u) {
+            float gv = act[x_off];
+            uint  gi = act_u[x_off + 1u];
+            for (uint s = 1u; s < 64u; s++) {
+                float v = act[x_off + s * 2u];
+                uint  i = act_u[x_off + s * 2u + 1u];
+                if (v > gv || (v == gv && i < gi)) {
+                    gv = v;
+                    gi = i;
+                }
+            }
+            uint tgt = (w_off != 0xFFFFFFFFu) ? w_u32[w_off + gi] : gi;
+            io_u[B] = tgt;
+            if (y_off != 0xFFFFFFFFu) act_u[y_off] = tgt;
         }
         return;
     }

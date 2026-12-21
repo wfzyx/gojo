@@ -197,7 +197,7 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 	DecodeVecFeat :: struct {sType: vk.StructureType, pNext: rawptr, cooperativeMatrixDecodeVector: b32}
 	dv_feat := DecodeVecFeat{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_DECODE_VECTOR_FEATURES_NV, cooperativeMatrixDecodeVector = true}
 	if ctx.coopmat2_dv do cm2_feat.pNext = &dv_feat
-	f13 := vk.PhysicalDeviceVulkan13Features{sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, subgroupSizeControl = true, computeFullSubgroups = true, synchronization2 = true, maintenance4 = true}
+	f13 := vk.PhysicalDeviceVulkan13Features{sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, subgroupSizeControl = true, computeFullSubgroups = true, synchronization2 = true, maintenance4 = true, shaderIntegerDotProduct = true}
 	if ctx.coopmat do f13.pNext = &cm_feat
 	f12 := vk.PhysicalDeviceVulkan12Features{sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, pNext = &f13, shaderFloat16 = true, shaderInt8 = true, storageBuffer8BitAccess = true, uniformAndStorageBuffer8BitAccess = true, vulkanMemoryModel = true, vulkanMemoryModelDeviceScope = true, hostQueryReset = true, bufferDeviceAddress = true, timelineSemaphore = true}
 	f11 := vk.PhysicalDeviceVulkan11Features{sType = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, pNext = &f12, storageBuffer16BitAccess = true, uniformAndStorageBuffer16BitAccess = true}

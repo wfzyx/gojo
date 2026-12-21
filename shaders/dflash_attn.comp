@@ -1,13 +1,14 @@
 #version 460
-// Block-parallel non-causal GQA attention for DFlash / DFlash 2 / DSpark drafters.
-// Each block query b in [0..B-1] attends over:
-//   1. Context KV cache [0 .. n_ctx_kv - 1] (projected target-model hidden states)
-//   2. Block KV [0 .. B - 1] (full non-causal / bidirectional attention across the draft block)
+// Fast zero-barrier block-parallel non-causal GQA attention for DFlash / DFlash 2 / DSpark.
+// Each 32-thread workgroup handles 1 query head x up to 4 block tokens at once:
+//   - Reuses every context KV and block KV read across all 4 block queries (4x less KV bandwidth)
+//   - Zero workgroup barriers inside the KV loop (pure subgroupAdd reduction)
+//   - Coalesced f16vec4 / vec4 loads for hd == 128 (with scalar fallback for arbitrary hd)
 //
-// Dispatch: (n_head, B, 1), local_size_x = 64.
+// Dispatch: (n_head, (B + 3) / 4, 1), local_size_x = 32.
 #include "common.glsl"
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 32) in;
 
 layout(push_constant) uniform PC {
     uint  q_off;      // f32 offset of block Q in act[] [B, n_head * hd]
@@ -26,85 +27,144 @@ layout(push_constant) uniform PC {
     uint  s_start;    // first context KV position (0 for full attn, max(0, n_ctx_kv - swa_win) for SWA)
 };
 
-shared float s_red[4];
-shared float s_q[512];
-
 void main() {
-    uint tid = gl_LocalInvocationID.x;
-    uint h = gl_WorkGroupID.x;
-    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x; // 0..31
+    uint h   = gl_WorkGroupID.x;
+    uint b0  = gl_WorkGroupID.y * 4u;
+    uint nb  = min(4u, B - b0);
     uint kvh = h * n_kv / n_head;
-    uint n_sg = 64u / gl_SubgroupSize;
-
-    uint qbase = q_off + b * (n_head * hd) + h * hd;
-    for (uint i = tid; i < hd; i += 64u) s_q[i] = act[qbase + i];
-    barrier();
-
     uint kv_row_stride = n_kv * hd;
-    float m = -1e30;
-    float l = 0.0;
-    float acc[8];
-    for (uint r = 0u; r < 8u; r++) acc[r] = 0.0;
 
-    // 1. Attend over conditioning context KV [s_start .. n_ctx_kv - 1]
-    for (uint s = s_start; s < n_ctx_kv; s++) {
-        uint slot = s % kv_cap;
-        uint kbase = ck_off + slot * kv_row_stride + kvh * hd;
-        float dot = 0.0;
-        for (uint i = tid; i < hd; i += 64u) dot += s_q[i] * float(kv[kbase + i]);
-        dot = subgroupAdd(dot);
-        if (n_sg > 1u) {
-            if (subgroupElect()) s_red[gl_SubgroupID] = dot;
-            barrier();
-            dot = 0.0;
-            for (uint g = 0u; g < n_sg; g++) dot += s_red[g];
-            barrier();
-        }
-        float score = dot * scale;
-        float m_new = max(m, score);
-        float alpha = exp(m - m_new);
-        float p = exp(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
+    if (hd == 128u) {
+        // Fast vectorized path: each lane owns 1 vec4 (4 contiguous elements of hd=128)
+        uint kv_row4 = kv_row_stride >> 2u;
+        uint ck4 = ck_off >> 2u;
+        uint cv4 = cv_off >> 2u;
+        uint bk4 = bk_off >> 2u;
+        uint bv4 = bv_off >> 2u;
+        uint q4_base = (q_off + h * 128u) >> 2u;
+        uint q_stride4 = (n_head * 128u) >> 2u;
 
-        uint vbase = cv_off + slot * kv_row_stride + kvh * hd;
-        for (uint r = 0u; r < 8u; r++) {
-            uint i = tid + r * 64u;
-            if (i < hd) acc[r] = acc[r] * alpha + p * float(kv[vbase + i]);
+        vec4 q[4];
+        vec4 acc[4];
+        float m[4];
+        float l[4];
+        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+            q[r] = (r < nb) ? (act4[q4_base + (b0 + r) * q_stride4 + tid] * scale) : vec4(0.0);
+            acc[r] = vec4(0.0);
+            m[r] = -1e30;
+            l[r] = 0.0;
         }
+
+        // 1. Context KV [s_start .. n_ctx_kv - 1]
+        for (uint s = s_start; s < n_ctx_kv; s++) {
+            uint slot = s % kv_cap;
+            uint kidx = ck4 + slot * kv_row4 + kvh * 32u + tid;
+            uint vidx = cv4 + slot * kv_row4 + kvh * 32u + tid;
+            vec4 kv_k = vec4(kv4[kidx]);
+            vec4 kv_v = vec4(kv4[vidx]);
+            [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                if (r < nb) {
+                    float score = subgroupAdd(dot(q[r], kv_k));
+                    float m_new = max(m[r], score);
+                    float alpha = exp(m[r] - m_new);
+                    float p = exp(score - m_new);
+                    l[r] = l[r] * alpha + p;
+                    m[r] = m_new;
+                    acc[r] = acc[r] * alpha + p * kv_v;
+                }
+            }
+        }
+
+        // 2. Non-causal block KV [0 .. B - 1]
+        for (uint s = 0u; s < B; s++) {
+            uint kidx = bk4 + s * kv_row4 + kvh * 32u + tid;
+            uint vidx = bv4 + s * kv_row4 + kvh * 32u + tid;
+            vec4 kv_k = act4[kidx];
+            vec4 kv_v = act4[vidx];
+            [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                if (r < nb) {
+                    float score = subgroupAdd(dot(q[r], kv_k));
+                    float m_new = max(m[r], score);
+                    float alpha = exp(m[r] - m_new);
+                    float p = exp(score - m_new);
+                    l[r] = l[r] * alpha + p;
+                    m[r] = m_new;
+                    acc[r] = acc[r] * alpha + p * kv_v;
+                }
+            }
+        }
+
+        uint o4_base = (out_off + h * 128u) >> 2u;
+        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+            if (r < nb) {
+                float inv_l = (l[r] > 0.0) ? (1.0 / l[r]) : 0.0;
+                act4[o4_base + (b0 + r) * q_stride4 + tid] = acc[r] * inv_l;
+            }
+        }
+        return;
     }
 
-    // 2. Non-causal (bidirectional) attention over all B block tokens [0 .. B - 1]
-    for (uint s = 0u; s < B; s++) {
-        uint kbase = bk_off + s * kv_row_stride + kvh * hd;
-        float dot = 0.0;
-        for (uint i = tid; i < hd; i += 64u) dot += s_q[i] * act[kbase + i];
-        dot = subgroupAdd(dot);
-        if (n_sg > 1u) {
-            if (subgroupElect()) s_red[gl_SubgroupID] = dot;
-            barrier();
-            dot = 0.0;
-            for (uint g = 0u; g < n_sg; g++) dot += s_red[g];
-            barrier();
+    // Generic fallback for arbitrary hd (e.g. hd=64 in unit tests, hd=256, etc.)
+    for (uint r = 0u; r < nb; r++) {
+        uint b = b0 + r;
+        uint qbase = q_off + b * (n_head * hd) + h * hd;
+        float qv[8];
+        float acc[8];
+        for (uint j = 0u; j < 8u; j++) {
+            uint i = tid + j * 32u;
+            qv[j] = (i < hd) ? (act[qbase + i] * scale) : 0.0;
+            acc[j] = 0.0;
         }
-        float score = dot * scale;
-        float m_new = max(m, score);
-        float alpha = exp(m - m_new);
-        float p = exp(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
+        float m = -1e30;
+        float l = 0.0;
 
-        uint vbase = bv_off + s * kv_row_stride + kvh * hd;
-        for (uint r = 0u; r < 8u; r++) {
-            uint i = tid + r * 64u;
-            if (i < hd) acc[r] = acc[r] * alpha + p * act[vbase + i];
+        for (uint s = s_start; s < n_ctx_kv; s++) {
+            uint slot = s % kv_cap;
+            uint kbase = ck_off + slot * kv_row_stride + kvh * hd;
+            float d = 0.0;
+            for (uint j = 0u; j < 8u; j++) {
+                uint i = tid + j * 32u;
+                if (i < hd) d += qv[j] * float(kv[kbase + i]);
+            }
+            float score = subgroupAdd(d);
+            float m_new = max(m, score);
+            float alpha = exp(m - m_new);
+            float p = exp(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            uint vbase = cv_off + slot * kv_row_stride + kvh * hd;
+            for (uint j = 0u; j < 8u; j++) {
+                uint i = tid + j * 32u;
+                if (i < hd) acc[j] = acc[j] * alpha + p * float(kv[vbase + i]);
+            }
         }
-    }
 
-    float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
-    uint obase = out_off + b * (n_head * hd) + h * hd;
-    for (uint r = 0u; r < 8u; r++) {
-        uint i = tid + r * 64u;
-        if (i < hd) act[obase + i] = acc[r] * inv_l;
+        for (uint s = 0u; s < B; s++) {
+            uint kbase = bk_off + s * kv_row_stride + kvh * hd;
+            float d = 0.0;
+            for (uint j = 0u; j < 8u; j++) {
+                uint i = tid + j * 32u;
+                if (i < hd) d += qv[j] * act[kbase + i];
+            }
+            float score = subgroupAdd(d);
+            float m_new = max(m, score);
+            float alpha = exp(m - m_new);
+            float p = exp(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            uint vbase = bv_off + s * kv_row_stride + kvh * hd;
+            for (uint j = 0u; j < 8u; j++) {
+                uint i = tid + j * 32u;
+                if (i < hd) acc[j] = acc[j] * alpha + p * act[vbase + i];
+            }
+        }
+
+        float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+        uint obase = out_off + b * (n_head * hd) + h * hd;
+        for (uint j = 0u; j < 8u; j++) {
+            uint i = tid + j * 32u;
+            if (i < hd) act[obase + i] = acc[j] * inv_l;
+        }
     }
 }

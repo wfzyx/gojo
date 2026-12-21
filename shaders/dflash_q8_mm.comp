@@ -1,12 +1,14 @@
 #version 460
-// Fast specialized tiled repacked Q8_0 multi-token matmul & row lookup for DFlash / DFlash 2 / DSpark.
-// BM (specialization constant 0) is the exact token count (1..8) so acc[BM] stays 100% in registers
-// with zero local-memory spills, and s_x[BM][128] uses f16vec4 (8 KB at BM=8, 1 KB at BM=1) for high occupancy.
+// Fast hardware dp4a (Q8_0 x pre-quantized Q8_1) tiled multi-token matmul, Q8_1 quantizer, and Q8_0 row lookup.
 //
 // Dispatch:
-//   mode == 0 (matmul, write):      ((N + 3) / 4, 1, 1), local_size_x = 128
-//   mode == 1 (matmul, add to Y):   ((N + 3) / 4, 1, 1), local_size_x = 128
-//   mode == 3 (Q8_0 embed lookup):  (1, 1, 1), local_size_x = 128
+//   mode == 0 (matmul, write):      ((N + 3) / 4, 1, 1), local_size_x = 128  (reads Q8_1 from x_off=xq, aux=xd)
+//   mode == 1 (matmul, add to Y):   ((N + 3) / 4, 1, 1), local_size_x = 128  (reads Q8_1 from x_off=xq, aux=xd)
+//   mode == 3 (Q8_0 embed lookup):  (1, 1, 1), local_size_x = 128            (row = act_u[aux] -> f32 at y_off)
+//   mode == 4 (quantize f32->Q8_1): ((K / 512 + 0), M, 1) i.e. ((K + 511) / 512, M, 1), local_size_x = 128
+//                                   reads f32 act[x_off + t*K], writes packed i8x4 to act_u[y_off + t*(K/4)]
+//                                   and f32 scales to act[aux + t*(K/32)].
+#extension GL_EXT_integer_dot_product : require
 #include "common.glsl"
 
 layout(local_size_x = 128) in;
@@ -17,17 +19,18 @@ layout(push_constant) uniform PC {
     uint d_off;    // f16 offset of repacked f16 scales in w_f16[]
     uint N;        // output rows (or vocab size for mode 3)
     uint K;        // inner dim (multiple of 32)
-    uint M;        // unused when BM > 0 (kept for ABI compatibility)
-    uint x_off;    // f32 offset of X in act[] (multiple of 4)
-    uint y_off;    // f32 offset of Y in act[]
-    uint x_stride; // f32 stride of X per token (0 => K, multiple of 4)
+    uint M;        // batch size
+    uint x_off;    // mode 0/1: u32 offset of Q8_1 xq in act_u[]; mode 4: f32 offset of X in act[]
+    uint y_off;    // mode 0/1/3: f32 offset of Y in act[]; mode 4: u32 offset of xq in act_u[]
+    uint x_stride; // f32 stride of X per token (0 => K)
     uint y_stride; // f32 stride of Y per token (0 => N)
-    uint mode;     // 0=write, 1=add, 3=row lookup via act_u[aux]
-    uint aux;      // mode 3: u32 offset in act_u[] holding row index
+    uint mode;     // 0=write, 1=add, 3=row lookup, 4=quantize f32->Q8_1
+    uint aux;      // mode 0/1/4: f32 offset of Q8_1 scales xd in act[]; mode 3: u32 offset of row idx in act_u[]
 };
 
-shared f16vec4 s_x[BM][128];
-shared float s_red[4][32];
+shared uint  s_xq[BM][128]; // 512 int8s per token (128 packed i8x4 words = 4 KB at BM=8)
+shared float s_xd[BM][16];  // 16 f32 block scales per token (1 per 32 elems)
+shared float s_red[4][32];  // fallback reduction for 64-wide subgroups (AMD)
 
 vec4 unpack_i8x4(uint w) {
     return vec4(
@@ -40,6 +43,28 @@ vec4 unpack_i8x4(uint w) {
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+
+    if (mode == 4u) {
+        // Quantize f32 X[t, k_base..k_base+511] -> Q8_1 (act_u[y_off], act[aux])
+        uint t = gl_WorkGroupID.y;
+        uint k_base = gl_WorkGroupID.x * 512u;
+        uint k4 = (k_base >> 2u) + tid;
+        if (k4 >= (K >> 2u)) return;
+        uint xs4 = ((x_stride != 0u) ? x_stride : K) >> 2u;
+        vec4 v = act4[(x_off >> 2u) + t * xs4 + k4];
+        float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
+        amax = max(amax, subgroupShuffleXor(amax, 4u));
+        float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        ivec4 q4 = clamp(ivec4(roundEven(v * inv)), ivec4(-127), ivec4(127));
+        act_u[y_off + t * (K >> 2u) + k4] = (uint(q4.x) & 255u) | ((uint(q4.y) & 255u) << 8u)
+                                          | ((uint(q4.z) & 255u) << 16u) | ((uint(q4.w) & 255u) << 24u);
+        if ((tid & 7u) == 0u) {
+            act[aux + t * (K >> 5u) + (k4 >> 3u)] = amax * (1.0 / 127.0);
+        }
+        return;
+    }
 
     if (mode == 3u) {
         uint row = act_u[aux];
@@ -71,8 +96,8 @@ void main() {
     uint n_half = nb << 1u;
     uint qrow = qs_off + n * n_half;
     uint drow = d_off + n * nb;
-    uint xs4 = ((x_stride != 0u) ? x_stride : K) >> 2u;
-    uint x0_4 = x_off >> 2u;
+    uint xq_stride = K >> 2u;
+    uint xd_stride = nb;
     uint ys = (y_stride != 0u) ? y_stride : N;
 
     float acc[BM];
@@ -83,23 +108,29 @@ void main() {
         uint k_rem4 = min(128u, (K - k_base) >> 2u);
         if (tid < k_rem4) {
             [[unroll]] for (uint t = 0u; t < BM; t++) {
-                s_x[t][tid] = f16vec4(act4[x0_4 + t * xs4 + k4 + tid]);
+                s_xq[t][tid] = act_u[x_off + t * xq_stride + k4 + tid];
+            }
+        }
+        if (tid < (k_rem4 >> 3u)) {
+            uint kb = (k_base >> 5u) + tid;
+            [[unroll]] for (uint t = 0u; t < BM; t++) {
+                s_xd[t][tid] = act[aux + t * xd_stride + kb];
             }
         }
         barrier();
 
         uint h = (k_base >> 4u) + lane;
         if (n < N && h < n_half) {
-            float d = float(w_f16[drow + (h >> 1u)]);
+            float wd = float(w_f16[drow + (h >> 1u)]);
             uvec4 q = w_u4[qrow + h];
-            vec4 w0 = unpack_i8x4(q.x) * d;
-            vec4 w1 = unpack_i8x4(q.y) * d;
-            vec4 w2 = unpack_i8x4(q.z) * d;
-            vec4 w3 = unpack_i8x4(q.w) * d;
+            uint blk = lane >> 1u;
             uint s0 = lane << 2u;
             [[unroll]] for (uint t = 0u; t < BM; t++) {
-                acc[t] += dot(w0, vec4(s_x[t][s0 + 0u])) + dot(w1, vec4(s_x[t][s0 + 1u]))
-                        + dot(w2, vec4(s_x[t][s0 + 2u])) + dot(w3, vec4(s_x[t][s0 + 3u]));
+                int idot = dotPacked4x8EXT(int(q.x), int(s_xq[t][s0 + 0u]))
+                         + dotPacked4x8EXT(int(q.y), int(s_xq[t][s0 + 1u]))
+                         + dotPacked4x8EXT(int(q.z), int(s_xq[t][s0 + 2u]))
+                         + dotPacked4x8EXT(int(q.w), int(s_xq[t][s0 + 3u]));
+                acc[t] += float(idot) * (wd * s_xd[t][blk]);
             }
         }
         barrier();
