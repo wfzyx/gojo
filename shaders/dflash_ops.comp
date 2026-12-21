@@ -123,15 +123,17 @@ void main() {
     }
 
     if (op == 5u) {
-        // Parallel argmax stage 1: dispatch (64, 1, 1), local_size_x = 256.
-        // Reduces act[x_off .. x_off + D - 1] -> 64 (val, idx) pairs at act[y_off + wg*2], act_u[y_off + wg*2 + 1].
+        // Parallel argmax stage 1: dispatch (64, M, 1), local_size_x = 256.
+        // Reduces act[x_off + t*D .. x_off + (t+1)*D - 1] -> 64 (val, idx) pairs at y_off + t*128 + wg*2.
         uint wg = gl_WorkGroupID.x;
+        uint t  = gl_WorkGroupID.y;
         uint n_sg = 256u / gl_SubgroupSize;
         float best_v = -1e30;
         uint  best_i = 0u;
         uint stride = 64u * 256u;
+        uint xbase = x_off + t * D;
         for (uint i = wg * 256u + tid; i < D; i += stride) {
-            float v = act[x_off + i];
+            float v = act[xbase + i];
             if (v > best_v) { best_v = v; best_i = i; }
         }
         float sg_max = subgroupMax(best_v);
@@ -151,29 +153,32 @@ void main() {
                     gi = s_idx[s];
                 }
             }
-            act[y_off + wg * 2u] = gv;
-            act_u[y_off + wg * 2u + 1u] = gi;
+            uint ybase = y_off + t * 128u + wg * 2u;
+            act[ybase] = gv;
+            act_u[ybase + 1u] = gi;
         }
         return;
     }
 
     if (op == 6u) {
-        // Parallel argmax stage 2: dispatch (1, 1, 1), local_size_x = 256.
-        // Reduces 64 (val, idx) pairs at act[x_off ..] -> maps via d2t (w_off) -> io_u[B] and act_u[y_off].
+        // Parallel argmax stage 2: dispatch (1, M, 1), local_size_x = 256.
+        // Reduces 64 (val, idx) pairs at act[x_off + t*128 ..] -> maps via d2t (w_off) -> io_u[B + t] and act_u[y_off + t].
+        uint t = gl_WorkGroupID.y;
         if (tid == 0u) {
-            float gv = act[x_off];
-            uint  gi = act_u[x_off + 1u];
+            uint xbase = x_off + t * 128u;
+            float gv = act[xbase];
+            uint  gi = act_u[xbase + 1u];
             for (uint s = 1u; s < 64u; s++) {
-                float v = act[x_off + s * 2u];
-                uint  i = act_u[x_off + s * 2u + 1u];
+                float v = act[xbase + s * 2u];
+                uint  i = act_u[xbase + s * 2u + 1u];
                 if (v > gv || (v == gv && i < gi)) {
                     gv = v;
                     gi = i;
                 }
             }
             uint tgt = (w_off != 0xFFFFFFFFu) ? w_u32[w_off + gi] : gi;
-            io_u[B] = tgt;
-            if (y_off != 0xFFFFFFFFu) act_u[y_off] = tgt;
+            io_u[B + t] = tgt;
+            if (y_off != 0xFFFFFFFFu) act_u[y_off + t] = tgt;
         }
         return;
     }
