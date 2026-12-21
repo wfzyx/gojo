@@ -29,6 +29,8 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 	args := os.args
 	if len(args) < 2 do return
 	a.cmd = args[1]
+	start := 2
+	if strings.has_prefix(args[1], "-") {a.cmd = "serve"; start = 1}
 	a.n_prompt = 512
 	a.n_gen = a.cmd == "verify-arch" ? 32 : 128
 	a.reps = 5
@@ -44,11 +46,18 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 	a.min_speedup = 1.0
 	a.port = 8080
 	a.host = "127.0.0.1"
-	for i := 2; i < len(args); i += 1 {
+	for i := start; i < len(args); i += 1 {
 		k := args[i]
 		v := i + 1 < len(args) ? args[i + 1] : ""
 		switch k {
-		case "-m": a.model = v; i += 1
+		case "-m", "--model": a.model = v; i += 1
+		case "--alias": a.alias = v; i += 1
+		case "--ctx-size": a.n_ctx = core.atoi(v); i += 1
+		case "--n-gpu-layers": a.gpu_layers = core.atoi(v); i += 1
+		case "--ubatch-size": a.ubatch = core.atoi(v); a.ubatch_set = true; i += 1
+		case "--jinja", "--flash-attn", "--metrics", "--no-warmup", "-cmoe", "--cont-batching", "--mlock", "--no-mmap", "--embeddings":
+		case "--fit", "--parallel", "-np", "-b", "--batch-size", "-fa", "-ctk", "-ctv", "--cache-type-k", "--cache-type-v", "-lm", "--moe-cache-mib", "--log-format", "--threads-batch", "-t", "--slot-save-path", "--chat-template":
+			i += 1
 		case "-f": a.file = v; i += 1
 		case "-p": a.n_prompt = core.atoi(v); i += 1
 		case "-n": a.n_gen = core.atoi(v); i += 1
@@ -140,6 +149,12 @@ cmd_verify_arch :: proc(ctx: ^core.VkCtx, a: core.Args) {
 }
 
 main :: proc() {
+	for arg in os.args[1:] {
+		if arg == "--version" || arg == "-v" {
+			fmt.println("gojo version 0.1.0 (vulkan)")
+			os.exit(0)
+		}
+	}
 	a, ok := parse_args()
 	if !ok {usage(); os.exit(1)}
 	ctx: core.VkCtx

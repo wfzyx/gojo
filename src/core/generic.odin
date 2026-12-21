@@ -1364,7 +1364,7 @@ cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args) {
 			return i32(gen_argmax(generic_forward(gm, tk[:], false)))
 		},
 	}
-	serve_run(&tok, be, a.model, a.host, a.port)
+	serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }
 
 cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {

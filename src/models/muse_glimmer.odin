@@ -942,7 +942,7 @@ cmd_muse_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 			return muse_forward_argmax(mm, tk[:], false)[0]
 		},
 	}
-	core.serve_run(&tok, be, a.model, a.host, a.port)
+	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }
 
 // ---------------------------------------------------------------- DFlash 2 Drafter for Muse Glimmer 1.5

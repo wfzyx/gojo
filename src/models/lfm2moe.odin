@@ -1413,5 +1413,5 @@ cmd_moe_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		prefill  = proc(ud: rawptr, toks: []i32) -> i32 {return i32(slice.max_index(moe_prefill((^MoeModel)(ud), toks, false)))},
 		decode   = proc(ud: rawptr, id: i32) -> i32 {return i32(slice.max_index(moe_decode((^MoeModel)(ud), id)))},
 	}
-	core.serve_run(&tok, be, a.model, a.host, a.port)
+	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

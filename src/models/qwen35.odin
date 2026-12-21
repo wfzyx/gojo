@@ -695,7 +695,7 @@ cmd_qwen35_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 			return qwen35_forward_tokens((^Qwen35Model)(u), tk[:])[0]
 		},
 	}
-	core.serve_run(&tok, be, a.model, a.host, a.port)
+	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }
 
 // ---------------------------------------------------------------- DFlash 2 drafter (Qwen3.8-27B-DFlash2-Q8_0)

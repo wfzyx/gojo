@@ -17,6 +17,7 @@ Args :: struct {
 	n_ctx:          int,
 	ubatch:         int,
 	ubatch_set:     bool,
+	alias:          string,
 	chunks:         int,
 	tokens:         string,
 	device:         int,
