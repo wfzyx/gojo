@@ -127,21 +127,31 @@ void main() {
             barrier();
         }
 
-        // RoPE
-        uint pos = p_pos + t;
-        for (uint i = tid; i < half_d; i += 256u) {
-            float freq = pow(f0, -float(2u * i) / float(hd));
-            if (w2_off != 0xFFFFFFFFu) freq /= w_f32[w2_off + i];
-            float ang = float(pos) * freq;
-            float cs = cos(ang);
-            float sn = sin(ang);
-            uint i0 = (p3 != 0u) ? i : (2u * i);
-            uint i1 = (p3 != 0u) ? (i + half_d) : (2u * i + 1u);
-            float x0 = act[base + i0];
-            float x1 = act[base + i1];
-            act[base + i0] = x0 * cs - x1 * sn;
-            act[base + i1] = x0 * sn + x1 * cs;
+        // RoPE (skipped if p3 bit 1 is set -> NoPE global layer)
+        if ((p3 & 2u) == 0u) {
+            uint pos = p_pos + t;
+            bool neox = (p3 & 1u) != 0u;
+            for (uint i = tid; i < half_d; i += 256u) {
+                float freq = pow(f0, -float(2u * i) / float(hd));
+                if (w2_off != 0xFFFFFFFFu) freq /= w_f32[w2_off + i];
+                float ang = float(pos) * freq;
+                float cs = cos(ang);
+                float sn = sin(ang);
+                uint i0 = neox ? i : (2u * i);
+                uint i1 = neox ? (i + half_d) : (2u * i + 1u);
+                float x0 = act[base + i0];
+                float x1 = act[base + i1];
+                act[base + i0] = x0 * cs - x1 * sn;
+                act[base + i1] = x0 * sn + x1 * cs;
+            }
         }
+        return;
+    }
+
+    if (op == 7u) {
+        // Elementwise sigmoid gate: c[i] = a[i] * sigmoid(b[i]), dispatch ((N+255)/256, 1, 1), p0 = N
+        uint idx = gl_WorkGroupID.x * 256u + tid;
+        if (idx < p0) act[c_off + idx] = act[a_off + idx] / (1.0 + exp(-act[b_off + idx]));
         return;
     }
 
