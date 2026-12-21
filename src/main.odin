@@ -169,7 +169,7 @@ require_generic_or_exit :: proc(arch, reason: string) {
 }
 
 cmd_verify_arch :: proc(ctx: ^core.VkCtx, a: core.Args) {
-	arch, is_q4_0 := gguf_peek_arch(a.model)
+	arch, _ := gguf_peek_arch(a.model)
 	prompt := core.generic_parse_prompt(a)
 	defer delete(prompt)
 	n_gen := max(a.n_gen, 2)
@@ -184,8 +184,7 @@ cmd_verify_arch :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	res: core.VerifyResult
 	switch arch {
 	case "lfm3":
-		if is_q4_0 do res = models.lfm3_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
-		else {fmt.eprintln("verify-arch: lfm3 specialized backend requires Q4_0 weights"); os.exit(1)}
+		res = models.lfm3_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
 	case "lfm2moe":
 		res = models.lfm2moe_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
 	case "qwen4exp":
@@ -227,7 +226,7 @@ main :: proc() {
 	case "bench": models.cmd_bench(&ctx, a)
 	case "verify-arch": cmd_verify_arch(&ctx, a)
 	case "serve":
-		arch, is_q4_0 := gguf_peek_arch(a.model)
+		arch, _ := gguf_peek_arch(a.model)
 		if a.generic {
 			mm: core.ServeMM
 			if a.mmproj != "" {
@@ -243,14 +242,12 @@ main :: proc() {
 			case "lfm2moe":      models.cmd_moe_serve(&ctx, a)
 			case "muse-glimmer": models.cmd_muse_serve(&ctx, a)
 			case "qwen35":       models.cmd_qwen35_serve(&ctx, a)
-			case "lfm3":
-				if is_q4_0 do models.cmd_lfm3_serve(&ctx, a)
-				else do require_generic_or_exit(arch, " (lfm3 requires Q4_0 weights)")
+			case "lfm3":          models.cmd_lfm3_serve(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}
 	case "kld":
-		arch, is_q4_0 := gguf_peek_arch(a.model)
+		arch, _ := gguf_peek_arch(a.model)
 		if a.generic {
 			core.cmd_generic_kld(&ctx, a)
 		} else {
@@ -259,14 +256,12 @@ main :: proc() {
 			case "lfm2moe":      models.cmd_moe_kld(&ctx, a)
 			case "muse-glimmer": models.cmd_muse_kld(&ctx, a)
 			case "qwen35":       models.cmd_qwen35_kld(&ctx, a)
-			case "lfm3":
-				if is_q4_0 do models.cmd_kld(&ctx, a)
-				else do require_generic_or_exit(arch, " (lfm3 requires Q4_0 weights)")
+			case "lfm3":          models.cmd_kld(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}
 	case "gen":
-		arch, is_q4_0 := gguf_peek_arch(a.model)
+		arch, _ := gguf_peek_arch(a.model)
 		if a.generic {
 			core.cmd_generic_gen(&ctx, a)
 		} else {
@@ -275,9 +270,7 @@ main :: proc() {
 			case "lfm2moe":      models.cmd_moe_gen(&ctx, a)
 			case "muse-glimmer": models.cmd_muse_gen(&ctx, a)
 			case "qwen35":       models.cmd_qwen35_gen(&ctx, a)
-			case "lfm3":
-				if is_q4_0 do models.cmd_gen(&ctx, a)
-				else do require_generic_or_exit(arch, " (lfm3 requires Q4_0 weights)")
+			case "lfm3":          models.cmd_gen(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}

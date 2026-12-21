@@ -92,16 +92,24 @@ GemmCtx :: struct {
 	p_iq4nl_cm:      Pipeline,
 	p_q3k_cm:        Pipeline,
 	p_iq3s_cm:       Pipeline,
+	p_q2k_cm:        Pipeline,
+	p_q4_0_cm:       Pipeline,
+	p_iq2xxs_cm:     Pipeline,
+	p_iq2xs_cm:      Pipeline,
+	p_iq2s_cm:       Pipeline,
+	p_iq3xxs_cm:     Pipeline,
 	has_quant_cm:    bool,
 	p_mv:            Pipeline,
 	has_mv:          bool,
+	// exact: never quantize activations to Q8_1 (portable FP16 coopmat Q4_K kernels for every M, no dp4a / int8 paths).
+	exact:           bool,
 }
 
 @(private = "file")
-gemm_select :: proc(ctx: ^VkCtx, table: []GemmKernelDesc, fallback_name: string) -> (best: GemmKernelDesc, found: bool) {
+gemm_select :: proc(ctx: ^VkCtx, table: []GemmKernelDesc, fallback_name: string, exact := false) -> (best: GemmKernelDesc, found: bool) {
 	mode := ctx.gemm_mode
-	if mode == fallback_name do return {}, false
-	portable := (mode == "portable")
+	if mode == fallback_name && !exact do return {}, false
+	portable := (mode == "portable") || exact
 	explicit := (mode != "" && mode != "auto" && !portable)
 	best_prio := -1
 	for k in table {
@@ -117,21 +125,22 @@ gemm_select :: proc(ctx: ^VkCtx, table: []GemmKernelDesc, fallback_name: string)
 	return best, found
 }
 
-gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, want_multi := false) {
+gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, want_multi := false, exact := false) {
 	g.ctx = ctx
+	g.exact = exact
 	if want_q4k {
 		for bm in ([4]u32{1, 2, 4, 8}) {
 			sp := [1]u32{bm}
 			g.p_q4k_dp4a[bm] = pipeline_create(ctx, "q4k_dp4a", SPV_Q4K_DP4A, sp[:])
 		}
 		q4k_tbl := Q4K_KERNELS
-		if k, ok := gemm_select(ctx, q4k_tbl[:], "q4k_dp4a"); ok {
+		if k, ok := gemm_select(ctx, q4k_tbl[:], "q4k_dp4a", exact); ok {
 			g.q4k_batch = k
 			g.p_q4k_batch = pipeline_create(ctx, k.name, k.spv, req_subgroup = k.req_sg)
 			g.has_q4k_batch = true
 		}
 		q4k_pf_tbl := Q4K_PREFILL_KERNELS
-		if k, ok := gemm_select(ctx, q4k_pf_tbl[:], "q4k_dp4a"); ok {
+		if k, ok := gemm_select(ctx, q4k_pf_tbl[:], "q4k_dp4a", exact); ok {
 			g.q4k_prefill = k
 			g.p_q4k_prefill = pipeline_create(ctx, k.name, k.spv, req_subgroup = k.req_sg)
 			g.has_q4k_prefill = true
@@ -165,6 +174,16 @@ gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, 
 			g.p_iq4nl_cm = pipeline_create(ctx, "iq4nl_cm_f16", SPV_QUANT_CM_F16, spn[:])
 			g.p_q3k_cm = pipeline_create(ctx, "q3k_cm_f16", SPV_QUANT_CM_F16, sp3[:])
 			g.p_iq3s_cm = pipeline_create(ctx, "iq3s_cm_f16", SPV_QUANT_CM_F16, sps[:])
+			mk :: proc(ctx: ^VkCtx, name: string, t: GGML_Type) -> Pipeline {
+				sp := [1]u32{u32(t)}
+				return pipeline_create(ctx, name, SPV_QUANT_CM_F16, sp[:])
+			}
+			g.p_q2k_cm = mk(ctx, "q2k_cm_f16", .Q2_K)
+			g.p_q4_0_cm = mk(ctx, "q4_0_cm_f16", .Q4_0)
+			g.p_iq2xxs_cm = mk(ctx, "iq2xxs_cm_f16", .IQ2_XXS)
+			g.p_iq2xs_cm = mk(ctx, "iq2xs_cm_f16", .IQ2_XS)
+			g.p_iq2s_cm = mk(ctx, "iq2s_cm_f16", .IQ2_S)
+			g.p_iq3xxs_cm = mk(ctx, "iq3xxs_cm_f16", .IQ3_XXS)
 			g.has_quant_cm = true
 		}
 		g.p_mv = pipeline_create(ctx, "generic_mv", SPV_GEN_MV)
@@ -185,7 +204,7 @@ gemm_q4k_pick :: proc(g: ^GemmCtx, K, M: u32) -> (k: GemmKernelDesc, p: Pipeline
 	if g.has_q4k_prefill && M >= g.q4k_prefill.min_m && (K % g.q4k_prefill.k_align) == 0 {
 		return g.q4k_prefill, g.p_q4k_prefill, true
 	}
-	if g.has_q4k_batch && M >= g.q4k_batch.min_m && (K % g.q4k_batch.k_align) == 0 {
+	if g.has_q4k_batch && (M >= g.q4k_batch.min_m || g.exact) && (K % g.q4k_batch.k_align) == 0 {
 		return g.q4k_batch, g.p_q4k_batch, true
 	}
 	return {}, {}, false
@@ -278,7 +297,7 @@ gemm_mat_prep :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_of
 }
 
 // Dispatch Y[M, N] = X[M, K] @ W^T for any supported GGUF weight type.
-//   W.byte_off is the absolute 64-bit GPU address of the raw tensor (same convention as gemm_q4k). Raw-GGUF Q8_0 / IQ4_NL / Q3_K / IQ3_S use the quant_cm_f16 pipelines (generic_mv fallback otherwise); repacked Q8_0 (DFlash 2) goes through gemm_q8 directly.
+//   W.byte_off is the absolute 64-bit GPU address of the raw tensor (same convention as gemm_q4k). Raw-GGUF Q8_0 / Q4_0 / IQ4_NL / Q2_K / Q3_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S use the quant_cm_f16 pipelines (generic_mv fallback otherwise); repacked Q8_0 (DFlash 2) goes through gemm_q8 directly.
 //   Q4_K requires contiguous X / Y (x_stride, y_stride must be 0 or K / N) and a prior gemm_mat_prep.
 gemm_mat :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd_off, xs_off, y_off, M: u32, x_stride: u32 = 0, y_stride: u32 = 0) {
 	#partial switch W.type {
@@ -286,7 +305,7 @@ gemm_mat :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd
 		assert((x_stride == 0 || x_stride == W.K) && (y_stride == 0 || y_stride == W.N), "gemm_mat: Q4_K needs contiguous X/Y")
 		gemm_q4k(g, cb, W, x_off, xq_off, xd_off, xs_off, y_off, M)
 		return
-	case .Q5_K, .Q6_K, .IQ4_XS, .Q8_0, .IQ4_NL, .Q3_K, .IQ3_S:
+	case .Q5_K, .Q6_K, .IQ4_XS, .Q8_0, .IQ4_NL, .Q3_K, .IQ3_S, .Q2_K, .Q4_0, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS:
 		if g.has_quant_cm && M >= 1 && (W.K % 256) == 0 && W.bias_off == 0xFFFFFFFF {
 			p: Pipeline
 			#partial switch W.type {
@@ -297,6 +316,12 @@ gemm_mat :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd
 			case .IQ4_NL: p = g.p_iq4nl_cm
 			case .Q3_K:   p = g.p_q3k_cm
 			case .IQ3_S:  p = g.p_iq3s_cm
+			case .Q2_K:   p = g.p_q2k_cm
+			case .Q4_0:   p = g.p_q4_0_cm
+			case .IQ2_XXS: p = g.p_iq2xxs_cm
+			case .IQ2_XS: p = g.p_iq2xs_cm
+			case .IQ2_S:  p = g.p_iq2s_cm
+			case .IQ3_XXS: p = g.p_iq3xxs_cm
 			}
 			addr := W.byte_off
 			pc := [12]u32{

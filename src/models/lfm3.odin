@@ -100,6 +100,9 @@ Model :: struct {
 	verify:      bool, // record_batch in verify mode: keep per-token conv history, defer the state commit
 	all_logits:   bool,
 	dbg:          core.Buffer,
+	// Universal-quant mode (any non-Q4_0 GGUF): the f32 core graph with every weight matmul routed through
+	// core.gemm_mat (coopmat / dp4a / generic_mv per type). nil = the Q4_0-repacked specialized graph in this file.
+	gen:          ^core.GenModel,
 }
 
 // ---------------------------------------------------------------- loading
@@ -163,6 +166,23 @@ model_load :: proc(m: ^Model, ctx: ^core.VkCtx, path: string, n_ctx: u32, ubatch
 	}
 	m.n_ctx = n_ctx
 	m.ubatch = ubatch
+	if t := core.gguf_tensor(g, "blk.0.ffn_down.weight"); t != nil && t.type != .Q4_0 {
+		// Universal quantization: raw GGUF weights (Q4_K / Q5_K / Q6_K / IQ* / ...) via core.gemm_mat.
+		if m.spec || m.bd != nil {
+			fmt.eprintfln("lfm3: speculative decoding / DFlash require Q4_0 weights (got %v)", t.type)
+			core.gguf_close(&m.gguf)
+			return false
+		}
+		core.gguf_close(&m.gguf)
+		gm := new(core.GenModel)
+		gm.use_gemm = true
+		gm.ubatch_cap = 256
+		if !core.generic_load(gm, ctx, path, n_ctx, ubatch, 24) {free(gm); return false}
+		m.gen = gm
+		m.pos = 0
+		m.ubatch = gm.ubatch
+		return true
+	}
 	core.freeweights_init(&m.fw, path, g, "lfm3", N_EMBD, 24)
 
 	// pass 1: size the weight buffer
@@ -238,6 +258,11 @@ model_load :: proc(m: ^Model, ctx: ^core.VkCtx, path: string, n_ctx: u32, ubatch
 }
 
 model_reset :: proc(m: ^Model) {
+	if m.gen != nil {
+		core.generic_reset(m.gen)
+		m.pos = 0
+		return
+	}
 	core.vk_bind_buffers(m.ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	// zero conv states and caches
 	cb := m.work_cb
@@ -250,6 +275,7 @@ model_reset :: proc(m: ^Model) {
 }
 
 model_vram_bytes :: proc(m: ^Model) -> int {
+	if g := m.gen; g != nil do return g.weights.size + g.acts.size + g.kvbuf.size + g.params.size
 	return m.weights.size + m.acts.size + m.kvbuf.size + m.params.size
 }
 
@@ -402,6 +428,12 @@ model_embed_tokens :: proc(m: ^Model, toks: []i32) {
 
 // Decode one token; logits land in m.io (host).
 model_decode :: proc(m: ^Model, tok: i32) -> []f32 {
+	if m.gen != nil {
+		t := [1]i32{tok}
+		l := core.generic_forward(m.gen, t[:], false)
+		m.pos += 1
+		return l[:N_VOCAB]
+	}
 	t := [1]i32{tok}
 	params_set(m, m.pos, t[:])
 	core.submit_wait(m.ctx, m.decode_cb)
@@ -699,6 +731,17 @@ record_batch :: proc(m: ^Model, cb: vk.CommandBuffer, n: u32) -> int {
 
 // Process `toks` (any length) starting at m.pos. Returns logits of the last token, or of every token.
 model_prefill :: proc(m: ^Model, toks: []i32, all_logits: bool) -> []f32 {
+	if m.gen != nil {
+		out: [dynamic]f32
+		last: []f32
+		for start := 0; start < len(toks); start += int(m.ubatch) {
+			n := min(int(m.ubatch), len(toks) - start)
+			last = core.generic_forward(m.gen, toks[start:][:n], all_logits)
+			if all_logits do append(&out, ..last)
+		}
+		m.pos += u32(len(toks))
+		return all_logits ? out[:] : last[:N_VOCAB]
+	}
 	c := m.ctx
 	a := &m.act
 	out: [dynamic]f32
@@ -1019,12 +1062,13 @@ lfm3_dspark_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32, use_looku
 prefill :: proc(m: ^Model, toks: []i32, all_logits: bool, decode_prefill: bool) -> []f32 {
 	if decode_prefill {
 		out: [dynamic]f32
+		last: []f32
 		for t in toks {
-			l := model_decode(m, t)
-			if all_logits do append(&out, ..l)
+			last = model_decode(m, t)
+			if all_logits do append(&out, ..last)
 		}
 		if all_logits do return out[:]
-		return ([^]f32)(m.io.mapped)[:N_VOCAB]
+		return last
 	}
 	return model_prefill(m, toks, all_logits)
 }
@@ -1078,7 +1122,7 @@ cmd_bench :: proc(ctx: ^core.VkCtx, a: core.Args) {
 			append(&tg, f64(a.n_gen) / dt)
 		}
 	}
-	report :: proc(name: string, v: []f64) {
+	report :: proc(label, name: string, v: []f64) {
 		if len(v) == 0 do return
 		mean := 0.0
 		for x in v do mean += x
@@ -1086,10 +1130,11 @@ cmd_bench :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		sd := 0.0
 		for x in v do sd += (x - mean) * (x - mean)
 		sd = len(v) > 1 ? math.sqrt(sd / f64(len(v) - 1)) : 0
-		fmt.printfln("| gojo lfm3 Q4_0 | %14s | %10.2f ± %.2f t/s |", name, mean, sd)
+		fmt.printfln("| gojo lfm3 %s | %14s | %10.2f ± %.2f t/s |", label, name, mean, sd)
 	}
-	report(fmt.tprintf("pp%d", a.n_prompt), pp[:])
-	report(fmt.tprintf("tg%d", a.n_gen), tg[:])
+	label := m.gen != nil ? "raw+gemm" : "Q4_0"
+	report(label, fmt.tprintf("pp%d", a.n_prompt), pp[:])
+	report(label, fmt.tprintf("tg%d", a.n_gen), tg[:])
 	fmt.printfln("device memory allocated: %.1f MiB (weights %.1f, act %.1f, kv %.1f)", f64(ctx.allocated) / (1 << 20), f64(m.weights.size) / (1 << 20), f64(m.acts.size) / (1 << 20), f64(m.kvbuf.size) / (1 << 20))
 }
 

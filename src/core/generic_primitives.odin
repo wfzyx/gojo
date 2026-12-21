@@ -441,6 +441,12 @@ quant_gemm_selftest :: proc(ctx: ^VkCtx) {
 		{"iq4nl", .IQ4_NL, 144, 0, -1, true, 18},
 		{"q3k", .Q3_K, 110, 108, -1, true, 0},
 		{"iq3s", .IQ3_S, 110, 0, -1, true, 0},
+		{"q4_0", .Q4_0, 144, 0, -1, true, 18},
+		{"q2k", .Q2_K, 84, 80, 82, true, 0},
+		{"iq2xxs", .IQ2_XXS, 66, 0, -1, true, 0},
+		{"iq2xs", .IQ2_XS, 74, 0, -1, true, 0},
+		{"iq2s", .IQ2_S, 82, 0, -1, true, 0},
+		{"iq3xxs", .IQ3_XXS, 98, 0, -1, true, 0},
 	}
 	ref_dir := os.get_env("GOJO_QUANT_REF", context.temp_allocator)
 	rb_max := 0
@@ -501,6 +507,22 @@ quant_gemm_selftest :: proc(ctx: ^VkCtx) {
 				}
 			}
 		}
+		cpu_ref := false
+		if yref == nil && quant_ref_supported(c.ty) {
+			// Exact CPU reference: dequantize every row with a direct port of ggml-quants.c, then Y = X @ Wd^T in f64.
+			yr := make([]f32, M * N, context.temp_allocator)
+			wd := make([]f32, K, context.temp_allocator)
+			for n in 0 ..< N {
+				quant_ref_dequant_row(c.ty, wbytes[n * rb:][:rb], wd)
+				for t in 0 ..< M {
+					acc: f64
+					for k in 0 ..< K do acc += f64(wd[k]) * f64(X[t * K + k])
+					yr[t * N + n] = f32(acc)
+				}
+			}
+			yref = yr
+			cpu_ref = true
+		}
 		W := GenMat{byte_off = waddr, type = c.ty, N = N, K = K, bias_off = 0xFFFFFFFF}
 		y_cm := u32(M * K)
 		y_mv := u32(M * K + M * N)
@@ -538,7 +560,135 @@ quant_gemm_selftest :: proc(ctx: ^VkCtx) {
 		d_cm /= mx; d_mv /= mx
 		if c.cm && g.has_quant_cm do assert(d_cm < 6e-3, fmt.tprintf("quant selftest %s: cm rel diff %e", c.name, d_cm))
 		if yref != nil do assert(d_mv < 2e-4, fmt.tprintf("quant selftest %s: mv rel diff %e", c.name, d_mv))
-		fmt.printfln("generic-test [gemm_mat %s%s]: cm_rel=%.2e mv_rel=%.2e (max|y|=%.2f) OK", c.name, yref != nil ? " vs ggml" : " vs mv", d_cm, d_mv, mx)
+		fmt.printfln("generic-test [gemm_mat %s%s]: cm_rel=%.2e mv_rel=%.2e (max|y|=%.2f) OK", c.name, yref != nil ? (cpu_ref ? " vs cpu-exact" : " vs ggml") : " vs mv", d_cm, d_mv, mx)
+	}
+}
+
+quant_ref_supported :: proc(t: GGML_Type) -> bool {
+	#partial switch t {
+	case .Q4_0, .Q2_K, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS: return true
+	}
+	return false
+}
+
+@(private = "file")
+qr_f16 :: proc(b: []u8, o: int) -> f32 {
+	return f32(transmute(f16)(u16(b[o]) | u16(b[o + 1]) << 8))
+}
+
+@(private = "file")
+qr_u32 :: proc(b: []u8, o: int) -> u32 {
+	return u32(b[o]) | u32(b[o + 1]) << 8 | u32(b[o + 2]) << 16 | u32(b[o + 3]) << 24
+}
+
+// Direct port of ggml-quants.c dequantize_row_{q4_0,q2_K,iq2_xxs,iq2_xs,iq2_s,iq3_xxs} for one row of K elements.
+quant_ref_dequant_row :: proc(t: GGML_Type, row: []u8, y: []f32) {
+	K := len(y)
+	signf :: proc(signs: u8, j: uint) -> f32 {return (signs & (1 << j)) != 0 ? -1 : 1}
+	#partial switch t {
+	case .Q4_0:
+		for i in 0 ..< K / 32 {
+			b := row[i * 18:]
+			d := qr_f16(b, 0)
+			for j in 0 ..< 16 {
+				y[i * 32 + j] = f32(int(b[2 + j] & 15) - 8) * d
+				y[i * 32 + j + 16] = f32(int(b[2 + j] >> 4) - 8) * d
+			}
+		}
+	case .Q2_K:
+		for i in 0 ..< K / 256 {
+			b := row[i * 84:]
+			d := qr_f16(b, 80)
+			mn := qr_f16(b, 82)
+			yo := i * 256
+			is := 0
+			qo := 16
+			for n := 0; n < 256; n += 128 {
+				shift: uint = 0
+				for _ in 0 ..< 4 {
+					for half in 0 ..< 2 {
+						sc := b[is]; is += 1
+						dl := d * f32(sc & 15)
+						ml := mn * f32(sc >> 4)
+						for l in 0 ..< 16 {
+							y[yo] = dl * f32((b[qo + half * 16 + l] >> shift) & 3) - ml
+							yo += 1
+						}
+					}
+					shift += 2
+				}
+				qo += 32
+			}
+		}
+	case .IQ2_XXS:
+		for i in 0 ..< K / 256 {
+			b := row[i * 66:]
+			d := qr_f16(b, 0)
+			for ib32 in 0 ..< 8 {
+				a0 := qr_u32(b, 2 + 8 * ib32)
+				a1 := qr_u32(b, 6 + 8 * ib32)
+				db := d * (0.5 + f32(a1 >> 28)) * 0.25
+				for l in 0 ..< 4 {
+					grid := REF_IQ2XXS_GRID[(a0 >> uint(8 * l)) & 255]
+					signs := REF_KSIGNS_IQ2XS[(a1 >> uint(7 * l)) & 127]
+					for j in 0 ..< 8 {
+						y[i * 256 + ib32 * 32 + l * 8 + j] = db * f32((grid >> uint(8 * j)) & 255) * signf(signs, uint(j))
+					}
+				}
+			}
+		}
+	case .IQ2_XS:
+		for i in 0 ..< K / 256 {
+			b := row[i * 74:]
+			d := qr_f16(b, 0)
+			for ib32 in 0 ..< 8 {
+				sc := b[66 + ib32]
+				dbs := [2]f32{d * (0.5 + f32(sc & 15)) * 0.25, d * (0.5 + f32(sc >> 4)) * 0.25}
+				for l in 0 ..< 4 {
+					qv := u32(b[2 + 2 * (4 * ib32 + l)]) | u32(b[3 + 2 * (4 * ib32 + l)]) << 8
+					grid := REF_IQ2XS_GRID[qv & 511]
+					signs := REF_KSIGNS_IQ2XS[qv >> 9]
+					for j in 0 ..< 8 {
+						y[i * 256 + ib32 * 32 + l * 8 + j] = dbs[l / 2] * f32((grid >> uint(8 * j)) & 255) * signf(signs, uint(j))
+					}
+				}
+			}
+		}
+	case .IQ2_S:
+		for i in 0 ..< K / 256 {
+			b := row[i * 82:]
+			d := qr_f16(b, 0)
+			for ib32 in 0 ..< 8 {
+				sc := b[74 + ib32]
+				dbs := [2]f32{d * (0.5 + f32(sc & 15)) * 0.25, d * (0.5 + f32(sc >> 4)) * 0.25}
+				for l in 0 ..< 4 {
+					gi := u32(b[2 + 4 * ib32 + l]) | ((u32(b[66 + ib32]) << uint(8 - 2 * l)) & 0x300)
+					grid := REF_IQ2S_GRID[gi]
+					signs := b[34 + 4 * ib32 + l]
+					for j in 0 ..< 8 {
+						y[i * 256 + ib32 * 32 + l * 8 + j] = dbs[l / 2] * f32((grid >> uint(8 * j)) & 255) * signf(signs, uint(j))
+					}
+				}
+			}
+		}
+	case .IQ3_XXS:
+		for i in 0 ..< K / 256 {
+			b := row[i * 98:]
+			d := qr_f16(b, 0)
+			for ib32 in 0 ..< 8 {
+				aux := qr_u32(b, 66 + 4 * ib32)
+				db := d * (0.5 + f32(aux >> 28)) * 0.5
+				for l in 0 ..< 4 {
+					signs := REF_KSIGNS_IQ2XS[(aux >> uint(7 * l)) & 127]
+					g1 := REF_IQ3XXS_GRID[b[2 + 8 * ib32 + 2 * l]]
+					g2 := REF_IQ3XXS_GRID[b[2 + 8 * ib32 + 2 * l + 1]]
+					for j in 0 ..< 4 {
+						y[i * 256 + ib32 * 32 + l * 8 + j] = db * f32((g1 >> uint(8 * j)) & 255) * signf(signs, uint(j))
+						y[i * 256 + ib32 * 32 + l * 8 + j + 4] = db * f32((g2 >> uint(8 * j)) & 255) * signf(signs, uint(j + 4))
+					}
+				}
+			}
+		}
 	}
 }
 

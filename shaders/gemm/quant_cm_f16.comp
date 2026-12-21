@@ -2,7 +2,8 @@
 // Portable KHR_cooperative_matrix (WMMA) raw-GGUF GEMM for Q5_K / Q6_K / IQ4_XS / Q8_0 / IQ4_NL / Q3_K / IQ3_S via 64-bit BDA (no repacking).
 // Same tile (BM=64 x BN=16, BK=128), push constants, LDS layout and dispatch as q4k_cm_f16.comp:
 //   Dispatch: ((N + 63) / 64, (M + 15) / 16, 1), local_size_x = 256.
-// Type selected by specialization constant W_TYPE (GGML type id): 13 = Q5_K, 14 = Q6_K, 23 = IQ4_XS, 8 = Q8_0, 20 = IQ4_NL, 11 = Q3_K, 21 = IQ3_S.
+// Type selected by specialization constant W_TYPE (GGML type id): 13 = Q5_K, 14 = Q6_K, 23 = IQ4_XS, 8 = Q8_0, 20 = IQ4_NL, 11 = Q3_K, 21 = IQ3_S,
+// 2 = Q4_0, 10 = Q2_K, 16 = IQ2_XXS, 17 = IQ2_XS, 22 = IQ2_S, 18 = IQ3_XXS.
 //
 // 256 threads = 64 rows x 4 threads/row. Per BK=128 half-superblock, thread wk (0..3) of a row dequantizes the 32
 // contiguous elements [wk*32, wk*32+32) of that half into sW (4 uvec4 of f16). Values are computed in FP32 with the same
@@ -24,8 +25,13 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRe
 
 layout(constant_id = 0) const uint W_TYPE = 13u;
 
-const uint SB_BYTES = (W_TYPE == 13u) ? 176u : ((W_TYPE == 14u) ? 210u : ((W_TYPE == 8u) ? 272u :
-                      ((W_TYPE == 20u) ? 144u : ((W_TYPE == 11u || W_TYPE == 21u) ? 110u : 136u))));
+const uint SB_BYTES =
+    (W_TYPE == 13u) ? 176u : (W_TYPE == 14u) ? 210u : (W_TYPE == 8u) ? 272u :
+    (W_TYPE == 20u || W_TYPE == 2u) ? 144u : (W_TYPE == 11u || W_TYPE == 21u) ? 110u :
+    (W_TYPE == 10u) ? 84u : (W_TYPE == 16u) ? 66u : (W_TYPE == 17u) ? 74u :
+    (W_TYPE == 22u) ? 82u : (W_TYPE == 18u) ? 98u : 136u;
+
+#include "iq_grids.glsl"
 
 // iq3s_grid[512] from ggml-common.h (copied from generic_mv.comp)
 const uint IQ3S_GRID[512] = uint[512](
@@ -155,6 +161,9 @@ void store_tile(CM_C acc, uint r_base, uint tok0, uint N, uint M, uint y_off, ui
 
 uint rw(WRefH p, uint wi) { return uint(p.v[2u * wi]) | (uint(p.v[2u * wi + 1u]) << 16u); }
 
+// u32 from two consecutive u16 at u16-index i (any 2-byte alignment).
+uint rd32h(WRefH p, uint i) { return uint(p.v[i]) | (uint(p.v[i + 1u]) << 16u); }
+
 uint pk(float a, float b) { return packHalf2x16(vec2(a, b)); }
 
 // Dequantize the 32 elements [h*128 + wk*32, +32) of the superblock at `sbp` into sW[wdst .. wdst+3] (uvec4 of 8 f16).
@@ -244,8 +253,8 @@ void dequant_half(uint64_t sbp, uint h, uint wk, uint wdst) {
             v[2u * i]      = d * float(q0);
             v[2u * i + 1u] = d * float(q1);
         }
-    } else if (W_TYPE == 20u) {
-        // IQ4_NL: 8 blocks of 32 elems / 18 B per superblock: f16 d, 16 qs bytes (low nibbles -> 0..15, high -> 16..31)
+    } else if (W_TYPE == 20u || W_TYPE == 2u) {
+        // IQ4_NL / Q4_0: 8 blocks of 32 elems / 18 B per superblock: f16 d, 16 qs bytes (low nibbles -> 0..15, high -> 16..31)
         const uint blk = h * 4u + wk;
         const uint o = blk * 9u;
         const float d = unpackHalf2x16(uint(ph.v[o])).x;
@@ -253,8 +262,13 @@ void dequant_half(uint64_t sbp, uint h, uint wk, uint wdst) {
             const uint u = uint(ph.v[o + 1u + i]);
             [[unroll]] for (uint b = 0u; b < 2u; b++) {
                 const uint qb = (u >> (b * 8u)) & 255u;
-                v[2u * i + b]       = d * KVALUES_IQ4NL[qb & 15u];
-                v[16u + 2u * i + b] = d * KVALUES_IQ4NL[qb >> 4u];
+                if (W_TYPE == 2u) {
+                    v[2u * i + b]       = d * float(int(qb & 15u) - 8);
+                    v[16u + 2u * i + b] = d * float(int(qb >> 4u) - 8);
+                } else {
+                    v[2u * i + b]       = d * KVALUES_IQ4NL[qb & 15u];
+                    v[16u + 2u * i + b] = d * KVALUES_IQ4NL[qb >> 4u];
+                }
             }
         }
     } else if (W_TYPE == 11u) {
@@ -284,7 +298,7 @@ void dequant_half(uint64_t sbp, uint h, uint wk, uint wdst) {
                 v[l] = d * float(sc[l >> 4u]) * float(q);
             }
         }
-    } else {
+    } else if (W_TYPE == 21u) {
         // IQ3_S (21): f16 d (0), qs[64] (2), qh[8] (66), signs[32] (74), scales[4] (106)
         const uint ib32 = h * 4u + wk;
         const float d = unpackHalf2x16(uint(ph.v[0])).x;
@@ -302,6 +316,107 @@ void dequant_half(uint64_t sbp, uint h, uint wk, uint wdst) {
                 const uint qs = (q16[kq >> 1u] >> ((kq & 1u) * 8u)) & 255u;
                 const uint gi = qs | ((qh << (8u - 2u * l - hf)) & 256u);
                 const uint grid = IQ3S_GRID[gi];
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    const uint e = hf * 4u + i;
+                    const float mag = db * float((grid >> (8u * i)) & 255u);
+                    v[l * 8u + e] = (((sg >> e) & 1u) != 0u) ? -mag : mag;
+                }
+            }
+        }
+    } else if (W_TYPE == 10u) {
+        // Q2_K: scales[16] (0), qs[64] (16), f16 d (80), f16 dmin (82). 32 elems = half h, 2-bit plane jq = wk.
+        const float d = unpackHalf2x16(uint(ph.v[40])).x;
+        const float dmin = unpackHalf2x16(uint(ph.v[41])).x;
+        const uint sp = uint(ph.v[h * 4u + wk]);       // scales[is], scales[is + 1], is = h*8 + wk*2
+        const float dl0 = d * float(sp & 15u),          ml0 = dmin * float((sp >> 4u) & 15u);
+        const float dl1 = d * float((sp >> 8u) & 15u),  ml1 = dmin * float((sp >> 12u) & 15u);
+        const uint qw = 4u + h * 8u;
+        const uint qsh = wk * 2u;
+        [[unroll]] for (uint w = 0u; w < 8u; w++) {
+            const uint qb4 = rw(ph, qw + w);
+            [[unroll]] for (uint b = 0u; b < 4u; b++) {
+                const uint l = w * 4u + b;
+                const float q = float(((qb4 >> (b * 8u)) >> qsh) & 3u);
+                v[l] = (l < 16u) ? (dl0 * q - ml0) : (dl1 * q - ml1);
+            }
+        }
+    } else if (W_TYPE == 16u) {
+        // IQ2_XXS: f16 d (0), then per 32-elem group ib32 two u32 at byte 2 + 8*ib32 (grid idx x4; signs x4 (7b) | scale (4b))
+        const uint ib32 = h * 4u + wk;
+        const float d = unpackHalf2x16(uint(ph.v[0])).x;
+        const uint a0 = rd32h(ph, 1u + 4u * ib32);
+        const uint a1 = rd32h(ph, 3u + 4u * ib32);
+        const float db = d * (0.5 + float(a1 >> 28u)) * 0.25;
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uint gi = (a0 >> (8u * l)) & 255u;
+            const uint sg = KSIGNS_IQ2XS[(a1 >> (7u * l)) & 127u];
+            [[unroll]] for (uint hf = 0u; hf < 2u; hf++) {
+                const uint grid = IQ2XXS_GRID[2u * gi + hf];
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    const uint e = hf * 4u + i;
+                    const float mag = db * float((grid >> (8u * i)) & 255u);
+                    v[l * 8u + e] = (((sg >> e) & 1u) != 0u) ? -mag : mag;
+                }
+            }
+        }
+    } else if (W_TYPE == 17u) {
+        // IQ2_XS: f16 d (0), qs u16[32] (2): idx(9b) | sign idx(7b), scales[8] (66)
+        const uint ib32 = h * 4u + wk;
+        const float d = unpackHalf2x16(uint(ph.v[0])).x;
+        const uint scb = (uint(ph.v[33u + (ib32 >> 1u)]) >> ((ib32 & 1u) * 8u)) & 255u;
+        const float db0 = d * (0.5 + float(scb & 15u)) * 0.25;
+        const float db1 = d * (0.5 + float(scb >> 4u)) * 0.25;
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uint qv = uint(ph.v[1u + 4u * ib32 + l]);
+            const uint sg = KSIGNS_IQ2XS[qv >> 9u];
+            const float db = (l < 2u) ? db0 : db1;
+            [[unroll]] for (uint hf = 0u; hf < 2u; hf++) {
+                const uint grid = IQ2XS_GRID[2u * (qv & 511u) + hf];
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    const uint e = hf * 4u + i;
+                    const float mag = db * float((grid >> (8u * i)) & 255u);
+                    v[l * 8u + e] = (((sg >> e) & 1u) != 0u) ? -mag : mag;
+                }
+            }
+        }
+    } else if (W_TYPE == 22u) {
+        // IQ2_S: f16 d (0), qs[32] (2), signs[32] (34), qh[8] (66), scales[8] (74)
+        const uint ib32 = h * 4u + wk;
+        const float d = unpackHalf2x16(uint(ph.v[0])).x;
+        const uint scb = (uint(ph.v[37u + (ib32 >> 1u)]) >> ((ib32 & 1u) * 8u)) & 255u;
+        const float db0 = d * (0.5 + float(scb & 15u)) * 0.25;
+        const float db1 = d * (0.5 + float(scb >> 4u)) * 0.25;
+        const uint qh = (uint(ph.v[33u + (ib32 >> 1u)]) >> ((ib32 & 1u) * 8u)) & 255u;
+        const uint qs4 = rd32h(ph, 1u + 2u * ib32);
+        const uint sg4 = rd32h(ph, 17u + 2u * ib32);
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uint gi = ((qs4 >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
+            const uint sg = (sg4 >> (8u * l)) & 255u;
+            const float db = (l < 2u) ? db0 : db1;
+            [[unroll]] for (uint hf = 0u; hf < 2u; hf++) {
+                const uint grid = IQ2S_GRID[2u * gi + hf];
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    const uint e = hf * 4u + i;
+                    const float mag = db * float((grid >> (8u * i)) & 255u);
+                    v[l * 8u + e] = (((sg >> e) & 1u) != 0u) ? -mag : mag;
+                }
+            }
+        }
+    } else {
+        // IQ3_XXS (18): f16 d (0), qs[64] (2), scales_and_signs u32[8] (66)
+        const uint ib32 = h * 4u + wk;
+        const float d = unpackHalf2x16(uint(ph.v[0])).x;
+        const uint aux = rd32h(ph, 33u + 2u * ib32);
+        const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+        uint qa[2];
+        qa[0] = rd32h(ph, 1u + 4u * ib32);
+        qa[1] = rd32h(ph, 3u + 4u * ib32);
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uint sg = KSIGNS_IQ2XS[(aux >> (7u * l)) & 127u];
+            [[unroll]] for (uint hf = 0u; hf < 2u; hf++) {
+                const uint kq = 2u * l + hf;
+                const uint qi = (qa[kq >> 2u] >> ((kq & 3u) * 8u)) & 255u;
+                const uint grid = IQ3XXS_GRID[qi];
                 [[unroll]] for (uint i = 0u; i < 4u; i++) {
                     const uint e = hf * 4u + i;
                     const float mag = db * float((grid >> (8u * i)) & 255u);

@@ -174,6 +174,12 @@ GenModel :: struct {
 	fw:           FreeWeights,
 	work_cb:      vk.CommandBuffer,
 	pos:          u32,
+	// Opt-in (set before generic_load): route weight matmuls through gemm_mat (cooperative-matrix / dp4a kernels for
+	// every GGUF quant type) instead of the generic_mv reference kernel. Used by the lfm3 universal-quant backend.
+	use_gemm:     bool,
+	ubatch_cap:   u32, // 0 => 64 (reference default); the gemm-backed path raises it for faster prefill
+	gemm:         GemmCtx,
+	xq, xd, xs:   u32, // Q8_1 activation scratch (f32 units in acts) for the Q4_K int8 kernels
 }
 
 @(private = "file")
@@ -594,7 +600,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	m.hd = u32(gguf_u_opt(g, ak(m.arch, "attention.key_length"), u64(m.n_embd / m.n_head)))
 	m.n_vocab = u32(gguf_tensor(g, "token_embd.weight").dims[1])
 	m.n_ctx = n_ctx
-	m.ubatch = min(ubatch, 64) // keep generic activation memory modest
+	m.ubatch = min(ubatch, m.ubatch_cap > 0 ? m.ubatch_cap : 64) // keep generic activation memory modest
 	m.cpu_threads = i32(threads)
 
 	// Decide GPU vs CPU dense layer-split (-ngl: -1 = auto-fit in VRAM minus 1.5 GiB reserve)
@@ -705,12 +711,19 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 			L.state_bak = A(&o, m.n_embd * (m.l_cache - 1))
 		}
 	}
+	if m.use_gemm {
+		kmax := max(m.n_embd, max(m.n_ff, m.n_head * m.hd))
+		m.xq = A(&o, M * kmax / 4)
+		m.xd = A(&o, M * kmax / 32)
+		m.xs = A(&o, M * kmax / 32)
+	}
 	a.total = o
 	m.acts = buffer_create(ctx, int(o) * 4, .Device)
 	m.params = buffer_create(ctx, 16 + int(M) * 4 + 256, .Device_Host)
 	m.io = buffer_create(ctx, int(M * m.n_vocab) * 4, .Host)
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 
+	if m.use_gemm do gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true, exact = true)
 	m.p_mv = pipeline_create(ctx, "generic_mv", SPV_GEN_MV)
 	m.p_ops = pipeline_create(ctx, "generic_ops", SPV_GEN_OPS)
 	m.p_attn = pipeline_create(ctx, "generic_attn", SPV_GEN_ATTN)
@@ -745,6 +758,14 @@ generic_reset :: proc(m: ^GenModel) {
 @(private = "file")
 gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, mode: u32 = 0, scale: f32 = 1.0) {
 	addr := m.w_bda + W.byte_off
+	if m.use_gemm && mode == 0 && scale == 1.0 && W.host_w == nil && W.bias_off == 0xFFFFFFFF {
+		Wa := W
+		Wa.byte_off = addr
+		gemm_mat_prep(&m.gemm, cb, Wa, x_off, m.xq, m.xd, m.xs, M)
+		gemm_mat(&m.gemm, cb, Wa, x_off, m.xq, m.xd, m.xs, y_off, M)
+		cmd_barrier(cb)
+		return
+	}
 	push := [12]u32{
 		u32(addr), u32(addr >> 32), u32(W.type), W.N, W.K,
 		x_off, y_off, mode, 0, 0, f32w(scale), W.bias_off,

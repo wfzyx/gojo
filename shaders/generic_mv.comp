@@ -1,7 +1,8 @@
 #version 460
 // Universal reference quantized matvec / small-batch matmul / embedding lookup.
 // Reads raw GGUF tensor bytes directly from binding 0 (no repacking required).
-// Supports any (M, N, K) and GGML types: F32, F16, BF16, Q4_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S.
+// Supports any (M, N, K) and GGML types: F32, F16, BF16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S,
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS.
 //
 // Dispatch:
 //   mode == 0 (matvec/matmul): (N, M, 1), local_size_x = 64. Y[t, n] = dot(W[n, :], X[t, :]) (+ optional bias/add)
@@ -101,6 +102,8 @@ const uint IQ3S_GRID[512] = uint[512](
     0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u
 );
 
+#include "iq_grids.glsl"
+
 // Read bytes via 64-bit BDA (no 4 GiB maxStorageBufferRange limit)
 uint rd_u8(WRef w, uint64_t b)  { return (w.u[uint(b >> 2ul)] >> ((uint(b) & 3u) * 8u)) & 255u; }
 int  rd_i8(WRef w, uint64_t b)  { uint v = rd_u8(w, b); return v >= 128u ? int(v) - 256 : int(v); }
@@ -119,7 +122,12 @@ uint row_bytes(uint ty, uint k) {
     if (ty == 30u) return k * 2u;               // BF16
     if (ty == 2u)  return (k / 32u) * 18u;      // Q4_0
     if (ty == 8u)  return (k / 32u) * 34u;      // Q8_0
+    if (ty == 10u) return (k / 256u) * 84u;     // Q2_K
     if (ty == 11u) return (k / 256u) * 110u;    // Q3_K
+    if (ty == 16u) return (k / 256u) * 66u;     // IQ2_XXS
+    if (ty == 17u) return (k / 256u) * 74u;     // IQ2_XS
+    if (ty == 18u) return (k / 256u) * 98u;     // IQ3_XXS
+    if (ty == 22u) return (k / 256u) * 82u;     // IQ2_S
     if (ty == 12u) return (k / 256u) * 144u;    // Q4_K
     if (ty == 13u) return (k / 256u) * 176u;    // Q5_K
     if (ty == 14u) return (k / 256u) * 210u;    // Q6_K
@@ -279,6 +287,94 @@ float dequant_elem(WRef w, uint ty, uint64_t row_b, uint k) {
         uint mag = (IQ3S_GRID[gi] >> (8u * (e & 3u))) & 255u;
         uint sg = rd_u8(w, p + 74ul + uint64_t(ib32 * 4u + l));
         return (((sg >> e) & 1u) != 0u) ? -db * float(mag) : db * float(mag);
+    }
+    if (ty == 10u) {
+        // Q2_K: 256 elems / 84 bytes: scales[16] (0), qs[64] (16), f16 d (80), f16 dmin (82)
+        uint blk = k >> 8u;
+        uint j = k & 255u;
+        uint64_t p = row_b + uint64_t(blk) * 84ul;
+        float d = rd_f16(w, p + 80ul);
+        float dmin = rd_f16(w, p + 82ul);
+        uint n = j >> 7u;
+        uint jj = j & 127u;
+        uint jq = jj >> 5u;
+        uint l = jj & 31u;
+        uint sc = rd_u8(w, p + uint64_t(n * 8u + jq * 2u + (l >> 4u)));
+        uint qb = rd_u8(w, p + 16ul + uint64_t(n * 32u + l));
+        float dl = d * float(sc & 15u);
+        float ml = dmin * float(sc >> 4u);
+        return dl * float((qb >> (2u * jq)) & 3u) - ml;
+    }
+    if (ty == 16u) {
+        // IQ2_XXS: 256 elems / 66 bytes: f16 d (0), qs u16[32] (2): per 32-elem group 2 x u32 (grid idx x4, signs|scale)
+        uint blk = k >> 8u;
+        uint j = k & 255u;
+        uint64_t p = row_b + uint64_t(blk) * 66ul;
+        float d = rd_f16(w, p);
+        uint ib32 = j >> 5u;
+        uint l = (j & 31u) >> 3u;
+        uint e = j & 7u;
+        uint a0 = rd_u32(w, p + 2ul + uint64_t(ib32 * 8u));
+        uint a1 = rd_u32(w, p + 6ul + uint64_t(ib32 * 8u));
+        float db = d * (0.5 + float(a1 >> 28u)) * 0.25;
+        uint gi = (a0 >> (8u * l)) & 255u;
+        uint mag = (IQ2XXS_GRID[2u * gi + (e >> 2u)] >> (8u * (e & 3u))) & 255u;
+        uint sg = KSIGNS_IQ2XS[(a1 >> (7u * l)) & 127u];
+        float v = db * float(mag);
+        return (((sg >> e) & 1u) != 0u) ? -v : v;
+    }
+    if (ty == 17u) {
+        // IQ2_XS: 256 elems / 74 bytes: f16 d (0), qs u16[32] (2), scales[8] (66)
+        uint blk = k >> 8u;
+        uint j = k & 255u;
+        uint64_t p = row_b + uint64_t(blk) * 74ul;
+        float d = rd_f16(w, p);
+        uint ib32 = j >> 5u;
+        uint l = (j & 31u) >> 3u;
+        uint e = j & 7u;
+        uint scb = rd_u8(w, p + 66ul + uint64_t(ib32));
+        float db = d * (0.5 + float((l < 2u) ? (scb & 15u) : (scb >> 4u))) * 0.25;
+        uint qv = rd_u16(w, p + 2ul + uint64_t((4u * ib32 + l) * 2u));
+        uint mag = (IQ2XS_GRID[2u * (qv & 511u) + (e >> 2u)] >> (8u * (e & 3u))) & 255u;
+        uint sg = KSIGNS_IQ2XS[qv >> 9u];
+        float v = db * float(mag);
+        return (((sg >> e) & 1u) != 0u) ? -v : v;
+    }
+    if (ty == 22u) {
+        // IQ2_S: 256 elems / 82 bytes: f16 d (0), qs[32] (2), signs[32] (34), qh[8] (66), scales[8] (74)
+        uint blk = k >> 8u;
+        uint j = k & 255u;
+        uint64_t p = row_b + uint64_t(blk) * 82ul;
+        float d = rd_f16(w, p);
+        uint ib32 = j >> 5u;
+        uint l = (j & 31u) >> 3u;
+        uint e = j & 7u;
+        uint scb = rd_u8(w, p + 74ul + uint64_t(ib32));
+        float db = d * (0.5 + float((l < 2u) ? (scb & 15u) : (scb >> 4u))) * 0.25;
+        uint qs = rd_u8(w, p + 2ul + uint64_t(4u * ib32 + l));
+        uint qh = rd_u8(w, p + 66ul + uint64_t(ib32));
+        uint gi = qs | ((qh << (8u - 2u * l)) & 0x300u);
+        uint mag = (IQ2S_GRID[2u * gi + (e >> 2u)] >> (8u * (e & 3u))) & 255u;
+        uint sg = rd_u8(w, p + 34ul + uint64_t(4u * ib32 + l));
+        float v = db * float(mag);
+        return (((sg >> e) & 1u) != 0u) ? -v : v;
+    }
+    if (ty == 18u) {
+        // IQ3_XXS: 256 elems / 98 bytes: f16 d (0), qs[64] (2), scales_and_signs u32[8] (66)
+        uint blk = k >> 8u;
+        uint j = k & 255u;
+        uint64_t p = row_b + uint64_t(blk) * 98ul;
+        float d = rd_f16(w, p);
+        uint ib32 = j >> 5u;
+        uint l = (j & 31u) >> 3u;
+        uint e = j & 7u;
+        uint aux = rd_u32(w, p + 66ul + uint64_t(ib32 * 4u));
+        float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+        uint qi = rd_u8(w, p + 2ul + uint64_t(ib32 * 8u + 2u * l + (e >> 2u)));
+        uint mag = (IQ3XXS_GRID[qi] >> (8u * (e & 3u))) & 255u;
+        uint sg = KSIGNS_IQ2XS[(aux >> (7u * l)) & 127u];
+        float v = db * float(mag);
+        return (((sg >> e) & 1u) != 0u) ? -v : v;
     }
     return 0.0;
 }
