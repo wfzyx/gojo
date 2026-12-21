@@ -1,0 +1,11 @@
+#version 450
+// debug: like mbprobe, without the Vulkan memory model: coherent volatile reads
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 1) in;
+layout(binding = 3, std430) buffer Params { uint p_pos; };
+layout(binding = 4, std430) coherent volatile buffer IOV { uint io_v[]; };
+void main() {
+    uint n = 0;
+    while (io_v[0] != 1u && n < (1u << 26)) { n++; memoryBarrierBuffer(); }
+    io_v[1] = n;
+}

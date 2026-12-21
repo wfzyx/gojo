@@ -1,0 +1,13 @@
+#version 450
+// Qwen4 prefill: hyper-connection pre-mix step 3, mixed[tok] = mean_s xn[tok][s] * sigmoid(gate[tok][s]) -> f16.
+// Grid (8, n).
+#include "common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint xn_off, gate_off, out_off, pad; } pc;
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x, tok = gl_WorkGroupID.y;
+    float m = 0.0;
+    [[unroll]] for (uint s = 0; s < QHC; s++) m += act[pc.xn_off + tok * 8192u + s * QE + i] * sigmoid_f(act[pc.gate_off + tok * 8192u + s * QE + i]);
+    act_h[pc.out_off + tok * QE + i] = float16_t(m * 0.25);
+}

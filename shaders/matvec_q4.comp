@@ -5,7 +5,7 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint PRO = 0;    // see prologue.glsl
-layout(constant_id = 1) const uint EPI = 0;    // 0 store, 1 swiglu([gate;up]), 2 shortconv([b;c;x]), 3 add-to-out
+layout(constant_id = 1) const uint EPI = 0;    // 0 store, 1 swiglu([gate;up]), 2 shortconv L=7([b;c;x]), 3 add-to-out, 4 shortconv L=3
 layout(constant_id = 2) const uint KMAX = 2048;
 layout(constant_id = 3) const uint RPW = 2;    // logical rows per row-group
 layout(constant_id = 4) const uint KSPLIT = 1; // subgroups sharing one row-group (K split)
@@ -19,7 +19,7 @@ layout(push_constant) uniform PC {
 
 #include "prologue.glsl"
 
-const uint NDOT = EPI == 1 ? 2 : (EPI == 2 ? 3 : 1);
+const uint NDOT = EPI == 1 ? 2 : (EPI == 2 || EPI == 4 ? 3 : 1);
 const uint GROUPS = 8 / KSPLIT;
 shared float part_sh[KSPLIT > 1 ? 8 * RPW * NDOT : 1];
 
@@ -157,6 +157,15 @@ void main() {
             [[unroll]] for (uint k = 0; k < 6; k++) { st[k] = act[so + k]; conv += st[k] * w_f32[pc.convw_off + row * 7 + k]; }
             [[unroll]] for (uint k = 0; k < 5; k++) act[so + k] = st[k + 1];
             act[so + 5] = bx;
+            act[pc.out_off + row] = s[NDOT > 1 ? 1 : 0] * conv;
+        } else if (EPI == 4) {
+            // LFM2 short conv, L=3: state holds the 2 previous b*x values per channel
+            const float bx = s[0] * s[NDOT - 1];
+            const uint so = pc.state_off + row * 2;
+            const float s0 = act[so], s1 = act[so + 1];
+            const float conv = s0 * w_f32[pc.convw_off + row * 3] + s1 * w_f32[pc.convw_off + row * 3 + 1] + bx * w_f32[pc.convw_off + row * 3 + 2];
+            act[so] = s1;
+            act[so + 1] = bx;
             act[pc.out_off + row] = s[NDOT > 1 ? 1 : 0] * conv;
         } else {
             act[pc.out_off + row] += s[0];

@@ -1,0 +1,12 @@
+#version 450
+// Qwen4 prefill: f32 rows -> f16 rows (silu on columns below n_silu). Grid (ceil(ncols / 256), n).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint in_off, ldi, out_off, ldo; uint ncols, n_silu, pad0, pad1; } pc;
+void main() {
+    const uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x, tok = gl_WorkGroupID.y;
+    if (c >= pc.ncols) return;
+    float x = act[pc.in_off + tok * pc.ldi + c];
+    if (c < pc.n_silu) x = silu(x);
+    act_h[pc.out_off + tok * pc.ldo + c] = float16_t(x);
+}

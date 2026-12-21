@@ -1,0 +1,18 @@
+#version 450
+// Qwen4 prefill: Gated DeltaNet input conv over the ubatch's tokens in order (thread = channel), silu; leaves the
+// last 3 inputs in the decode state.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint in_off, conv_w, state_off, out_off; uint n, pad0, pad1, pad2; } pc;
+void main() {
+    const uint ch = gl_GlobalInvocationID.x;
+    const uint so = pc.state_off + ch * 3u;
+    float s0 = act[so], s1 = act[so + 1u], s2 = act[so + 2u];
+    const vec4 w = w_f4[pc.conv_w / 4u + ch];
+    for (uint tok = 0; tok < pc.n; tok++) {
+        const float x = act[pc.in_off + tok * 12288u + ch];
+        act[pc.out_off + tok * 8192u + ch] = silu(w.x * s0 + w.y * s1 + w.z * s2 + w.w * x);
+        s0 = s1; s1 = s2; s2 = x;
+    }
+    act[so] = s0; act[so + 1u] = s1; act[so + 2u] = s2;
+}

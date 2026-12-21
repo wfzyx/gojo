@@ -65,7 +65,7 @@ sidecar_pack :: proc(m: ^Model, p: ^Packer, dry: bool) {
 	if dry do return
 	for o := 0; o < len(sc.data); o += 32 << 20 {
 		n := min(32 << 20, len(sc.data) - o)
-		dst := uploader_alloc(m.ctx, &p.up, &m.weights, sc.base + o, n)
+		dst := uploader_alloc(p.ctx, &p.up, p.dst, sc.base + o, n)
 		copy(dst, sc.data[o:][:n])
 	}
 	T :: proc(sc: ^Sidecar, name: string) -> int {return sc.base + sc.tensors[name][0]}
@@ -84,7 +84,7 @@ sidecar_pack :: proc(m: ^Model, p: ^Packer, dry: bool) {
 	cfg[26], cfg[27], cfg[28], cfg[29] = E.ql_off, E.qh_off, E.sc_off, E.d_off
 	cfg_byte := sc.base + align_up(len(sc.data), 256)
 	sc.cfg_off = u32(cfg_byte / 4)
-	dst := uploader_alloc(m.ctx, &p.up, &m.weights, cfg_byte, size_of(cfg))
+	dst := uploader_alloc(p.ctx, &p.up, p.dst, cfg_byte, size_of(cfg))
 	copy(dst, slice.to_bytes(cfg[:]))
 }
 

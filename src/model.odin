@@ -117,7 +117,8 @@ align_up :: proc(x, a: int) -> int {return (x + a - 1) / a * a}
 // ---------------------------------------------------------------- loading
 
 Packer :: struct {
-	m:   ^Model,
+	ctx: ^VkCtx,
+	dst: ^Buffer, // device buffer the packed weights are uploaded to
 	up:  Uploader,
 	off: int, // bytes
 }
@@ -128,19 +129,17 @@ pk_alloc :: proc(p: ^Packer, size: int) -> int {
 	return o
 }
 
-@(private = "file")
 pk_f32 :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> u32 {
 	assert(t.type == .F32)
 	o := pk_alloc(p, len(t.data))
 	if !dry {
-		dst := uploader_alloc(p.m.ctx, &p.up, &p.m.weights, o, len(t.data))
+		dst := uploader_alloc(p.ctx, &p.up, p.dst, o, len(t.data))
 		copy(dst, t.data)
 	}
 	return u32(o / 4)
 }
 
 // Concatenate Q4_0 tensors along the row (N) dimension and repack.
-@(private = "file")
 pk_q4 :: proc(p: ^Packer, ts: []^GGUF_Tensor, dry: bool) -> Q4Mat {
 	K := int(ts[0].dims[0])
 	N := 0
@@ -160,9 +159,9 @@ pk_q4 :: proc(p: ^Packer, ts: []^GGUF_Tensor, dry: bool) -> Q4Mat {
 			CH :: 1024
 			for r0 := 0; r0 < rows; r0 += CH {
 				nr := min(CH, rows - r0)
-				uploader_reserve(p.m.ctx, &p.up, &p.m.weights, nr * nb * 18 + 32)
-				qs := uploader_alloc(p.m.ctx, &p.up, &p.m.weights, qs_o + (row + r0) * nb * 16, nr * nb * 16)
-				ds := uploader_alloc(p.m.ctx, &p.up, &p.m.weights, d_o + (row + r0) * nb * 2, nr * nb * 2)
+				uploader_reserve(p.ctx, &p.up, p.dst, nr * nb * 18 + 32)
+				qs := uploader_alloc(p.ctx, &p.up, p.dst, qs_o + (row + r0) * nb * 16, nr * nb * 16)
+				ds := uploader_alloc(p.ctx, &p.up, p.dst, d_o + (row + r0) * nb * 2, nr * nb * 2)
 				for r in 0 ..< nr {
 					for b in 0 ..< nb {
 						src := t.data[((r0 + r) * nb + b) * 18:]
@@ -177,7 +176,6 @@ pk_q4 :: proc(p: ^Packer, ts: []^GGUF_Tensor, dry: bool) -> Q4Mat {
 	return {qs_off = u32(qs_o / 16), d_off = u32(d_o / 2), N = u32(N), K = u32(K)}
 }
 
-@(private = "file")
 pk_q6 :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> Q6Mat {
 	assert(t.type == .Q6_K)
 	K := int(t.dims[0])
@@ -191,11 +189,11 @@ pk_q6 :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> Q6Mat {
 		CH :: 4096
 		for r0 := 0; r0 < N; r0 += CH {
 			nr := min(CH, N - r0)
-			uploader_reserve(p.m.ctx, &p.up, &p.m.weights, nr * (K / 2 + K / 4 + K / 16 + nsb * 2) + 64)
-			ql := uploader_alloc(p.m.ctx, &p.up, &p.m.weights, ql_o + r0 * K / 2, nr * K / 2)
-			qh := uploader_alloc(p.m.ctx, &p.up, &p.m.weights, qh_o + r0 * K / 4, nr * K / 4)
-			sc := uploader_alloc(p.m.ctx, &p.up, &p.m.weights, sc_o + r0 * K / 16, nr * K / 16)
-			ds := uploader_alloc(p.m.ctx, &p.up, &p.m.weights, d_o + r0 * nsb * 2, nr * nsb * 2)
+			uploader_reserve(p.ctx, &p.up, p.dst, nr * (K / 2 + K / 4 + K / 16 + nsb * 2) + 64)
+			ql := uploader_alloc(p.ctx, &p.up, p.dst, ql_o + r0 * K / 2, nr * K / 2)
+			qh := uploader_alloc(p.ctx, &p.up, p.dst, qh_o + r0 * K / 4, nr * K / 4)
+			sc := uploader_alloc(p.ctx, &p.up, p.dst, sc_o + r0 * K / 16, nr * K / 16)
+			ds := uploader_alloc(p.ctx, &p.up, p.dst, d_o + r0 * nsb * 2, nr * nsb * 2)
 			for r in 0 ..< nr {
 				for s in 0 ..< nsb {
 					src := t.data[((r0 + r) * nsb + s) * 210:]
@@ -272,7 +270,7 @@ model_load :: proc(m: ^Model, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32
 	m.ubatch = ubatch
 
 	// pass 1: size the weight buffer
-	p := Packer{m = m}
+	p := Packer{ctx = ctx, dst = &m.weights}
 	load_weights(m, &p, true)
 	wsize := align_up(p.off, 256)
 	m.weights = buffer_create(ctx, wsize, .Device)

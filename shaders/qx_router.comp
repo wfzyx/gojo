@@ -1,0 +1,99 @@
+#version 450
+// Qwen4 MoE router for one token: 256 f32 expert logits + the shared expert's gate logit (row 256); the last
+// workgroup to finish takes softmax top-8 (weights renormalised over the 8), counts the experts the CPU must
+// compute (address table entry 0), and posts the request to the host mailbox.
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint x_off, w_off, sg_off, sel_off;
+    uint tbl_off, mb_req, fs, pad1;
+} pc;
+shared vec4 xs[QE / 4];
+shared float s_part[32];
+shared bool is_last;
+shared uint s_ids[8];
+shared float s_w[8];
+shared uint s_ncpu, s_zmask;
+
+void main() {
+    const uint fo = gl_WorkGroupID.z * pc.fs, sel = pc.sel_off + fo;
+    const uint t = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    for (uint i = t; i < QE / 4u; i += 256u) xs[i] = act4[(pc.x_off + fo) / 4u + i];
+    barrier();
+    // RS subgroups per row (each a quarter of K, summed in shared memory): enough workgroups to keep the GPU's
+    // memory busy on a 2 MB matrix
+    const uint RS = 4u, rpw = gl_NumSubgroups / RS;
+    const uint row = gl_WorkGroupID.x * rpw + warp / RS, part = warp % RS;
+    float s = 0.0;
+    if (row <= 256u) {
+        const uint wb = row < 256u ? pc.w_off + row * QE : pc.sg_off;
+        const uint q = QE / 4u / RS;
+        for (uint i = part * q + lane; i < (part + 1u) * q; i += gl_SubgroupSize) s += dot(w_f4[wb / 4u + i], xs[i]);
+        s = subgroupAdd(s);
+    }
+    if (lane == 0) s_part[warp] = s;
+    barrier();
+    if (row <= 256u && part == 0u && lane == 0) act[sel + QS_LOG + row] = s_part[warp] + s_part[warp + 1u] + s_part[warp + 2u] + s_part[warp + 3u];
+    mb_fence();
+    barrier();
+    if (t == 0) is_last = atomicAdd(act_cu[sel + QS_CNT], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, SEM_AR) == gl_NumWorkGroups.x - 1;
+    barrier();
+    if (!is_last) return;
+    mb_fence();
+    if (warp == 0) {
+        // subgroup of 32: lane holds experts lane + 32 i
+        float lg[8];
+        float mx = -1e30;
+        [[unroll]] for (uint i = 0; i < 8; i++) { lg[i] = act[sel + QS_LOG + lane + 32u * i]; mx = max(mx, lg[i]); }
+        mx = subgroupMax(mx);
+        float p[8];
+        [[unroll]] for (uint i = 0; i < 8; i++) p[i] = exp(lg[i] - mx);
+        uint ids[8];
+        float ws[8];
+        float wsum = 0.0;
+        [[unroll]] for (uint k = 0; k < 8; k++) {
+            float best = -1.0;
+            uint bi = 0;
+            [[unroll]] for (uint i = 0; i < 8; i++) if (p[i] > best) { best = p[i]; bi = i; }
+            const float gm = subgroupMax(best);
+            const uint cand = best == gm ? lane + 32u * bi : 1000u;
+            const uint idx = subgroupMin(cand);
+            if (lane == (idx & 31u)) [[unroll]] for (uint i = 0; i < 8; i++) if (i == idx / 32u) p[i] = -1.0;
+            ids[k] = idx;
+            ws[k] = gm;
+            wsum += gm;
+        }
+        if (lane == 0) {
+            // ids come heaviest first: the first zc_n misses go zero-copy, zc_n = misses * R / 8 (R = qx_zc_n()):
+            // the link reads an expert slower than the CPU computes one, so it only takes a share of several misses
+            uint ncpu = 0, zmask = 0, nzc = 0, miss = 0;
+            [[unroll]] for (uint k = 0; k < 8; k++) if (pq[pc.tbl_off + ids[k]] == 0ul) miss++;
+            const uint zc_n = (miss * qx_zc_n()) / 8u;
+            [[unroll]] for (uint k = 0; k < 8; k++) {
+                s_ids[k] = ids[k];
+                s_w[k] = ws[k] / wsum;
+                act[sel + QS_IDS + k] = uintBitsToFloat(ids[k]);
+                act[sel + QS_W + k] = ws[k] / wsum;
+                if (pq[pc.tbl_off + ids[k]] == 0ul && qx_zc_n() != 255u) { // 255: debug, misses dropped
+                    if (nzc < zc_n) { zmask |= 1u << k; nzc++; } else ncpu++;
+                }
+            }
+            act[sel + QS_NCPU] = uintBitsToFloat(ncpu);
+            act[sel + QS_ZC] = uintBitsToFloat(zmask);
+            s_zmask = zmask;
+            act[sel + QS_SHG] = sigmoid_f(act[sel + QS_LOG + 256u]);
+            act_cu[sel + QS_CNT] = 0u;
+            s_ncpu = ncpu;
+        }
+    }
+    barrier();
+    const uint mb = pc.mb_req + gl_WorkGroupID.z * QX_MB;
+    if (s_ncpu > 0) for (uint i = t; i < QE; i += 256u) io_cf[mb + QMB_VEC + i] = xs[i / 4u][i % 4u];
+    if (t < 8) { io_u[mb + QMB_IDS + t] = s_ids[t]; io_cf[mb + QMB_W + t] = s_w[t]; }
+    if (t == 0) { io_u[mb + QMB_NCPU] = s_ncpu; io_u[mb + QMB_ZC] = s_zmask; }
+    mb_fence();
+    barrier();
+    if (t == 0) host_store(mb + QMB_SEQ, p_aux);
+}

@@ -20,6 +20,7 @@ layout(binding = 1, std430) buffer AV4  { vec4 act4[]; };
 layout(binding = 1, std430) buffer AF16 { float16_t act_h[]; };
 layout(binding = 1, std430) buffer AH4  { f16vec4 act_h4[]; };
 layout(binding = 1, std430) buffer AU4  { uvec4 act_u4[]; };
+layout(binding = 1, std430) buffer AU32 { uint act_u[]; };
 
 layout(binding = 2, std430) buffer KVF16 { float16_t kv[]; };
 layout(binding = 2, std430) buffer KVH4  { f16vec4 kv4[]; };

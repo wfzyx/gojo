@@ -1,0 +1,322 @@
+#version 450
+// Qwen4 matvec: y = W x for the quantisations Qwen4 uses, weights addressed by 64-bit device address.
+//   TYPE 8 Q8_0 (repacked: 32-byte qs blocks, f16 scales apart), 12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS (field arrays,
+//   see cpu/qx_kern.h), 30 BF16 (row-major).
+//   MODE 0: dense            y[r] = epi(scale * W[r] x)       (silu on rows < n_silu, * sigmoid(act[mul_off]))
+//   MODE 1: dense SwiGLU     y[r] = silu(W[r] x) * W[r + N] x
+//   MODE 2: expert gate/up   y[k][r] = silu(G[r] x) * U[r] x     (expert of top-k slot k = workgroup y)
+//   MODE 3: expert down      y[k][r] = w_k * D[r] h[k]
+//   MODE 0/1 take NT token columns at once (each weight decoded once; column n: x at in_off + n * in_kstride, y at
+//   out_off + n * out_kstride); MODE 2/3 take token gl_WorkGroupID.z (frame stride fs).
+// A row's 64-column chunks go to LPR = min(subgroup, K / 64) lanes of each of G subgroups (G splits K, partial sums
+// meet in shared memory); a lane takes chunks c = g LPR + lane, + LPR G, ...
+// x: in shared memory (XG = 0; NT K <= XCAP) as 17 vec4 per chunk (64 values, then the two 32-value sums), else read
+// from the activation buffer (XG = 1).
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x_id = 6) in;
+layout(constant_id = 0) const uint TYPE = 8;
+layout(constant_id = 1) const uint MODE = 0;
+layout(constant_id = 2) const uint XCAP = 2048;
+layout(constant_id = 3) const uint ACC = 0;
+layout(constant_id = 4) const uint NT = 1;
+layout(constant_id = 5) const uint XG = 0;
+layout(constant_id = 6) const uint WG_X = 256;
+
+layout(push_constant) uniform PC {
+    uvec2 addr; uint K, N;
+    uint in_off, in_kstride, out_off, out_kstride;
+    uint a0, b0, c0, d0;
+    uint a1, b1, c1, d1;
+    uint sel_off, tbl_off, n_silu, mul_off;
+    float scale; uint mul_stride, fs, G;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BU2 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BH { float16_t v[]; };
+
+const bool NEED_XSUM = (TYPE == 12 || TYPE == 13);
+// Stride 17 vec4 per 64-element chunk: odd stride avoids 32-way shared-memory bank conflicts on NVIDIA,
+// and slot 16 holds the two 32-value sums when NEED_XSUM is true (Q4_K / Q5_K).
+const uint XSTRIDE = 17u;
+shared vec4 xs4[XG == 1 ? 1 : XCAP / 64u * XSTRIDE];
+shared float red[8][8][NT][2];
+
+const int KV_IQ4_C[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+// IQ4_XS values from shared memory: a constant array indexed per lane by data is serialised on NVIDIA
+shared float KV_IQ4[TYPE == 23 ? 16 : 1];
+
+uint g_in;   // x of column 0 (f32 units)
+uint g_cin;  // column stride
+uint g_cpn;  // chunks per column (K / 64)
+
+// vec4 j (0..15) of chunk c of column n; the chunk's two 32-value sums
+vec4 XV(uint n, uint c, uint j) {
+    if (XG == 1) return act4[(g_in + n * g_cin + c * 64u) / 4u + j];
+    return xs4[(n * g_cpn + c) * XSTRIDE + j];
+}
+vec2 XSUM(uint n, uint c) {
+    if (XG == 1) {
+        vec4 a = vec4(0.0), b = vec4(0.0);
+        [[unroll]] for (uint j = 0; j < 8; j++) { a += XV(n, c, j); b += XV(n, c, j + 8u); }
+        return vec2(a.x + a.y + a.z + a.w, b.x + b.y + b.z + b.w);
+    }
+    return xs4[(n * g_cpn + c) * XSTRIDE + 16u].xy;
+}
+
+vec4 bytes4s(uint v) { return vec4(bitfieldExtract(int(v), 0, 8), bitfieldExtract(int(v), 8, 8), bitfieldExtract(int(v), 16, 8), bitfieldExtract(int(v), 24, 8)); }
+vec4 nib4(uint v, uint sh) { return vec4((v >> sh) & 0xFu, (v >> (sh + 8u)) & 0xFu, (v >> (sh + 16u)) & 0xFu, (v >> (sh + 24u)) & 0xFu); }
+
+// acc[n] += dot of 64 weights (chunk c of row r) with column n of x
+void dot64(uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, inout float acc[NT]) {
+    if (TYPE == 8) {
+        const uint blk = r * (pc.K / 32u) + 2u * c;
+        BU4 q = BU4(base + a);
+        [[unroll]] for (uint h = 0; h < 2; h++) {
+            const uvec4 q0 = q.v[(blk + h) * 2u], q1 = q.v[(blk + h) * 2u + 1u];
+            float t[NT];
+            [[unroll]] for (uint n = 0; n < NT; n++) t[n] = 0.0;
+            [[unroll]] for (uint w = 0; w < 8; w++) {
+                const vec4 wv = bytes4s(w < 4 ? q0[w] : q1[w - 4]);
+                [[unroll]] for (uint n = 0; n < NT; n++) t[n] += dot(wv, XV(n, c, h * 8u + w));
+            }
+            const float d = float(BH(base + cc).v[blk + h]);
+            [[unroll]] for (uint n = 0; n < NT; n++) acc[n] += d * t[n];
+        }
+        return;
+    } else if (TYPE == 30) {
+        BU4 q = BU4(base + a);
+        const uint i0 = (r * pc.K + 64u * c) / 8u;
+        [[unroll]] for (uint u = 0; u < 8; u++) {
+            const uvec4 v = q.v[i0 + u];
+            const vec4 w0 = vec4(uintBitsToFloat(v.x << 16), uintBitsToFloat(v.x & 0xFFFF0000u), uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xFFFF0000u));
+            const vec4 w1 = vec4(uintBitsToFloat(v.z << 16), uintBitsToFloat(v.z & 0xFFFF0000u), uintBitsToFloat(v.w << 16), uintBitsToFloat(v.w & 0xFFFF0000u));
+            [[unroll]] for (uint n = 0; n < NT; n++) acc[n] += dot(w0, XV(n, c, 2u * u)) + dot(w1, XV(n, c, 2u * u + 1u));
+        }
+        return;
+    }
+    const uint nsb = pc.K / 256u;
+    const uint blk = r * nsb + c / 4u;
+    const uint g = c & 3u;
+    if (TYPE == 12 || TYPE == 13) {
+        BU4 q = BU4(base + a);
+        const uvec4 qs0 = q.v[blk * 8u + 2u * g], qs1 = q.v[blk * 8u + 2u * g + 1u];
+        uvec4 qh0 = uvec4(0), qh1 = uvec4(0);
+        if (TYPE == 13) { BU4 h = BU4(base + b_); qh0 = h.v[blk * 2u]; qh1 = h.v[blk * 2u + 1u]; }
+        const uvec4 m = BU4(base + cc).v[blk];
+        const vec2 dm = unpackHalf2x16(m.x);
+        // scales bytes 0..11 live in m.y, m.z, m.w
+        const uint j0 = 2u * g, j1 = j0 + 1u;
+        float sc[2], mn[2];
+        [[unroll]] for (uint t = 0; t < 2; t++) {
+            const uint j = j0 + t;
+            uint s_, m_;
+            #define SB(i) ((m[1u + (i) / 4u] >> (8u * ((i) & 3u))) & 0xFFu)
+            if (j < 4u) { s_ = SB(j) & 63u; m_ = SB(j + 4u) & 63u; }
+            else { s_ = (SB(j + 4u) & 0xFu) | ((SB(j - 4u) >> 6) << 4); m_ = (SB(j + 4u) >> 4) | ((SB(j) >> 6) << 4); }
+            #undef SB
+            sc[t] = dm.x * float(s_);
+            mn[t] = dm.y * float(m_);
+        }
+        float s0[NT], s1[NT];
+        [[unroll]] for (uint n = 0; n < NT; n++) { s0[n] = 0.0; s1[n] = 0.0; }
+        [[unroll]] for (uint w = 0; w < 8; w++) {
+            // 4 bytes: low nibbles = values 4w.., high nibbles = values 32 + 4w..
+            const uint qw = w < 4 ? qs0[w] : qs1[w - 4];
+            vec4 lo = nib4(qw, 0u), hi = nib4(qw, 4u);
+            if (TYPE == 13) {
+                const uint hw = w < 4 ? qh0[w] : qh1[w - 4];
+                lo += 16.0 * vec4((hw >> j0) & 1u, (hw >> (8u + j0)) & 1u, (hw >> (16u + j0)) & 1u, (hw >> (24u + j0)) & 1u);
+                hi += 16.0 * vec4((hw >> j1) & 1u, (hw >> (8u + j1)) & 1u, (hw >> (16u + j1)) & 1u, (hw >> (24u + j1)) & 1u);
+            }
+            [[unroll]] for (uint n = 0; n < NT; n++) { s0[n] += dot(lo, XV(n, c, w)); s1[n] += dot(hi, XV(n, c, 8u + w)); }
+        }
+        [[unroll]] for (uint n = 0; n < NT; n++) {
+            const vec2 xs = XSUM(n, c);
+            acc[n] += sc[0] * s0[n] - mn[0] * xs.x + sc[1] * s1[n] - mn[1] * xs.y;
+        }
+        return;
+    } else if (TYPE == 14) {
+        const uint n_ = g >> 1, part = g & 1u;
+        BU4 q = BU4(base + a);
+        const uvec4 ql0[2] = uvec4[2](q.v[blk * 8u + 4u * n_], q.v[blk * 8u + 4u * n_ + 1u]);
+        const uvec4 ql1[2] = uvec4[2](q.v[blk * 8u + 4u * n_ + 2u], q.v[blk * 8u + 4u * n_ + 3u]);
+        BU4 h = BU4(base + b_);
+        const uvec4 qh[2] = uvec4[2](h.v[blk * 4u + 2u * n_], h.v[blk * 4u + 2u * n_ + 1u]);
+        const uvec4 scv = BU4(base + cc).v[blk];
+        const float d = float(BH(base + dd).v[blk]);
+        const uint sh = 4u * part;
+        float s[NT];
+        [[unroll]] for (uint n = 0; n < NT; n++) s[n] = 0.0;
+        [[unroll]] for (uint half_ = 0; half_ < 2; half_++) {
+            float a0[NT], a1[NT];
+            [[unroll]] for (uint n = 0; n < NT; n++) { a0[n] = 0.0; a1[n] = 0.0; }
+            [[unroll]] for (uint w = 0; w < 8; w++) {
+                const uint lw = half_ == 0 ? ql0[w >> 2][w & 3u] : ql1[w >> 2][w & 3u];
+                const uint hw = qh[w >> 2][w & 3u];
+                const uint hs = sh + 2u * half_;
+                const vec4 wv = vec4(nib4(lw, sh)) + 16.0 * vec4((hw >> hs) & 3u, (hw >> (8u + hs)) & 3u, (hw >> (16u + hs)) & 3u, (hw >> (24u + hs)) & 3u) - 32.0;
+                [[unroll]] for (uint n = 0; n < NT; n++) {
+                    if (w < 4) a0[n] += dot(wv, XV(n, c, half_ * 8u + w));
+                    else a1[n] += dot(wv, XV(n, c, half_ * 8u + w));
+                }
+            }
+            // scale index: 8n + 2*(2*part + half_) + l/16
+            const uint si = 8u * n_ + 4u * part + 2u * half_;
+            const int c0 = bitfieldExtract(int(scv[si >> 2]), int(8u * (si & 3u)), 8);
+            const int c1 = bitfieldExtract(int(scv[(si + 1u) >> 2]), int(8u * ((si + 1u) & 3u)), 8);
+            [[unroll]] for (uint n = 0; n < NT; n++) s[n] += float(c0) * a0[n] + float(c1) * a1[n];
+        }
+        [[unroll]] for (uint n = 0; n < NT; n++) acc[n] += d * s[n];
+        return;
+    } else { // IQ4_XS
+        BU4 q = BU4(base + a);
+        const uvec4 qs[2] = uvec4[2](q.v[blk * 8u + 2u * g], q.v[blk * 8u + 2u * g + 1u]);
+        const uvec2 m = BU2(base + cc).v[blk];
+        const float d = unpackHalf2x16(m.x).x;
+        const uint shi = m.x >> 16;
+        [[unroll]] for (uint t = 0; t < 2; t++) {
+            const uint k = 2u * g + t;
+            const int ls = int(((m.y >> (8u * (k / 2u) + 4u * (k % 2u))) & 0xFu) | (((shi >> (2u * k)) & 3u) << 4));
+            float a_[NT];
+            [[unroll]] for (uint n = 0; n < NT; n++) a_[n] = 0.0;
+            [[unroll]] for (uint w = 0; w < 4; w++) {
+                const uint qw = qs[t][w];
+                const vec4 wl = vec4(KV_IQ4[qw & 0xFu], KV_IQ4[(qw >> 8) & 0xFu], KV_IQ4[(qw >> 16) & 0xFu], KV_IQ4[(qw >> 24) & 0xFu]);
+                const vec4 wh = vec4(KV_IQ4[(qw >> 4) & 0xFu], KV_IQ4[(qw >> 12) & 0xFu], KV_IQ4[(qw >> 20) & 0xFu], KV_IQ4[qw >> 28]);
+                [[unroll]] for (uint n = 0; n < NT; n++) a_[n] += dot(wl, XV(n, c, 8u * t + w)) + dot(wh, XV(n, c, 8u * t + 4u + w));
+            }
+            [[unroll]] for (uint n = 0; n < NT; n++) acc[n] += d * float(ls - 32) * a_[n];
+        }
+    }
+}
+
+void main() {
+    if (TYPE == 23) {
+        if (gl_LocalInvocationID.x < 16u) KV_IQ4[gl_LocalInvocationID.x] = float(KV_IQ4_C[gl_LocalInvocationID.x]);
+        barrier();
+    }
+    const uint k = gl_WorkGroupID.y;
+    const uint zo = MODE >= 2 ? gl_WorkGroupID.z * pc.fs : 0u;
+    uint64_t base = packUint2x32(pc.addr);
+    uint mtok[NT], mslot[NT];
+    float mwk[NT];
+    uint n_tok = 1u;
+    if (MODE >= 2) {
+        const uint id = floatBitsToUint(act[pc.sel_off + zo + k]);
+        base = qx_exp_addr(pc.tbl_off, id, floatBitsToUint(act[pc.sel_off + zo + QS_ZC]), k);
+        if (base == 0ul) return;
+        mtok[0] = gl_WorkGroupID.z;
+        mslot[0] = k;
+        mwk[0] = MODE == 3 ? act[pc.sel_off + zo + 8u + k] : 1.0;
+        if (NT > 1) {
+            // Dedupe across verify tokens: the earliest token selecting this GPU expert computes all matching tokens
+            // in one weight pass; later tokens return immediately.
+            for (uint t = 0u; t < gl_WorkGroupID.z; t++) {
+                const uint tzo = t * pc.fs;
+                const uint tzm = floatBitsToUint(act[pc.sel_off + tzo + QS_ZC]);
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    if (floatBitsToUint(act[pc.sel_off + tzo + j]) == id && qx_exp_addr(pc.tbl_off, id, tzm, j) == base) return;
+                }
+            }
+            for (uint t = gl_WorkGroupID.z + 1u; t < NT; t++) {
+                const uint tzo = t * pc.fs;
+                const uint tzm = floatBitsToUint(act[pc.sel_off + tzo + QS_ZC]);
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    if (floatBitsToUint(act[pc.sel_off + tzo + j]) == id && qx_exp_addr(pc.tbl_off, id, tzm, j) == base) {
+                        mtok[n_tok] = t;
+                        mslot[n_tok] = j;
+                        mwk[n_tok] = MODE == 3 ? act[pc.sel_off + tzo + 8u + j] : 1.0;
+                        n_tok++;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    g_in = pc.in_off + zo + (MODE == 3 ? k * pc.in_kstride : 0u);
+    g_cin = MODE < 2 ? pc.in_kstride : 0u;
+    g_cpn = pc.K / 64u;
+    if (XG == 0) {
+        // 16 vec4 of x per chunk (plus 1 vec4 for the two 32-value sums when TYPE is Q4_K/Q5_K)
+        const uint k4 = pc.K / 4u;
+        const uint n_load = MODE >= 2 ? n_tok : NT;
+        const uint nv = n_load * k4;
+        for (uint i = gl_LocalInvocationID.x; i < nv; i += WG_X) {
+            const uint n = i / k4, e = i % k4;
+            const uint src = MODE >= 2
+                ? pc.in_off + mtok[n] * pc.fs + (MODE == 3 ? mslot[n] * pc.in_kstride : 0u)
+                : g_in + n * g_cin;
+            xs4[(n * g_cpn + e / 16u) * XSTRIDE + e % 16u] = act4[src / 4u + e];
+        }
+        barrier();
+        if (NEED_XSUM) {
+            for (uint i = gl_LocalInvocationID.x; i < n_load * g_cpn; i += WG_X) {
+                vec4 a = vec4(0.0), b = vec4(0.0);
+                [[unroll]] for (uint j = 0; j < 8; j++) { a += xs4[i * XSTRIDE + j]; b += xs4[i * XSTRIDE + 8u + j]; }
+                xs4[i * XSTRIDE + 16u] = vec4(a.x + a.y + a.z + a.w, b.x + b.y + b.z + b.w, 0.0, 0.0);
+            }
+            barrier();
+        }
+    }
+
+    const uint SG = gl_SubgroupSize, lane = gl_SubgroupInvocationID;
+    const uint NC = pc.K / 64u;
+    const uint LPR = min(SG, NC);
+    const uint li = lane % LPR, rs = lane / LPR;
+    const uint RPS = SG / LPR;
+    const uint G = pc.G;
+    const uint grp = gl_SubgroupID / G, gi = gl_SubgroupID % G;
+    const uint RW = RPS * (gl_NumSubgroups / G);
+    const uint ntiles = (pc.N + RW - 1u) / RW;
+    const float wk = MODE == 3 ? act[pc.sel_off + zo + 8u + k] : 1.0;
+    const uint out_off = pc.out_off + zo + (MODE >= 2 ? k * pc.out_kstride : 0u);
+    const uint cout = MODE < 2 ? pc.out_kstride : 0u;
+    for (uint tile = gl_WorkGroupID.x; tile < ntiles; tile += gl_NumWorkGroups.x) {
+        const uint row = tile * RW + grp * RPS + rs;
+        const uint r = min(row, pc.N - 1u);
+        float s0[NT], s1[NT];
+        [[unroll]] for (uint n = 0; n < NT; n++) { s0[n] = 0.0; s1[n] = 0.0; }
+        for (uint c = gi * LPR + li; c < NC; c += LPR * G) {
+            dot64(base, pc.a0, pc.b0, pc.c0, pc.d0, r, c, s0);
+            if (MODE == 1) dot64(base, pc.a0, pc.b0, pc.c0, pc.d0, r + pc.N, c, s1);
+            if (MODE == 2) dot64(base, pc.a1, pc.b1, pc.c1, pc.d1, r, c, s1);
+        }
+        [[unroll]] for (uint n = 0; n < NT; n++) {
+            for (uint o = LPR / 2u; o > 0u; o >>= 1) {
+                s0[n] += subgroupShuffleXor(s0[n], o);
+                if (MODE == 1 || MODE == 2) s1[n] += subgroupShuffleXor(s1[n], o);
+            }
+        }
+        if (G > 1u) {
+            if (li == 0u) [[unroll]] for (uint n = 0; n < NT; n++) { red[gl_SubgroupID][rs][n][0] = s0[n]; red[gl_SubgroupID][rs][n][1] = s1[n]; }
+            barrier();
+            if (gi == 0u && li == 0u) {
+                for (uint j = 1; j < G; j++) [[unroll]] for (uint n = 0; n < NT; n++) {
+                    s0[n] += red[gl_SubgroupID + j][rs][n][0];
+                    s1[n] += red[gl_SubgroupID + j][rs][n][1];
+                }
+            }
+            barrier();
+        }
+        if (gi != 0u || li != 0u || row >= pc.N) continue;
+        [[unroll]] for (uint n = 0; n < NT; n++) {
+            if (MODE >= 2 && n >= n_tok) continue;
+            float y;
+            if (MODE == 0) {
+                y = pc.scale * s0[n];
+                if (row < pc.n_silu) y = silu(y);
+                if (pc.mul_off != 0xFFFFFFFFu) y *= act[pc.mul_off + n * pc.mul_stride];
+            } else if (MODE == 1 || MODE == 2) {
+                y = silu(s0[n]) * s1[n];
+            } else {
+                y = mwk[n] * s0[n];
+            }
+            const uint o = (MODE >= 2 ? pc.out_off + mtok[n] * pc.fs + mslot[n] * pc.out_kstride : out_off + n * cout) + row;
+            if (ACC == 1) y += act[o];
+            act[o] = y;
+        }
+    }
+}

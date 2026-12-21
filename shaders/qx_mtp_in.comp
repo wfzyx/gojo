@@ -1,0 +1,35 @@
+#version 450
+// Qwen4 MTP block input for token z: hn = rmsnorm(h over all 4 x 2048 trunk residual streams) * hnorm,
+// en = rmsnorm(embedding row) * enorm; out[s] = [en ; hn_s] (4096 per stream), which eh_proj maps to stream s.
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint h_off, h_stride, emb_p, out_off;
+    uint hnorm_w, enorm_w, fs; float eps;
+} pc;
+shared float red[2][8];
+void main() {
+    const uint t = gl_LocalInvocationID.x, z = gl_WorkGroupID.z;
+    const uint hb = pc.h_off + z * pc.h_stride, ob = pc.out_off + z * pc.fs;
+    float hv[32], ev[8];
+    float sh = 0.0, se = 0.0;
+    [[unroll]] for (uint i = 0; i < 32; i++) { hv[i] = act[hb + t + 256u * i]; sh += hv[i] * hv[i]; }
+    [[unroll]] for (uint i = 0; i < 8; i++) { ev[i] = pr_f[pc.emb_p + z * 4096u + t + 256u * i]; se += ev[i] * ev[i]; }
+    sh = subgroupAdd(sh); se = subgroupAdd(se);
+    if (gl_SubgroupInvocationID == 0) { red[0][gl_SubgroupID] = sh; red[1][gl_SubgroupID] = se; }
+    barrier();
+    sh = 0.0; se = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) { sh += red[0][i]; se += red[1][i]; }
+    const float rh = inversesqrt(sh / float(QHC * QE) + pc.eps), re = inversesqrt(se / float(QE) + pc.eps);
+    [[unroll]] for (uint i = 0; i < 8; i++) {
+        const uint e = t + 256u * i;
+        const float en = ev[i] * re * w_f32[pc.enorm_w + e];
+        [[unroll]] for (uint s = 0; s < QHC; s++) act[ob + s * 4096u + e] = en;
+    }
+    [[unroll]] for (uint i = 0; i < 32; i++) {
+        const uint e = t + 256u * i; // over the 8192 flat: stream e / 2048
+        act[ob + (e / QE) * 4096u + QE + e % QE] = hv[i] * rh * w_f32[pc.hnorm_w + e];
+    }
+}

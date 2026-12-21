@@ -1,0 +1,12 @@
+#version 450
+// debug: spin on a host-written word in the io buffer; report the number of polls (MODE 0: acquire load, 1: atomic RMW)
+#include "common.glsl"
+#include "moe_common.glsl"
+layout(local_size_x = 1) in;
+layout(constant_id = 0) const uint MODE = 0;
+void main() {
+    uint n = 0;
+    if (MODE == 0) { while (host_load(0) != 1u && n < (1u << 26)) n++; }
+    else           { while (atomicAdd(pr_u[0], 0u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, SEM_AR) != 1u && n < (1u << 26)) n++; }
+    host_store(1, n);
+}

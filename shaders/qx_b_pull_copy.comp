@@ -1,0 +1,19 @@
+#version 450
+// Qwen4 prefill, GPU-driven expert staging, step 2: stream the staged experts' records from pinned host memory into
+// their ring slots (16-byte loads spread over the whole grid: the PCIe link runs at its full rate).
+#include "common.glsl"
+#include "moe_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint src_tbl, ring_tbl, jobs_off, rec_u4; } pc;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer WU4R { uvec4 v[]; };
+void main() {
+    const uint njobs = act_u[pc.jobs_off + 256u];
+    const uint total = njobs * pc.rec_u4;
+    const uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < total; i += stride) {
+        const uint j = i / pc.rec_u4, o = i - j * pc.rec_u4;
+        const uint e = act_u[pc.jobs_off + j];
+        WU4R(pq[pc.ring_tbl + j]).v[o] = RU4(pq[pc.src_tbl + e]).v[o];
+    }
+}

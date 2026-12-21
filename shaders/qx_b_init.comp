@@ -1,0 +1,13 @@
+#version 450
+// Qwen4 prefill: token inputs. inp[tok] = [embedding 2048 | PLE row 2048] (f32, from the host) ->
+// R[tok][s] = embedding for the 4 streams; pleh[tok] = PLE row as f16 (input of the PLE projections). Grid (8, n).
+#include "common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint inp_off, r_off, pleh_off, pad; } pc;
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x, tok = gl_WorkGroupID.y;
+    const float e = act[pc.inp_off + tok * 4096u + i];
+    [[unroll]] for (uint s = 0; s < QHC; s++) act[pc.r_off + tok * 8192u + s * QE + i] = e;
+    act_h[pc.pleh_off + tok * QE + i] = float16_t(act[pc.inp_off + tok * 4096u + QE + i]);
+}

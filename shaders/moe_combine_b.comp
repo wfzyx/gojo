@@ -1,0 +1,19 @@
+#version 450
+// Batched MoE combine: out[tok] = sum_k w_k * Y[off[e_k] + row_k]. One workgroup per token.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint y_off, out_off, sel_off, cnt_off; } pc;
+void main() {
+    const uint tok = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    const uint so = pc.sel_off + tok * 12;
+    vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        const uint e = act_u[so + k];
+        const float w = act[so + 4 + k];
+        const uint r = act_u[pc.cnt_off + 64 + e] + act_u[so + 8 + k];
+        a0 += w * act4[(pc.y_off + r * 2048) / 4 + t];
+        a1 += w * act4[(pc.y_off + r * 2048) / 4 + 256 + t];
+    }
+    act4[(pc.out_off + tok * 2048) / 4 + t] = a0;
+    act4[(pc.out_off + tok * 2048) / 4 + 256 + t] = a1;
+}

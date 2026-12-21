@@ -1,0 +1,20 @@
+#version 450
+// Combine split attention partials for one query head and apply the sigmoid output gate.
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint part_off, S, qkv_off, out_off; uint fs, pad0, pad1, pad2; } pc;
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, fo = gl_WorkGroupID.z * pc.fs;
+    float M = -1e30;
+    for (uint s = 0; s < pc.S; s++) M = max(M, act[pc.part_off + fo + (h * pc.S + s) * 260u + 256u]);
+    float L = 0.0, O = 0.0;
+    for (uint s = 0; s < pc.S; s++) {
+        const uint b = pc.part_off + fo + (h * pc.S + s) * 260u;
+        const float c = exp(act[b + 256u] - M);
+        L += act[b + 257u] * c;
+        O += act[b + t] * c;
+    }
+    act[pc.out_off + fo + h * 256u + t] = O / L * sigmoid_f(act[pc.qkv_off + fo + h * 512u + 256u + t]);
+}

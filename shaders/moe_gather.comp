@@ -1,0 +1,23 @@
+#version 450
+// Batched MoE: segment offsets + gather. Expert e owns rows [off[e], off[e] + cnt[e]) of the gathered matrices,
+// with off = exclusive prefix sum of cnt rounded up to 16 (so a 16-row MMA fragment never straddles two experts).
+// One workgroup per token copies its normed f16 input row into the rows of its 4 selections; workgroup 0 also
+// publishes off[] at cnt_off + 64.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint x_off, xg_off, sel_off, cnt_off; } pc; // x_off, xg_off in halves
+shared uint off[64];
+void main() {
+    const uint tok = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    if (t == 0) {
+        uint o = 0;
+        for (uint e = 0; e < 64; e++) { off[e] = o; o += (act_u[pc.cnt_off + e] + 15u) & ~15u; }
+    }
+    barrier();
+    if (tok == 0 && t < 64) act_u[pc.cnt_off + 64 + t] = off[t];
+    const uint so = pc.sel_off + tok * 12;
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        const uint e = act_u[so + k], r = off[e] + act_u[so + 8 + k];
+        act_u4[pc.xg_off / 8 + r * 256 + t] = act_u4[pc.x_off / 8 + tok * 256 + t];
+    }
+}

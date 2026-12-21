@@ -1,0 +1,13 @@
+#version 450
+// Hyper-connection pre-mix, step 3: mixed[i] = mean over streams of xn[s][i] * sigmoid(gate[s][i]).
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint xn_off, gate_off, out_off, fs; } pc;
+void main() {
+    const uint i = gl_GlobalInvocationID.x, fo = gl_WorkGroupID.z * pc.fs;
+    float m = 0.0;
+    [[unroll]] for (uint s = 0; s < QHC; s++) m += act[pc.xn_off + fo + s * QE + i] * sigmoid_f(act[pc.gate_off + fo + s * QE + i]);
+    act[pc.out_off + fo + i] = m * 0.25;
+}

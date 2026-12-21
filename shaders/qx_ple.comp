@@ -1,0 +1,77 @@
+#version 450
+// Qwen4 PLE (n-gram hash embedding) block, one token; WG = hyper-connection stream s (4 WGs).
+//   key_s = rmsnorm(key[s]) * nk[s]; query_s = rmsnorm(R[s]) * nq[s]
+//   gate_s = sigmoid(sign(c) sqrt(max(|c|, 1e-6))), c = key_s . query_s / sqrt(2048)
+//   gated = value * gate_s; xc = rmsnorm(gated) * nc[s]
+//   conv: depthwise causal, kernel 4, dilation 3 (taps t-9, t-6, t-3, t) over the 8192 channels, history of 9
+//   R[s] += gated + silu(conv)
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint key_off, val_off, r_off, nk_off;
+    uint nq_off, nc_off, conv_w, hist_off;
+    float eps; uint fs, ntok, pend_off;
+} pc;
+shared float red[3][8];
+void sum3(inout float a, inout float b, inout float c) {
+    a = subgroupAdd(a); b = subgroupAdd(b); c = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0) { red[0][gl_SubgroupID] = a; red[1][gl_SubgroupID] = b; red[2][gl_SubgroupID] = c; }
+    barrier();
+    a = 0.0; b = 0.0; c = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) { a += red[0][i]; b += red[1][i]; c += red[2][i]; }
+    barrier();
+}
+// hist: the last 9 committed inputs x per element (taps at 0, 3, 6 and the current x); pend: this layer's x of the
+// previous step (8192 per token), committed first
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    float hs[8][9];
+    const uint nc = qx_ncommit();
+    [[unroll]] for (uint i = 0; i < 8; i++) {
+        const uint e = s * QE + t + 256u * i;
+        const uint hb = pc.hist_off + e * 9u;
+        [[unroll]] for (uint j = 0; j < 9; j++) hs[i][j] = act[hb + j];
+        for (uint p = 0; p < nc; p++) {
+            [[unroll]] for (uint j = 0; j < 8; j++) hs[i][j] = hs[i][j + 1];
+            hs[i][8] = act[pc.pend_off + p * 8192u + e];
+        }
+        if (nc > 0u) [[unroll]] for (uint j = 0; j < 9; j++) act[hb + j] = hs[i][j];
+    }
+    for (uint tok = 0; tok < pc.ntok; tok++) {
+        const uint fo = tok * pc.fs;
+        float k[8], r[8];
+        float sk = 0.0, sr = 0.0, d0 = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            const uint e = s * QE + t + 256u * i;
+            k[i] = act[pc.key_off + fo + e]; r[i] = act[pc.r_off + fo + e];
+            sk += k[i] * k[i]; sr += r[i] * r[i];
+        }
+        sum3(sk, sr, d0);
+        const float rk = inversesqrt(sk / float(QE) + pc.eps), rr = inversesqrt(sr / float(QE) + pc.eps);
+        float dt = 0.0, z1 = 0.0, z2 = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            const uint e = s * QE + t + 256u * i;
+            dt += (k[i] * rk * w_f32[pc.nk_off + e]) * (r[i] * rr * w_f32[pc.nq_off + e]);
+        }
+        sum3(dt, z1, z2);
+        const float c = dt / sqrt(float(QE));
+        const float gate = sigmoid_f(sign(c) * sqrt(max(abs(c), 1e-6)));
+        float g[8];
+        float sg = 0.0, z3 = 0.0, z4 = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; i++) { g[i] = act[pc.val_off + fo + t + 256u * i] * gate; sg += g[i] * g[i]; }
+        sum3(sg, z3, z4);
+        const float rg = inversesqrt(sg / float(QE) + pc.eps);
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            const uint e = s * QE + t + 256u * i;
+            const float x = g[i] * rg * w_f32[pc.nc_off + e];
+            const float y = float(w_f16[pc.conv_w + e * 4u]) * hs[i][0] + float(w_f16[pc.conv_w + e * 4u + 1u]) * hs[i][3]
+                          + float(w_f16[pc.conv_w + e * 4u + 2u]) * hs[i][6] + float(w_f16[pc.conv_w + e * 4u + 3u]) * x;
+            [[unroll]] for (uint j = 0; j < 8; j++) hs[i][j] = hs[i][j + 1];
+            hs[i][8] = x;
+            act[pc.pend_off + tok * 8192u + e] = x;
+            act[pc.r_off + fo + e] = r[i] + g[i] + silu(y);
+        }
+    }
+}

@@ -1,0 +1,39 @@
+#version 450
+// Qwen4 prefill: MoE routing from the router GEMM's logits (256 experts + the shared expert's gate at 256):
+// softmax top-8 renormalised; sel[tok] = ids[8], w[8], row within the expert's segment[8], shared gate (24).
+// One subgroup of 32 per token.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(push_constant) uniform PC { uint log_off, ld, sel_off, cnt_off; } pc;
+void main() {
+    const uint tok = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+    const uint lb = pc.log_off + tok * pc.ld;
+    float p[8];
+    float mx = -1e30;
+    [[unroll]] for (uint i = 0; i < 8; i++) { p[i] = act[lb + lane + 32u * i]; mx = max(mx, p[i]); }
+    mx = subgroupMax(mx);
+    [[unroll]] for (uint i = 0; i < 8; i++) p[i] = exp(p[i] - mx);
+    uint ids[8];
+    float ws[8];
+    float wsum = 0.0;
+    [[unroll]] for (uint k = 0; k < 8; k++) {
+        float best = -1.0;
+        uint bi = 0;
+        [[unroll]] for (uint i = 0; i < 8; i++) if (p[i] > best) { best = p[i]; bi = i; }
+        const float gm = subgroupMax(best);
+        const uint idx = subgroupMin(best == gm ? lane + 32u * bi : 1000u);
+        if (lane == (idx & 31u)) [[unroll]] for (uint i = 0; i < 8; i++) if (i == idx / 32u) p[i] = -1.0;
+        ids[k] = idx;
+        ws[k] = gm;
+        wsum += gm;
+    }
+    const uint so = pc.sel_off + tok * 28u;
+    if (lane < 8) {
+        uint id = ids[0]; float w = ws[0];
+        [[unroll]] for (uint k = 1; k < 8; k++) if (lane == k) { id = ids[k]; w = ws[k]; }
+        act_u[so + lane] = id;
+        act[so + 8u + lane] = w / wsum;
+        act_u[so + 16u + lane] = atomicAdd(act_u[pc.cnt_off + id], 1u);
+    }
+    if (lane == 0) act[so + 24u] = sigmoid_f(act[lb + 256u]);
+}

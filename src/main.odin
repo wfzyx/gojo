@@ -17,15 +17,19 @@ Args :: struct {
 	file:     string,
 	n_prompt: int,
 	n_gen:    int,
+	draft:    int, // qx-gen: MTP draft tokens per step (0: plain decode)
 	reps:     int,
 	n_ctx:    int,
 	ubatch:   int,
+	ubatch_set: bool,
 	chunks:   int,
 	tokens:   string,
 	device:   int,
 	decode_prefill: bool,
 	sidecar:  string,
 	chunk:    int,
+	cache_mib: int,
+	threads:  int,
 }
 
 usage :: proc() {
@@ -48,6 +52,8 @@ parse_args :: proc() -> (a: Args, ok: bool) {
 	a.ubatch = 1024 // prefill batch: +3% over 512 at 4k context, +46 MiB activations
 	a.chunks = -1
 	a.device = -1
+	a.cache_mib = -1
+	a.threads = 0 // MoE CPU workers: 0 = one per physical core
 	for i := 2; i < len(args); i += 1 {
 		k := args[i]
 		v := i + 1 < len(args) ? args[i + 1] : ""
@@ -56,15 +62,18 @@ parse_args :: proc() -> (a: Args, ok: bool) {
 		case "-f": a.file = v; i += 1
 		case "-p": a.n_prompt = atoi(v); i += 1
 		case "-n": a.n_gen = atoi(v); i += 1
+		case "--draft": a.draft = atoi(v); i += 1
 		case "-r": a.reps = atoi(v); i += 1
 		case "-c": a.n_ctx = atoi(v); i += 1
-		case "-ub": a.ubatch = atoi(v); i += 1
+		case "-ub": a.ubatch = atoi(v); a.ubatch_set = true; i += 1
 		case "--chunks": a.chunks = atoi(v); i += 1
 		case "--tokens": a.tokens = v; i += 1
 		case "--device": a.device = atoi(v); i += 1
 		case "--decode-prefill": a.decode_prefill = true
 		case "--sidecar": a.sidecar = v; i += 1
 		case "--chunk": a.chunk = atoi(v); i += 1
+		case "--cache-mib": a.cache_mib = atoi(v); i += 1
+		case "--threads": a.threads = atoi(v); i += 1
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
@@ -89,6 +98,38 @@ main :: proc() {
 	case "spectest": cmd_spectest(&ctx, a)
 	case "specgen": cmd_specgen(&ctx, a)
 	case "featdump": cmd_featdump(&ctx, a)
+	case "moe-gen": cmd_moe_gen(&ctx, a)
+	case "mbprobe":
+		// debug: can a running shader see host writes to the io buffer?
+		kind := os.get_env("GOJO_WC", context.temp_allocator) != "" ? Mem_Kind.Host_WC : (os.get_env("GOJO_BAR", context.temp_allocator) != "" ? Mem_Kind.Device_Host_Mb : Mem_Kind.Host_Mb)
+		io := buffer_create(&ctx, 4096, kind)
+		dummy := buffer_create(&ctx, 4096, .Device)
+		vk_bind_buffers(&ctx, {&dummy, &dummy, &dummy, &io, &io})
+		spv := #load("../build/shaders/mbprobe.spv")
+		spv2 := #load("../build/shaders/mbprobe2.spv")
+		for mode in 0 ..< 3 {
+			p := mode < 2 ? pipeline_create(&ctx, "mbprobe", spv, {u32(mode)}) : pipeline_create(&ctx, "mbprobe2", spv2)
+			words := ([^]u32)(io.mapped)
+			words[0], words[1] = 0, 0xFFFFFFFF
+			if os.get_env("GOJO_PRE", context.temp_allocator) != "" do words[0] = 1
+			cb := cmd_alloc(&ctx)
+			cmd_begin(&ctx, cb, true)
+			cmd_dispatch(cb, &ctx, p, 1, 1, 1, nil)
+			cmd_end(cb)
+			cbv := cb
+			si := vk.SubmitInfo{sType = .SUBMIT_INFO, commandBufferCount = 1, pCommandBuffers = &cbv}
+			vk.QueueSubmit(ctx.queue, 1, &si, ctx.fence)
+			time.sleep(50 * time.Millisecond)
+			intrinsics.atomic_store(&words[0], 1)
+			t0 := time.tick_now()
+			vk.WaitForFences(ctx.device, 1, &ctx.fence, true, 30_000_000_000)
+			vk.ResetFences(ctx.device, 1, &ctx.fence)
+			fmt.printfln("mode %d: polls %d, finished %.1f ms after the host write", mode, words[1], time.duration_milliseconds(time.tick_since(t0)))
+		}
+	case "moe-kld": cmd_moe_kld(&ctx, a)
+	case "qx-gen": cmd_qx_gen(&ctx, a)
+	case "qx-kld": cmd_qx_kld(&ctx, a)
+	case "pcieprobe": cmd_pcieprobe(&ctx)
 	case "ovh":
 		// dispatch-overhead experiment: the decode's weight-streaming phases, as separate dispatches vs one persistent kernel
 		m: Model

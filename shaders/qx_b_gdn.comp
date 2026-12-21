@@ -1,0 +1,52 @@
+#version 450
+// Qwen4 prefill: Gated DeltaNet recurrence over the ubatch's tokens in order (see qx_gdn.comp), the state kept in
+// registers. WG = value head (32), thread = value dim. Output gated-rmsnormed, f16 rows of 4096.
+#include "common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint qkvz_off, ba_off, cv_off, n;
+    uint dt_off, a_off, norm_off, state_off;
+    uint out_off, pad0, pad1; float eps;
+} pc;
+shared float qs[2][128], ks[2][128];
+shared float red[2][4][4];
+void main() {
+    const uint h = gl_WorkGroupID.x, j = gl_LocalInvocationID.x, hk = h % 16u;
+    const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    const float dtb = w_f32[pc.dt_off + h], am = w_f32[pc.a_off + h], nw = w_f32[pc.norm_off + j];
+    const uint sb = pc.state_off + h * 16384u + j;
+    float s[128];
+    [[unroll]] for (uint i = 0; i < 128; i++) s[i] = act[sb + i * 128u];
+    for (uint tok = 0; tok < pc.n; tok++) {
+        const uint b = tok & 1u;
+        const uint cv = pc.cv_off + tok * 8192u;
+        const float q = act[cv + hk * 128u + j];
+        const float k = act[cv + 2048u + hk * 128u + j];
+        const float v = act[cv + 4096u + h * 128u + j];
+        float sq = subgroupAdd(q * q), sk = subgroupAdd(k * k);
+        if (lane == 0) { red[b][0][warp] = sq; red[b][1][warp] = sk; }
+        barrier();
+        sq = 0.0; sk = 0.0;
+        for (uint i = 0; i < gl_NumSubgroups; i++) { sq += red[b][0][i]; sk += red[b][1][i]; }
+        qs[b][j] = q * inversesqrt(sq + pc.eps) * inversesqrt(128.0);
+        ks[b][j] = k * inversesqrt(sk + pc.eps);
+        const float beta = sigmoid_f(act[pc.ba_off + tok * 64u + h]);
+        const float xa = act[pc.ba_off + tok * 64u + 32u + h] + dtb;
+        const float decay = exp((xa > 20.0 ? xa : log(1.0 + exp(xa))) * am);
+        barrier();
+        float kv = 0.0;
+        [[unroll]] for (uint i = 0; i < 128; i++) { s[i] *= decay; kv += s[i] * ks[b][i]; }
+        const float delta = (v - kv) * beta;
+        float o = 0.0;
+        [[unroll]] for (uint i = 0; i < 128; i++) { s[i] += ks[b][i] * delta; o += s[i] * qs[b][i]; }
+        float so = subgroupAdd(o * o);
+        if (lane == 0) red[b][2][warp] = so;
+        barrier();
+        so = 0.0;
+        for (uint i = 0; i < gl_NumSubgroups; i++) so += red[b][2][i];
+        const float z = act[pc.qkvz_off + tok * 12288u + 8192u + h * 128u + j];
+        act_h[pc.out_off + tok * 4096u + h * 128u + j] = float16_t(o * inversesqrt(so / 128.0 + pc.eps) * nw * sigmoid_f(z));
+    }
+    [[unroll]] for (uint i = 0; i < 128; i++) act[sb + i * 128u] = s[i];
+}

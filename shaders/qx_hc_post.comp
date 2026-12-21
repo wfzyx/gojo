@@ -1,0 +1,12 @@
+#version 450
+// Hyper-connection combine: R[s][i] += 2 * sigmoid(inject[s]) * out[i].
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint r_off, out_off, inj_off, fs; } pc;
+void main() {
+    const uint i = gl_GlobalInvocationID.x, fo = gl_WorkGroupID.z * pc.fs;
+    const float y = act[pc.out_off + fo + i];
+    [[unroll]] for (uint s = 0; s < QHC; s++) act[pc.r_off + fo + s * QE + i] += 2.0 * sigmoid_f(act[pc.inj_off + fo + s]) * y;
+}

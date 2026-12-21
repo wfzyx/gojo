@@ -1,0 +1,69 @@
+#version 450
+// Batched causal attention, head dim 64, GQA 4:1. Workgroup = (block of 16 tokens, kv head): its 64 query rows
+// (row r = token * 4 + head in group) share every K/V tile staged in shared memory, so K/V are read once per 16
+// tokens instead of once per token. Thread t owns query row r = t / 4 and part c = t % 4: the scores of keys
+// c, c+4, .. of each 64-key tile, and output dims 16c .. 16c+15. Online softmax per row; the 4 threads of a row
+// are adjacent lanes and combine with subgroup xor shuffles.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint q_off, k_off, v_off, cap, out_off, ntok, pad1, pad2; } pc;
+shared float16_t ks[64][66];
+shared float16_t vs[64][64];
+shared float ps[64][65];
+void main() {
+    const uint tok0 = gl_WorkGroupID.x * 16, kh = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    const uint r = t >> 2, c = t & 3u;
+    const uint tl = r >> 2, g = r & 3u;
+    const uint tok = min(tok0 + tl, pc.ntok - 1);
+    const uint qh = kh * 4 + g;
+    const uint pos = p_pos + tok;
+    float q[64];
+    [[unroll]] for (uint e = 0; e < 64; e++) q[e] = float(act_h[pc.q_off + (tok * 32 + qh) * 64 + e]);
+    const uint kend = p_pos + min(tok0 + 16, pc.ntok);
+    float m = -1e30, l = 0.0;
+    float o[16];
+    [[unroll]] for (uint k = 0; k < 16; k++) o[k] = 0.0;
+    for (uint kb = 0; kb < kend; kb += 64) {
+        barrier();
+        [[unroll]] for (uint e = 0; e < 16; e++) {
+            const uint i = t + 256 * e, j = i >> 6, dd = i & 63u;
+            const uint slot = min(kb + j, kend - 1) % pc.cap;
+            ks[j][dd] = kv[pc.k_off + (slot * 8 + kh) * 64 + dd];
+            vs[j][dd] = kv[pc.v_off + (slot * 8 + kh) * 64 + dd];
+        }
+        barrier();
+        float s[16];
+        float mx = -1e30;
+        [[unroll]] for (uint i = 0; i < 16; i++) {
+            const uint j = c + 4 * i;
+            float acc = 0.0;
+            [[unroll]] for (uint e = 0; e < 64; e++) acc += q[e] * float(ks[j][e]);
+            s[i] = kb + j <= pos ? acc : -1e30;
+            mx = max(mx, s[i]);
+        }
+        mx = max(mx, subgroupShuffleXor(mx, 1u));
+        mx = max(mx, subgroupShuffleXor(mx, 2u));
+        const float mn = max(m, mx);
+        const float corr = exp(m - mn);
+        float ls = 0.0;
+        [[unroll]] for (uint i = 0; i < 16; i++) {
+            const float p = s[i] > -1e29 ? exp(s[i] - mn) : 0.0;
+            ps[r][c + 4 * i] = p;
+            ls += p;
+        }
+        ls += subgroupShuffleXor(ls, 1u);
+        ls += subgroupShuffleXor(ls, 2u);
+        l = l * corr + ls;
+        m = mn;
+        barrier();
+        [[unroll]] for (uint k = 0; k < 16; k++) o[k] *= corr;
+        for (uint j = 0; j < 64; j++) {
+            const float p = ps[r][j];
+            [[unroll]] for (uint k = 0; k < 16; k++) o[k] += p * float(vs[j][16 * c + k]);
+        }
+    }
+    if (tok0 + tl < pc.ntok) {
+        const float il = 1.0 / l;
+        [[unroll]] for (uint k = 0; k < 16; k++) act_h[pc.out_off + (tok * 32 + qh) * 64 + 16 * c + k] = float16_t(o[k] * il);
+    }
+}

@@ -1,0 +1,115 @@
+#version 450
+// Qwen4 full-attention layer, one token, head dim 256, 16 query heads / 2 KV heads (8 query heads per WG).
+// WG = (kv head h, key split s), 256 threads, subgroup size 32. Fuses q/k RMS norm, NEOX rope on dims 0..63,
+// the KV-cache write and an online softmax over the split's keys. Partials: o[256], max, sum (stride 260).
+// qkv layout: per query head [q 256 | gate 256] (8192), then k (512), then v (512).
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint qkv_off, qn_off, kn_off, k_off;
+    uint v_off, cap, part_off, S;
+    float base, eps, scale; uint phase; // 0: write this token's k, v only; 1: attend only; 2: both (one token)
+    uint fs, pad0, pad1, pad2;
+} pc;
+
+shared float qn[8][256];
+shared float kn[256], vn[256];
+shared float red[9][8];
+shared float wm[8][8], wl[8][8];
+shared float wo[8][256];
+
+float rope(float x, float xp, uint t, uint pos) {
+    if (t >= 64u) return x;
+    const uint i = t & 31u;
+    const float th = float(pos) * pow(pc.base, -2.0 * float(i) / 64.0);
+    const float c = cos(th), s = sin(th);
+    return t < 32u ? x * c - xp * s : xp * s + x * c;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, sp = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    const uint z = gl_WorkGroupID.z, fo = z * pc.fs;
+    const uint pos = p_pos + z;
+    const uint qkv_off = pc.qkv_off + fo;
+    float x[9];
+    [[unroll]] for (uint g = 0; g < 8; g++) x[g] = act[qkv_off + (h * 8u + g) * 512u + t];
+    x[8] = act[qkv_off + 8192u + h * 256u + t];
+    const float v = float(float16_t(act[qkv_off + 8704u + h * 256u + t]));
+    [[unroll]] for (uint g = 0; g < 9; g++) {
+        const float r = subgroupAdd(x[g] * x[g]);
+        if (lane == 0) red[g][warp] = r;
+    }
+    barrier();
+    [[unroll]] for (uint g = 0; g < 9; g++) {
+        float ss = 0.0;
+        for (uint i = 0; i < 8u; i++) ss += red[g][i];
+        x[g] *= inversesqrt(ss / 256.0 + pc.eps) * w_f32[(g < 8 ? pc.qn_off : pc.kn_off) + t];
+    }
+    [[unroll]] for (uint g = 0; g < 8; g++) qn[g][t] = x[g];
+    kn[t] = x[8];
+    barrier();
+    const uint pt = t < 64u ? t ^ 32u : t;
+    float qr[8];
+    [[unroll]] for (uint g = 0; g < 8; g++) qr[g] = rope(qn[g][t], qn[g][pt], t, pos) * pc.scale;
+    const float kr = float(float16_t(rope(kn[t], kn[pt], t, pos)));
+    barrier();
+    [[unroll]] for (uint g = 0; g < 8; g++) qn[g][t] = qr[g];
+    kn[t] = kr;
+    vn[t] = v;
+    if (sp == 0 && pc.phase != 1u) {
+        const uint slot = pos % pc.cap;
+        kv[pc.k_off + (slot * 2u + h) * 256u + t] = float16_t(kr);
+        kv[pc.v_off + (slot * 2u + h) * 256u + t] = float16_t(v);
+    }
+    barrier();
+    if (pc.phase == 0u) return;
+
+    const uint n = pos + 1u;
+    const uint chunk = (n + pc.S - 1u) / pc.S;
+    const uint kb = sp * chunk, ke = min(kb + chunk, n);
+    // lane owns dims 8*lane .. 8*lane+7
+    float q[8][8];
+    [[unroll]] for (uint g = 0; g < 8; g++) [[unroll]] for (uint e = 0; e < 8; e++) q[g][e] = qn[g][lane * 8u + e];
+    float m[8], l[8], o[8][8];
+    [[unroll]] for (uint g = 0; g < 8; g++) { m[g] = -1e30; l[g] = 0.0; [[unroll]] for (uint e = 0; e < 8; e++) o[g][e] = 0.0; }
+    for (uint j = kb + warp; j < ke; j += 8u) {
+        float kk[8], vv[8];
+        if (j == pos) {
+            [[unroll]] for (uint e = 0; e < 8; e++) { kk[e] = kn[lane * 8u + e]; vv[e] = vn[lane * 8u + e]; }
+        } else {
+            const uint slot = j % pc.cap;
+            const uint kb2 = (pc.k_off + (slot * 2u + h) * 256u + lane * 8u) / 4u;
+            const uint vb2 = (pc.v_off + (slot * 2u + h) * 256u + lane * 8u) / 4u;
+            const f16vec4 k0 = kv4[kb2], k1 = kv4[kb2 + 1u], v0 = kv4[vb2], v1 = kv4[vb2 + 1u];
+            kk = float[8](k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w);
+            vv = float[8](v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+        }
+        [[unroll]] for (uint g = 0; g < 8; g++) {
+            float d = 0.0;
+            [[unroll]] for (uint e = 0; e < 8; e++) d += q[g][e] * kk[e];
+            const float sc = subgroupAdd(d);
+            const float mn = max(m[g], sc);
+            const float c = exp(m[g] - mn), p = exp(sc - mn);
+            l[g] = l[g] * c + p;
+            [[unroll]] for (uint e = 0; e < 8; e++) o[g][e] = o[g][e] * c + p * vv[e];
+            m[g] = mn;
+        }
+    }
+    [[unroll]] for (uint g = 0; g < 8; g++) if (lane == 0) { wm[g][warp] = m[g]; wl[g][warp] = l[g]; }
+    // one head at a time through wo: thread t produces dim t
+    [[unroll]] for (uint g = 0; g < 8; g++) {
+        [[unroll]] for (uint e = 0; e < 8; e++) wo[warp][lane * 8u + e] = o[g][e];
+        barrier();
+        float M = -1e30;
+        for (uint w = 0; w < 8u; w++) M = max(M, wm[g][w]);
+        float L = 0.0, O = 0.0;
+        for (uint w = 0; w < 8u; w++) { const float c = exp(wm[g][w] - M); L += wl[g][w] * c; O += wo[w][t] * c; }
+        const uint b = pc.part_off + fo + ((h * 8u + g) * pc.S + sp) * 260u;
+        act[b + t] = O;
+        if (t == 0) { act[b + 256u] = M; act[b + 257u] = L; }
+        barrier();
+    }
+}

@@ -1,0 +1,28 @@
+#version 450
+// Batched LFM2 short conv, L = 3. bcx f32 [M, 6144] = [b | c | x] -> y f16 [M, 2048]; one thread per (token, channel).
+// The state holds b*x of the 2 tokens before this batch, per channel. MODE 1 (separate dispatch, after MODE 0):
+// roll the state forward to the last 2 tokens of the batch.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(push_constant) uniform PC { uint bcx_off, y_off, convw_off, state_off, ntok; } pc;
+float bx(int tt, uint ch) {
+    if (tt < 0) return act[pc.state_off + ch * 2 + uint(2 + tt)];
+    const uint o = pc.bcx_off + uint(tt) * 6144;
+    return act[o + ch] * act[o + 4096 + ch];
+}
+void main() {
+    const uint ch = gl_GlobalInvocationID.x & 2047u, t = gl_GlobalInvocationID.x >> 11;
+    if (MODE == 1) {
+        // dispatched over exactly 2048 threads; each touches only its own channel's state
+        const int n = int(pc.ntok);
+        const float a = bx(n - 2, ch), b = bx(n - 1, ch);
+        act[pc.state_off + ch * 2] = a;
+        act[pc.state_off + ch * 2 + 1] = b;
+        return;
+    }
+    if (t >= pc.ntok) return;
+    float conv = 0.0;
+    [[unroll]] for (int k = 0; k < 3; k++) conv += bx(int(t) - 2 + k, ch) * w_f32[pc.convw_off + ch * 3 + uint(k)];
+    act_h[pc.y_off + t * 2048 + ch] = float16_t(act[pc.bcx_off + t * 6144 + 2048 + ch] * conv);
+}

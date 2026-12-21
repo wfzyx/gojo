@@ -1,0 +1,31 @@
+#version 450
+// ffn_out = sum of the GPU experts' weighted partials (+ the CPU experts' weighted sum, waited for here: the
+// GPU only stalls on the CPU at this point, after its own share of the layer is done).
+#include "common.glsl"
+#include "moe_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint ypart_off, ystride, out_off, sel_off, NE, tbl_off, mb_resp, N; } pc;
+shared bool ok;
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint ncpu = floatBitsToUint(act[pc.sel_off + pc.NE + 8]);
+    float y = 0.0;
+    if (i < pc.N) {
+        [[unroll]] for (uint k = 0; k < 4; k++) {
+            const uint id = floatBitsToUint(act[pc.sel_off + pc.NE + k]);
+            if (pq[pc.tbl_off + id] != 0ul) y += act[pc.ypart_off + k * pc.ystride + i];
+        }
+    }
+    if (ncpu > 0) {
+        if (gl_LocalInvocationID.x == 0) {
+            // bounded spin on the host-written sequence number (~1 us per PCIe round trip)
+            uint n = 0;
+            while (host_load(pc.mb_resp + MB_SEQ) != p_aux && n < (1u << 24)) n++;
+            ok = n < (1u << 24);
+        }
+        barrier();
+        mb_fence();
+        if (i < pc.N) y += ok ? pr_f[pc.mb_resp + MB_VEC + i] : uintBitsToFloat(0x7fc00000u);
+    }
+    if (i < pc.N) act[pc.out_off + i] = y;
+}

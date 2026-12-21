@@ -1,0 +1,73 @@
+#version 450
+// Fused hyper-connection up-projection (K=256 -> N=8192, Q8_0) + stream mix:
+//   mixed[i] = 0.25 * sum_{s=0..3} xn[s * 2048 + i] * sigmoid(W_up[s * 2048 + i] . lo)
+// 8 lanes per element (1 Q8_0 block of 32 per lane), 4 elements per 32-lane subgroup, 16 per WG (128 WGs x 128 threads).
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint NT = 1;
+
+layout(push_constant) uniform PC {
+    uvec2 addr;
+    uint c_off;    // Q8_0 f16 scales offset (W.c)
+    uint lo_off;   // input lo[256] (frame 0)
+    uint xn_off;   // input xn[4*2048] (frame 0)
+    uint out_off;  // output mixed[2048] (frame 0)
+    uint fs;       // token frame stride (f32 units)
+    uint pad;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BH { float16_t v[]; };
+
+shared vec4 xs4[NT * 64u]; // NT tokens x 256 f32 (64 vec4 each)
+
+vec4 bytes4s(uint v) {
+    return vec4(bitfieldExtract(int(v), 0, 8), bitfieldExtract(int(v), 8, 8),
+                bitfieldExtract(int(v), 16, 8), bitfieldExtract(int(v), 24, 8));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < NT * 64u; i += 128u) {
+        const uint n = i >> 6u, e = i & 63u;
+        xs4[i] = act4[(pc.lo_off + n * pc.fs) / 4u + e];
+    }
+    barrier();
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint li = lane & 7u;        // 0..7: which 32-element Q8_0 block of K=256
+    const uint rs = lane >> 3u;       // 0..3: element within subgroup
+    const uint elem = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + rs;
+    const uint64_t base = packUint2x32(pc.addr);
+    BU4 q = BU4(base);
+    BH ds = BH(base + pc.c_off);
+
+    float mix_acc[NT];
+    [[unroll]] for (uint n = 0; n < NT; n++) mix_acc[n] = 0.0;
+
+    [[unroll]] for (uint s = 0; s < QHC; s++) {
+        const uint r = s * QE + elem;
+        const uint blk = r * 8u + li;
+        const uvec4 q0 = q.v[blk * 2u], q1 = q.v[blk * 2u + 1u];
+        const float d = float(ds.v[blk]);
+        float acc[NT];
+        [[unroll]] for (uint n = 0; n < NT; n++) acc[n] = 0.0;
+        [[unroll]] for (uint w = 0; w < 8u; w++) {
+            const vec4 wv = bytes4s(w < 4u ? q0[w] : q1[w - 4u]);
+            [[unroll]] for (uint n = 0; n < NT; n++) acc[n] += dot(wv, xs4[n * 64u + li * 8u + w]);
+        }
+        [[unroll]] for (uint n = 0; n < NT; n++) {
+            float v = d * acc[n];
+            v += subgroupShuffleXor(v, 4u);
+            v += subgroupShuffleXor(v, 2u);
+            v += subgroupShuffleXor(v, 1u);
+            if (li == 0u) mix_acc[n] += act[pc.xn_off + n * pc.fs + r] * sigmoid_f(v);
+        }
+    }
+
+    if (li == 0u) {
+        [[unroll]] for (uint n = 0; n < NT; n++) act[pc.out_off + n * pc.fs + elem] = mix_acc[n] * 0.25;
+    }
+}

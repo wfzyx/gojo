@@ -1,0 +1,106 @@
+#version 450
+// 4-stream split-K hyper-connection down/inject projection (K=8192 -> N=256..260, Q8_0):
+//   lo[r] = epi(0.25 * W_di[r] . xn), with silu on rows < 256.
+// WorkGroupID.y = stream s (0..3, 2048 floats each); each WG stages only 2048*NT floats in shared memory
+// (8.7 KB at T=1, 17.4 KB at T=2, 26 KB at T=3) instead of 34 KB, and launches 4x as many workgroups (260 WGs).
+// Partial sums and arrival counters live in scratch (act[pc.scr_off ..], using the unused gate buffer).
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint NT = 1;
+
+layout(push_constant) uniform PC {
+    uvec2 addr;
+    uint c_off;    // Q8_0 f16 scales offset (W.c)
+    uint N;        // 260 (block mixer) or 256 (head mixer)
+    uint xn_off;   // input xn[4*2048] (frame 0)
+    uint out_off;  // output lo[N] (frame 0)
+    uint scr_off;  // scratch (gate_off, >= 8192 floats in frame 0; part[n][s][N] + cnt[65])
+    uint fs;       // token frame stride (f32 units)
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BH { float16_t v[]; };
+
+// 32 chunks of 64 floats per stream, stride 17 vec4 to avoid 32-way bank conflicts
+shared vec4 xs4[NT * 32u * 17u];
+shared bool is_last;
+
+vec4 bytes4s(uint v) {
+    return vec4(bitfieldExtract(int(v), 0, 8), bitfieldExtract(int(v), 8, 8),
+                bitfieldExtract(int(v), 16, 8), bitfieldExtract(int(v), 24, 8));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint s = gl_WorkGroupID.y;
+    const uint tile = gl_WorkGroupID.x;
+    const uint nv = NT * 512u; // 512 vec4 = 2048 floats per stream
+    for (uint i = tid; i < nv; i += 128u) {
+        const uint n = i >> 9u, e = i & 511u;
+        xs4[(n * 32u + (e >> 4u)) * 17u + (e & 15u)] = act4[(pc.xn_off + n * pc.fs + s * QE) / 4u + e];
+    }
+    barrier();
+
+    // 4 subgroups of 32 lanes -> 4 rows per WG; each lane handles 1 chunk of 64 (2 Q8_0 blocks)
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = tile * 4u + gl_SubgroupID;
+    const uint r = min(row, pc.N - 1u);
+    const uint64_t base = packUint2x32(pc.addr);
+    BU4 q = BU4(base);
+    BH ds = BH(base + pc.c_off);
+
+    const uint blk = r * 256u + s * 64u + 2u * lane;
+    float acc[NT];
+    [[unroll]] for (uint n = 0; n < NT; n++) acc[n] = 0.0;
+    [[unroll]] for (uint h = 0; h < 2u; h++) {
+        const uvec4 q0 = q.v[(blk + h) * 2u], q1 = q.v[(blk + h) * 2u + 1u];
+        float t[NT];
+        [[unroll]] for (uint n = 0; n < NT; n++) t[n] = 0.0;
+        [[unroll]] for (uint w = 0; w < 8u; w++) {
+            const vec4 wv = bytes4s(w < 4u ? q0[w] : q1[w - 4u]);
+            [[unroll]] for (uint n = 0; n < NT; n++) t[n] += dot(wv, xs4[(n * 32u + lane) * 17u + h * 8u + w]);
+        }
+        const float d = float(ds.v[blk + h]);
+        [[unroll]] for (uint n = 0; n < NT; n++) acc[n] += d * t[n];
+    }
+    [[unroll]] for (uint n = 0; n < NT; n++) {
+        acc[n] += subgroupShuffleXor(acc[n], 16u);
+        acc[n] += subgroupShuffleXor(acc[n], 8u);
+        acc[n] += subgroupShuffleXor(acc[n], 4u);
+        acc[n] += subgroupShuffleXor(acc[n], 2u);
+        acc[n] += subgroupShuffleXor(acc[n], 1u);
+    }
+
+    // Store partial sums in coherent scratch (act_cu): [n][s][row], stride 260 per (n, s)
+    if (lane == 0u && row < pc.N) {
+        [[unroll]] for (uint n = 0; n < NT; n++) {
+            act_cu[pc.scr_off + (n * 4u + s) * 260u + row] = floatBitsToUint(acc[n]);
+        }
+    }
+    mb_fence();
+    barrier();
+    const uint cnt_off = pc.scr_off + 4u * 4u * 260u + tile;
+    if (tid == 0u) {
+        is_last = atomicAdd(act_cu[cnt_off], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, SEM_AR) == 3u;
+    }
+    barrier();
+    if (!is_last) return;
+    mb_fence();
+    if (tid == 0u) act_cu[cnt_off] = 0u;
+
+    if (lane == 0u && row < pc.N) {
+        [[unroll]] for (uint n = 0; n < NT; n++) {
+            const uint p0 = pc.scr_off + n * 4u * 260u + row;
+            float s0 = uintBitsToFloat(act_cu[p0]);
+            float s1 = uintBitsToFloat(act_cu[p0 + 260u]);
+            float s2 = uintBitsToFloat(act_cu[p0 + 520u]);
+            float s3 = uintBitsToFloat(act_cu[p0 + 780u]);
+            float sum = (s0 + s1) + (s2 + s3);
+            float y = 0.25 * sum;
+            if (row < 256u) y = silu(y);
+            act[pc.out_off + n * pc.fs + row] = y;
+        }
+    }
+}

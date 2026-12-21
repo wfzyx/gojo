@@ -45,6 +45,9 @@ VkCtx :: struct {
 	queue:          vk.Queue,
 	qfi:            u32,
 	cmd_pool:       vk.CommandPool,
+	xfer_queue:     vk.Queue,       // second queue for background copies (expert cache fills)
+	xfer_qfi:       u32,
+	xfer_pool:      vk.CommandPool,
 	mem_props:      vk.PhysicalDeviceMemoryProperties,
 	props:          vk.PhysicalDeviceProperties,
 	desc_layout:    vk.DescriptorSetLayout,
@@ -59,6 +62,7 @@ VkCtx :: struct {
 	coopmat_f16acc: bool,
 	coopmat2:       bool,
 	coopmat2_dv:    bool,
+	amd_coherent:   bool, // VK_AMD_device_coherent_memory enabled
 	coopmat_f32acc: bool,
 	device_name:    string,
 	allocated:      int, // bytes of device memory we allocated
@@ -70,6 +74,11 @@ check :: proc(r: vk.Result, loc := #caller_location) {
 }
 
 vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
+	// RADV: expose the SDMA engine as a transfer-only queue (expert staging copies: 28 GB/s on the tower's RX 7900 XT
+	// vs 7.5 GB/s through the async compute queue). Read by Mesa when the driver loads; opt out with GOJO_NO_SDMA=1.
+	if os.get_env("GOJO_NO_SDMA", context.temp_allocator) == "" && os.get_env("RADV_PERFTEST", context.temp_allocator) == "" && os.get_env("RADV_EXPERIMENTAL", context.temp_allocator) == "" {
+		_ = os.set_env("RADV_EXPERIMENTAL", "transfer_queue")
+	}
 	lib, ok := dynlib.load_library("libvulkan.so.1")
 	if !ok do panic("cannot load libvulkan.so.1")
 	ctx.lib = lib
@@ -123,6 +132,13 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 		for q, i in qf do if .COMPUTE in q.queueFlags {ctx.qfi = u32(i); break}
 	}
 
+	// background copy queue: a transfer-only family (NVIDIA copy engine), else async compute, else a second queue
+	ctx.xfer_qfi = max(u32)
+	for q, i in qf do if .TRANSFER in q.queueFlags && .COMPUTE not_in q.queueFlags && .GRAPHICS not_in q.queueFlags && .VIDEO_DECODE_KHR not_in q.queueFlags {ctx.xfer_qfi = u32(i); break}
+	if ctx.xfer_qfi == max(u32) do for q, i in qf do if .COMPUTE in q.queueFlags && .GRAPHICS not_in q.queueFlags {ctx.xfer_qfi = u32(i); break}
+	if ctx.xfer_qfi == max(u32) do ctx.xfer_qfi = ctx.qfi
+	xfer_same := ctx.xfer_qfi == ctx.qfi && qf[ctx.qfi].queueCount > 1
+
 	// extensions
 	ne: u32
 	vk.EnumerateDeviceExtensionProperties(ctx.phys, nil, &ne, nil)
@@ -147,6 +163,13 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 			append(&enabled, "VK_NV_cooperative_matrix_decode_vector")
 			ctx.coopmat2_dv = true
 		}
+	}
+
+	// AMD: memory the GPU accesses without caching it in L2, so host <-> GPU mailboxes see each other's writes
+	// while a dispatch is running (RADV's ordinary host-coherent types are cached in L2)
+	if has_ext(exts, "VK_AMD_device_coherent_memory") {
+		append(&enabled, "VK_AMD_device_coherent_memory")
+		ctx.amd_coherent = true
 	}
 
 	sub := vk.PhysicalDeviceSubgroupProperties{sType = .PHYSICAL_DEVICE_SUBGROUP_PROPERTIES}
@@ -176,30 +199,31 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 	if ctx.coopmat2_dv do cm2_feat.pNext = &dv_feat
 	f13 := vk.PhysicalDeviceVulkan13Features{sType = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, subgroupSizeControl = true, computeFullSubgroups = true, synchronization2 = true, maintenance4 = true}
 	if ctx.coopmat do f13.pNext = &cm_feat
-	f12 := vk.PhysicalDeviceVulkan12Features{sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, pNext = &f13, shaderFloat16 = true, shaderInt8 = true, storageBuffer8BitAccess = true, uniformAndStorageBuffer8BitAccess = true, vulkanMemoryModel = true, vulkanMemoryModelDeviceScope = true, hostQueryReset = true, bufferDeviceAddress = true}
+	f12 := vk.PhysicalDeviceVulkan12Features{sType = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, pNext = &f13, shaderFloat16 = true, shaderInt8 = true, storageBuffer8BitAccess = true, uniformAndStorageBuffer8BitAccess = true, vulkanMemoryModel = true, vulkanMemoryModelDeviceScope = true, hostQueryReset = true, bufferDeviceAddress = true, timelineSemaphore = true}
 	f11 := vk.PhysicalDeviceVulkan11Features{sType = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, pNext = &f12, storageBuffer16BitAccess = true, uniformAndStorageBuffer16BitAccess = true}
-	feats := vk.PhysicalDeviceFeatures2{sType = .PHYSICAL_DEVICE_FEATURES_2, pNext = &f11}
+	amd_coh := vk.PhysicalDeviceCoherentMemoryFeaturesAMD{sType = .PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD, pNext = &f11, deviceCoherentMemory = true}
+	feats := vk.PhysicalDeviceFeatures2{sType = .PHYSICAL_DEVICE_FEATURES_2, pNext = ctx.amd_coherent ? rawptr(&amd_coh) : rawptr(&f11)}
 	feats.features.shaderInt16 = true
 	feats.features.shaderInt64 = true
 
-	prio: f32 = 1
-	qci := vk.DeviceQueueCreateInfo {
-		sType            = .DEVICE_QUEUE_CREATE_INFO,
-		queueFamilyIndex = ctx.qfi,
-		queueCount       = 1,
-		pQueuePriorities = &prio,
+	prios := [2]f32{1, 0.5}
+	qcis := [2]vk.DeviceQueueCreateInfo {
+		{sType = .DEVICE_QUEUE_CREATE_INFO, queueFamilyIndex = ctx.qfi, queueCount = xfer_same ? 2 : 1, pQueuePriorities = &prios[0]},
+		{sType = .DEVICE_QUEUE_CREATE_INFO, queueFamilyIndex = ctx.xfer_qfi, queueCount = 1, pQueuePriorities = &prios[1]},
 	}
 	dci := vk.DeviceCreateInfo {
 		sType                   = .DEVICE_CREATE_INFO,
 		pNext                   = &feats,
-		queueCreateInfoCount    = 1,
-		pQueueCreateInfos       = &qci,
+		queueCreateInfoCount    = ctx.xfer_qfi != ctx.qfi ? 2 : 1,
+		pQueueCreateInfos       = &qcis[0],
 		enabledExtensionCount   = u32(len(enabled)),
 		ppEnabledExtensionNames = raw_data(enabled),
 	}
 	check(vk.CreateDevice(ctx.phys, &dci, nil, &ctx.device))
 	vk.load_proc_addresses_device(ctx.device)
 	vk.GetDeviceQueue(ctx.device, ctx.qfi, 0, &ctx.queue)
+	if ctx.xfer_qfi != ctx.qfi do vk.GetDeviceQueue(ctx.device, ctx.xfer_qfi, 0, &ctx.xfer_queue)
+	else do vk.GetDeviceQueue(ctx.device, ctx.qfi, xfer_same ? 1 : 0, &ctx.xfer_queue)
 
 	cpi := vk.CommandPoolCreateInfo {
 		sType            = .COMMAND_POOL_CREATE_INFO,
@@ -207,6 +231,8 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 		queueFamilyIndex = ctx.qfi,
 	}
 	check(vk.CreateCommandPool(ctx.device, &cpi, nil, &ctx.cmd_pool))
+	xpi := vk.CommandPoolCreateInfo{sType = .COMMAND_POOL_CREATE_INFO, flags = {.RESET_COMMAND_BUFFER}, queueFamilyIndex = ctx.xfer_qfi}
+	check(vk.CreateCommandPool(ctx.device, &xpi, nil, &ctx.xfer_pool))
 
 	fci := vk.FenceCreateInfo{sType = .FENCE_CREATE_INFO}
 	check(vk.CreateFence(ctx.device, &fci, nil, &ctx.fence))
@@ -256,7 +282,10 @@ find_mem :: proc(ctx: ^VkCtx, bits: u32, want: vk.MemoryPropertyFlags, avoid: vk
 	for i in 0 ..< ctx.mem_props.memoryTypeCount {
 		if bits & (1 << i) == 0 do continue
 		f := ctx.mem_props.memoryTypes[i].propertyFlags
-		if f & want == want && f & avoid == {} do return i, true
+		// device-coherent / uncached AMD types only when asked for (they bypass the GPU caches: slow)
+		av := avoid
+		if .DEVICE_COHERENT_AMD not_in want do av += {.DEVICE_COHERENT_AMD, .DEVICE_UNCACHED_AMD}
+		if f & want == want && f & av == {} do return i, true
 	}
 	return 0, false
 }
@@ -265,15 +294,23 @@ Mem_Kind :: enum {
 	Device,       // device local, not host visible
 	Host,         // host visible + coherent (cached if possible) for readback / upload
 	Device_Host,  // device local + host visible (ReBAR) if available, else Host
+	Host_WC,      // host visible + coherent, NOT cached (write-combined): GPU reads are never served stale
+	Host_Mb,        // host mailbox: Host, but uncached on the GPU side where the device offers it (AMD)
+	Device_Host_Mb, // device mailbox: Device_Host, but uncached on the GPU side where the device offers it (AMD)
 }
 
-buffer_create :: proc(ctx: ^VkCtx, size: int, kind: Mem_Kind) -> (b: Buffer) {
+buffer_create :: proc(ctx: ^VkCtx, size: int, kind: Mem_Kind, bda := false, shared := false) -> (b: Buffer) {
+	use_bda := bda || ctx.coopmat2
+	fams := [2]u32{ctx.qfi, ctx.xfer_qfi}
+	concurrent := shared && ctx.xfer_qfi != ctx.qfi
 	b.size = size
 	bci := vk.BufferCreateInfo {
 		sType       = .BUFFER_CREATE_INFO,
 		size        = vk.DeviceSize(max(size, 16)),
-		usage       = ctx.coopmat2 ? {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST, .SHADER_DEVICE_ADDRESS} : {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST},
-		sharingMode = .EXCLUSIVE,
+		usage       = use_bda ? {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST, .SHADER_DEVICE_ADDRESS} : {.STORAGE_BUFFER, .TRANSFER_SRC, .TRANSFER_DST},
+		sharingMode = concurrent ? .CONCURRENT : .EXCLUSIVE,
+		queueFamilyIndexCount = concurrent ? 2 : 0,
+		pQueueFamilyIndices = concurrent ? &fams[0] : nil,
 	}
 	check(vk.CreateBuffer(ctx.device, &bci, nil, &b.buf))
 	req: vk.MemoryRequirements
@@ -287,10 +324,25 @@ buffer_create :: proc(ctx: ^VkCtx, size: int, kind: Mem_Kind) -> (b: Buffer) {
 	case .Host:
 		idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED})
 		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT})
+	case .Host_WC:
+		idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT}, {.HOST_CACHED, .DEVICE_LOCAL})
+		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT}, {.DEVICE_LOCAL})
 	case .Device_Host:
 		idx, ok = find_mem(ctx, req.memoryTypeBits, {.DEVICE_LOCAL, .HOST_VISIBLE, .HOST_COHERENT})
 		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT})
+	case .Host_Mb:
+		if ctx.amd_coherent {
+			idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED, .DEVICE_COHERENT_AMD, .DEVICE_UNCACHED_AMD}, {.DEVICE_LOCAL})
+			if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT, .DEVICE_COHERENT_AMD, .DEVICE_UNCACHED_AMD}, {.DEVICE_LOCAL})
+		}
+		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT, .HOST_CACHED})
+		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT})
+	case .Device_Host_Mb:
+		if ctx.amd_coherent do idx, ok = find_mem(ctx, req.memoryTypeBits, {.DEVICE_LOCAL, .HOST_VISIBLE, .HOST_COHERENT, .DEVICE_COHERENT_AMD, .DEVICE_UNCACHED_AMD})
+		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.DEVICE_LOCAL, .HOST_VISIBLE, .HOST_COHERENT})
+		if !ok do idx, ok = find_mem(ctx, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT})
 	}
+	if ODIN_DEBUG || os.get_env("GOJO_MEMDBG", context.temp_allocator) != "" do fmt.eprintfln("buffer %d bytes kind %v -> type %d %v", size, kind, idx, ctx.mem_props.memoryTypes[idx].propertyFlags)
 	assert(ok, "no suitable memory type")
 	mai := vk.MemoryAllocateInfo {
 		sType           = .MEMORY_ALLOCATE_INFO,
@@ -298,7 +350,7 @@ buffer_create :: proc(ctx: ^VkCtx, size: int, kind: Mem_Kind) -> (b: Buffer) {
 		memoryTypeIndex = idx,
 	}
 	mafi := vk.MemoryAllocateFlagsInfo{sType = .MEMORY_ALLOCATE_FLAGS_INFO, flags = {.DEVICE_ADDRESS}}
-	if ctx.coopmat2 do mai.pNext = &mafi
+	if use_bda do mai.pNext = &mafi
 	check(vk.AllocateMemory(ctx.device, &mai, nil, &b.mem))
 	check(vk.BindBufferMemory(ctx.device, b.buf, b.mem, 0))
 	if .DEVICE_LOCAL in ctx.mem_props.memoryTypes[idx].propertyFlags do ctx.allocated += int(req.size)
@@ -308,6 +360,11 @@ buffer_create :: proc(ctx: ^VkCtx, size: int, kind: Mem_Kind) -> (b: Buffer) {
 		b.mapped = ([^]u8)(p)
 	}
 	return
+}
+
+buffer_address :: proc(ctx: ^VkCtx, b: Buffer) -> u64 {
+	info := vk.BufferDeviceAddressInfo{sType = .BUFFER_DEVICE_ADDRESS_INFO, buffer = b.buf}
+	return u64(vk.GetBufferDeviceAddress(ctx.device, &info))
 }
 
 buffer_destroy :: proc(ctx: ^VkCtx, b: ^Buffer) {

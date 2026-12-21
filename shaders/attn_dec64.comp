@@ -1,0 +1,116 @@
+#version 450
+// LFM2 single-token attention, head dim 64, GQA groups of 4 query heads per KV head, split over the key range.
+// Fuses: q/k RMS norm, NEOX rope, KV-cache write of the new token, online softmax.
+// Thread t (0..63) owns dimension t while preparing q/k; in the key loop lane l owns dims 2l, 2l+1.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+    uint qkv_off, qn_off, kn_off, k_off;
+    uint v_off, cap, part_off, S;
+    float base, eps, scale, pad0;
+} pc;
+
+shared float tmp[5][64];
+shared float qn[4][64];
+shared float kn[64];
+shared float vn[64];
+shared float red[5][2];
+shared float wm[4][2], wl[4][2];
+shared vec2 wo[4][2][32];
+
+float rope64(float x_self, float x_pair, uint t, uint pos) {
+    const uint i = t & 31u;
+    const float th = float(pos) * pow(pc.base, -2.0 * float(i) / 64.0);
+    const float c = cos(th), s = sin(th);
+    return t < 32u ? x_self * c - x_pair * s : x_pair * s + x_self * c;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x;      // kv head (0..7)
+    const uint s = gl_WorkGroupID.y;      // split
+    const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    const uint pos = p_pos;
+
+    for (uint g = 0; g < 4; g++) tmp[g][t] = act[pc.qkv_off + (h * 4 + g) * 64 + t];
+    tmp[4][t] = act[pc.qkv_off + 2048 + h * 64 + t];
+    vn[t] = float(float16_t(act[pc.qkv_off + 2560 + h * 64 + t]));
+    for (uint g = 0; g < 5; g++) {
+        const float v = subgroupAdd(tmp[g][t] * tmp[g][t]);
+        if (lane == 0) red[g][warp] = v;
+    }
+    barrier();
+    float nv[5];
+    for (uint g = 0; g < 5; g++) {
+        const float sc = inversesqrt((red[g][0] + red[g][1]) / 64.0 + pc.eps);
+        nv[g] = tmp[g][t] * sc * w_f32[(g < 4 ? pc.qn_off : pc.kn_off) + t];
+    }
+    barrier();
+    for (uint g = 0; g < 5; g++) tmp[g][t] = nv[g];
+    barrier();
+    const uint pt = t ^ 32u;
+    for (uint g = 0; g < 4; g++) qn[g][t] = rope64(tmp[g][t], tmp[g][pt], t, pos) * pc.scale;
+    const float kr = float(float16_t(rope64(tmp[4][t], tmp[4][pt], t, pos)));
+    kn[t] = kr;
+    if (s == 0) {
+        const uint slot = pos % pc.cap;
+        kv[pc.k_off + (slot * 8 + h) * 64 + t] = float16_t(kr);
+        kv[pc.v_off + (slot * 8 + h) * 64 + t] = float16_t(vn[t]);
+    }
+    barrier();
+
+    const uint n = pos + 1;
+    const uint chunk = (n + pc.S - 1) / pc.S;
+    const uint kb = s * chunk;
+    const uint ke = min(kb + chunk, n);
+
+    vec2 q[4];
+    for (uint g = 0; g < 4; g++) q[g] = vec2(qn[g][lane * 2], qn[g][lane * 2 + 1]);
+    float m[4], l[4];
+    vec2 o[4];
+    for (uint g = 0; g < 4; g++) { m[g] = -1e30; l[g] = 0.0; o[g] = vec2(0.0); }
+
+    for (uint j = kb + warp; j < ke; j += 2) {
+        vec2 kk, vv;
+        if (j == pos) {
+            kk = vec2(kn[lane * 2], kn[lane * 2 + 1]);
+            vv = vec2(vn[lane * 2], vn[lane * 2 + 1]);
+        } else {
+            const uint slot = j % pc.cap;
+            const uint kb2 = pc.k_off + (slot * 8 + h) * 64 + lane * 2;
+            const uint vb2 = pc.v_off + (slot * 8 + h) * 64 + lane * 2;
+            kk = vec2(float(kv[kb2]), float(kv[kb2 + 1]));
+            vv = vec2(float(kv[vb2]), float(kv[vb2 + 1]));
+        }
+        for (uint g = 0; g < 4; g++) {
+            const float sc = subgroupAdd(dot(q[g], kk));
+            const float mn = max(m[g], sc);
+            const float c = exp(m[g] - mn);
+            const float p = exp(sc - mn);
+            l[g] = l[g] * c + p;
+            o[g] = o[g] * c + p * vv;
+            m[g] = mn;
+        }
+    }
+    for (uint g = 0; g < 4; g++) {
+        if (lane == 0) { wm[g][warp] = m[g]; wl[g][warp] = l[g]; }
+        wo[g][warp][lane] = o[g];
+    }
+    barrier();
+    // 64 threads: thread t -> head g = t / 16, two lanes' worth of dims (ls = t % 16 -> lanes 2ls, 2ls+1)
+    {
+        const uint g = t >> 4, ls = t & 15u;
+        const float M = max(wm[g][0], wm[g][1]);
+        const float c0 = exp(wm[g][0] - M), c1 = exp(wm[g][1] - M);
+        const float L = wl[g][0] * c0 + wl[g][1] * c1;
+        const vec2 O0 = wo[g][0][ls * 2] * c0 + wo[g][1][ls * 2] * c1;
+        const vec2 O1 = wo[g][0][ls * 2 + 1] * c0 + wo[g][1][ls * 2 + 1] * c1;
+        const uint qh = h * 4 + g;
+        const uint base = pc.part_off + (qh * pc.S + s) * 68;
+        act[base + ls * 4 + 0] = O0.x;
+        act[base + ls * 4 + 1] = O0.y;
+        act[base + ls * 4 + 2] = O1.x;
+        act[base + ls * 4 + 3] = O1.y;
+        if (ls == 0) { act[base + 64] = M; act[base + 65] = L; }
+    }
+}

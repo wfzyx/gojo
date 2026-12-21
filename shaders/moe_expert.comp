@@ -1,0 +1,118 @@
+#version 450
+// Routed-expert matvec for one token (Q4_0, repacked: 16-byte qs blocks row-major, f16 scales after them).
+// Workgroup row y = slot k of the top-k selection; the expert's weights are found through the address table
+// (VRAM cache slot or pinned host memory). Experts whose address is 0 are left to the CPU: the WG exits.
+//   MODE 0: x = xn (K=2048)       -> h[k]    = silu(gate) * up    (gate rows [0,N), up rows [N,2N))
+//   MODE 1: x = h[k] (K=1536)     -> ypart[k] = w_k * (down x)
+// Same per-lane scheme as matvec_q4 (HALF): each lane owns 2 blocks of x, scaled into packed f16.
+#include "common.glsl"
+#include "moe_common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint PRO = 0;
+layout(constant_id = 1) const uint MODE = 0;
+layout(constant_id = 2) const uint KMAX = 2048;
+layout(constant_id = 3) const uint RPW = 1;
+
+layout(push_constant) uniform PC {
+    uint K, N, wbase, dbase;     // byte offsets inside the expert record: qs array, f16 scale array
+    uint in_off, in_kstride, out_off, out_kstride;
+    uint sel_off, NE, tbl_off, pad0;
+} pc;
+
+#include "prologue.glsl"
+
+const uint NDOT = MODE == 0 ? 2 : 1;
+
+float dotqh(uvec4 q, f16vec2 xh[32], uint o) {
+    f16vec2 acc = f16vec2(0.0);
+    const f16vec2 off = f16vec2(float16_t(1032.0));
+    [[unroll]] for (uint w = 0; w < 4; w++) {
+        const uint v = q[w];
+        acc = fma(unpackFloat2x16((v & 0x000F000Fu) | 0x64006400u) - off, xh[o + w * 4 + 0], acc);
+        acc = fma(unpackFloat2x16(((v >> 8) & 0x000F000Fu) | 0x64006400u) - off, xh[o + w * 4 + 1], acc);
+        acc = fma(unpackFloat2x16(((v >> 4) & 0x000F000Fu) | 0x64006400u) - off, xh[o + w * 4 + 2], acc);
+        acc = fma(unpackFloat2x16(((v >> 12) & 0x000F000Fu) | 0x64006400u) - off, xh[o + w * 4 + 3], acc);
+    }
+    return float(acc.x) + float(acc.y);
+}
+
+struct WT { uvec4 q0, q1; float d0, d1; };
+
+void load_tile(EQ wq, ED wd, uint row0, inout WT wt[RPW][NDOT], uint b0, uint b1, bool v1) {
+    const uint nb = pc.K / 32;
+    [[unroll]] for (uint r = 0; r < RPW; r++) {
+        [[unroll]] for (uint j = 0; j < NDOT; j++) {
+            const uint row = min(row0 + r, pc.N - 1) + j * pc.N;
+            wt[r][j].q0 = wq.q[row * nb + b0];
+            wt[r][j].d0 = float(wd.d[row * nb + b0]);
+            if (v1) {
+                wt[r][j].q1 = wq.q[row * nb + b1];
+                wt[r][j].d1 = float(wd.d[row * nb + b1]);
+            } else {
+                wt[r][j].q1 = uvec4(0x88888888u);
+                wt[r][j].d1 = 0.0;
+            }
+        }
+    }
+}
+
+void main() {
+    const uint k = gl_WorkGroupID.y;
+    const uint id = floatBitsToUint(act[pc.sel_off + pc.NE + k]);
+    const uint64_t addr = pq[pc.tbl_off + id];
+    if (addr == 0ul) return;
+    EQ wq = EQ(addr + pc.wbase);
+    ED wd = ED(addr + pc.dbase);
+
+    const uint lane = gl_SubgroupInvocationID, grp = gl_SubgroupID;
+    const uint nb = pc.K / 32;
+    const uint b0 = lane, b1 = lane + 32;
+    const bool v1 = b1 < nb;
+    const uint rows_per_wg = 8 * RPW;
+    const uint ntiles = (pc.N + rows_per_wg - 1) / rows_per_wg;
+    const uint nwg = gl_NumWorkGroups.x;
+    uint tile = gl_WorkGroupID.x;
+
+    WT wt[RPW][NDOT];
+    load_tile(wq, wd, (tile * 8 + grp) * RPW, wt, b0, b1, v1);
+
+    const uint in_off = pc.in_off + k * pc.in_kstride;
+    prologue(pc.K, in_off, 0, 0, 0, 0, 0.0);
+    f16vec2 xh[32];
+    float sb[2];
+    [[unroll]] for (uint blk = 0; blk < 2; blk++) {
+        const uint base = blk == 0 ? b0 : b1;
+        const bool ok = blk == 0 || v1;
+        vec4 f[8];
+        float mx = 0.0;
+        [[unroll]] for (uint j = 0; j < 8; j++) { f[j] = ok ? xs[base * 8 + j] : vec4(0.0); const vec4 a = abs(f[j]); mx = max(mx, max(max(a.x, a.y), max(a.z, a.w))); }
+        sb[blk] = mx > 0.0 ? mx : 1.0;
+        const float inv = 1.0 / sb[blk];
+        [[unroll]] for (uint w = 0; w < 4; w++) {
+            const vec4 lo = f[w] * inv, hi = f[4 + w] * inv;
+            xh[blk * 16 + w * 4 + 0] = f16vec2(lo.x, lo.z);
+            xh[blk * 16 + w * 4 + 1] = f16vec2(lo.y, lo.w);
+            xh[blk * 16 + w * 4 + 2] = f16vec2(hi.x, hi.z);
+            xh[blk * 16 + w * 4 + 3] = f16vec2(hi.y, hi.w);
+        }
+    }
+    const float wk = MODE == 1 ? act[pc.sel_off + pc.NE + 4 + k] : 1.0;
+    const uint out_off = pc.out_off + k * pc.out_kstride;
+
+    for (; tile < ntiles; tile += nwg) {
+        const uint row0 = (tile * 8 + grp) * RPW;
+        WT cur[RPW][NDOT];
+        [[unroll]] for (uint r = 0; r < RPW; r++) [[unroll]] for (uint j = 0; j < NDOT; j++) cur[r][j] = wt[r][j];
+        if (tile + nwg < ntiles) load_tile(wq, wd, ((tile + nwg) * 8 + grp) * RPW, wt, b0, b1, v1);
+        float acc[RPW][NDOT];
+        [[unroll]] for (uint r = 0; r < RPW; r++) [[unroll]] for (uint j = 0; j < NDOT; j++)
+            acc[r][j] = subgroupAdd(cur[r][j].d0 * sb[0] * dotqh(cur[r][j].q0, xh, 0) + cur[r][j].d1 * sb[1] * dotqh(cur[r][j].q1, xh, 16));
+        if (lane >= RPW) continue;
+        float s[NDOT];
+        [[unroll]] for (uint r = 0; r < RPW; r++) if (lane == r) [[unroll]] for (uint j = 0; j < NDOT; j++) s[j] = acc[r][j];
+        const uint row = row0 + lane;
+        if (row >= pc.N) continue;
+        if (MODE == 0) act[out_off + row] = silu(s[0]) * s[NDOT - 1];
+        else act[out_off + row] = wk * s[0];
+    }
+}

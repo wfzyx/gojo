@@ -1,0 +1,250 @@
+#version 450
+// Qwen4 batched GEMM on tensor cores (KHR cooperative matrix):  C[M, N] = A[M, K] (f16 rows) x W[N, K]^T
+// W is any Qwen4 weight format, addressed by 64-bit device address and dequantised to f16 while staging:
+//   TYPE 1 F16, 30 BF16 (row-major), 8 Q8_0 (repacked: 32-byte qs blocks, f16 scales apart),
+//   12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS (field arrays, cpu/qx_kern.h).
+// MODE 0: dense, W at pc.addr.  MODE 1: expert groups; workgroup z = expert e, its rows are the gathered rows
+//   [off[e], off[e] + cnt[e]) (cnt at cnt_off, off at cnt_off + 256), W at the prefill table entry pq[tbl + e].
+// EPI 0: f32 out = scale * acc (silu on 16-column fragments below n_silu).  EPI 1: same, stored f16.
+// EPI 2: SwiGLU pair -> f16: logical row r uses W rows r of field set 0 (gate) and r of field set 1 (up).
+// Per 32-wide K step the MMAs accumulate in f16 (ACC16) and are promoted into f32 accumulators.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+#include "moe_common.glsl"
+layout(local_size_x_id = 5) in;
+layout(constant_id = 0) const uint EPI = 0;
+layout(constant_id = 1) const uint ACC16 = 1;
+layout(constant_id = 2) const uint WARPS_M = 2;
+layout(constant_id = 3) const uint TYPE = 8;
+layout(constant_id = 4) const uint FM = 4;
+layout(constant_id = 5) const uint NT = 128;
+layout(constant_id = 6) const uint FN = 4;
+layout(constant_id = 7) const uint MODE = 0;
+
+layout(push_constant) uniform PC {
+    uvec2 addr; uint M, N;
+    uint K, a_off, lda, c_off;     // a_off in halves; c_off in output elements
+    uint ldc, cnt_off, tbl, n_silu;
+    uint a0, b0, c0, d0;           // field set 0 (byte offsets from the base address)
+    uint a1, b1, c1, d1;           // field set 1 (EPI 2 up rows)
+    float scale; uint pad0, pad1, pad2;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BU4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BU2 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BH { float16_t v[]; };
+
+const uint WARPS_N = NT / 32 / WARPS_M;
+const uint BM = 16 * FM * WARPS_M, BN = 16 * FN * WARPS_N, BK = 32, LDS4 = 5; // row stride 40 halves
+const uint A_PER_T = BM * 4 / NT;
+const uint B_PER_T = BN * 2 / NT;
+shared uvec4 As[2][BM * LDS4];
+shared uvec4 Bs[2][BN * LDS4];
+
+#define FA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define FC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define FH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+const int KV_IQ4_C[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+// IQ4_XS values from shared memory: a constant array indexed per lane by data is serialised on NVIDIA
+shared float KV_IQ4[TYPE == 23 ? 16 : 1];
+
+// raw weight data of one 16-element half row (row, k offset ko), converted to f16 in store_stage
+struct Raw { uvec4 w0, w1, w2; float d; };
+struct Stage { uvec4 a[A_PER_T > 0 ? A_PER_T : 1]; Raw w[B_PER_T]; };
+
+uint ubyte(uvec4 q, uint j) { return (q[j >> 2] >> (8u * (j & 3u))) & 0xFFu; }
+
+Raw load_raw(uint64_t base, uint fa, uint fb, uint fc, uint fd, uint row, uint ko) {
+    Raw r;
+    r.w0 = uvec4(0); r.w1 = uvec4(0); r.w2 = uvec4(0); r.d = 0.0;
+    if (TYPE == 1 || TYPE == 30) {
+        const uint i = (row * pc.K + ko) / 8u;
+        BU4 q = BU4(base + fa);
+        r.w0 = q.v[i]; r.w1 = q.v[i + 1u];
+    } else if (TYPE == 8) {
+        const uint blk = row * (pc.K / 32u) + ko / 32u;
+        r.w0 = BU4(base + fa).v[blk * 2u + ((ko & 31u) >> 4)];
+        r.d = float(BH(base + fc).v[blk]);
+    } else {
+        const uint blk = row * (pc.K / 256u) + ko / 256u;
+        const uint o = ko & 255u, g = o >> 6, w = o & 63u, l0 = (w & 31u) >> 4, hi = w >> 5;
+        if (TYPE == 12 || TYPE == 13) {
+            r.w0 = BU4(base + fa).v[blk * 8u + 2u * g + l0];
+            r.w1 = BU4(base + fc).v[blk];
+            if (TYPE == 13) r.w2 = BU4(base + fb).v[blk * 2u + l0];
+        } else if (TYPE == 14) {
+            const uint n = g >> 1;
+            r.w0 = BU4(base + fa).v[blk * 8u + 4u * n + 2u * hi + l0];
+            r.w2 = BU4(base + fb).v[blk * 4u + 2u * n + l0];
+            r.w1 = BU4(base + fc).v[blk];
+            r.d = float(BH(base + fd).v[blk]);
+        } else { // IQ4_XS
+            r.w0 = BU4(base + fa).v[blk * 8u + 2u * g + hi];
+            r.w1 = uvec4(BU2(base + fc).v[blk], 0u, 0u);
+        }
+    }
+    return r;
+}
+
+// 16 f16 values (two uvec4) of the half row starting at k offset ko
+void convert(in Raw r, uint ko, out uvec4 o0, out uvec4 o1) {
+    if (TYPE == 1) { o0 = r.w0; o1 = r.w1; return; }
+    float v[16];
+    if (TYPE == 30) {
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            const uint u = i < 4 ? r.w0[i] : r.w1[i - 4];
+            v[2 * i] = uintBitsToFloat(u << 16); v[2 * i + 1] = uintBitsToFloat(u & 0xFFFF0000u);
+        }
+    } else if (TYPE == 8) {
+        [[unroll]] for (uint i = 0; i < 16; i++) v[i] = float(bitfieldExtract(int(r.w0[i >> 2]), int(8u * (i & 3u)), 8)) * r.d;
+    } else {
+        const uint o = ko & 255u, g = o >> 6, w = o & 63u, l0 = (w & 31u) >> 4, hi = w >> 5;
+        if (TYPE == 12 || TYPE == 13) {
+            const vec2 dm = unpackHalf2x16(r.w1.x);
+            const uint j = 2u * g + hi;
+            #define SB(i) ((r.w1[1u + (i) / 4u] >> (8u * ((i) & 3u))) & 0xFFu)
+            uint s_, m_;
+            if (j < 4u) { s_ = SB(j) & 63u; m_ = SB(j + 4u) & 63u; }
+            else { s_ = (SB(j + 4u) & 0xFu) | ((SB(j - 4u) >> 6) << 4); m_ = (SB(j + 4u) >> 4) | ((SB(j) >> 6) << 4); }
+            #undef SB
+            const float sc = dm.x * float(s_), mn = dm.y * float(m_);
+            [[unroll]] for (uint i = 0; i < 16; i++) {
+                const uint b = ubyte(r.w0, i);
+                uint q = hi == 1u ? b >> 4 : b & 0xFu;
+                if (TYPE == 13) q |= ((ubyte(r.w2, i) >> j) & 1u) << 4;
+                v[i] = sc * float(q) - mn;
+            }
+        } else if (TYPE == 14) {
+            const uint n = g >> 1, part = g & 1u, sh = 4u * part;
+            const uint si = 8u * n + 4u * part + 2u * hi + l0;
+            const float sc = r.d * float(bitfieldExtract(int(r.w1[si >> 2]), int(8u * (si & 3u)), 8));
+            [[unroll]] for (uint i = 0; i < 16; i++) {
+                const uint q = ((ubyte(r.w0, i) >> sh) & 0xFu) | (((ubyte(r.w2, i) >> (sh + 2u * hi)) & 3u) << 4);
+                v[i] = sc * float(int(q) - 32);
+            }
+        } else { // IQ4_XS: sub-block k = 2g + hi, nibble l0
+            const float d = unpackHalf2x16(r.w1.x).x;
+            const uint shi = r.w1.x >> 16, k = 2u * g + hi;
+            const int ls = int(((r.w1.y >> (8u * (k / 2u) + 4u * (k % 2u))) & 0xFu) | (((shi >> (2u * k)) & 3u) << 4));
+            const float sc = d * float(ls - 32);
+            [[unroll]] for (uint i = 0; i < 16; i++) {
+                const uint b = ubyte(r.w0, i);
+                v[i] = sc * KV_IQ4[l0 == 1u ? b >> 4 : b & 0xFu];
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        o0[i] = packFloat2x16(f16vec2(v[2 * i], v[2 * i + 1]));
+        o1[i] = packFloat2x16(f16vec2(v[8 + 2 * i], v[8 + 2 * i + 1]));
+    }
+}
+
+void load_stage(inout Stage st, uint64_t base, uint m0, uint n0, uint k0) {
+    const uint t = gl_LocalInvocationID.x;
+    [[unroll]] for (uint e = 0; e < A_PER_T; e++) {
+        const uint i = t + NT * e;
+        st.a[e] = act_u4[(pc.a_off + (m0 + (i >> 2)) * pc.lda + k0) / 8 + (i & 3u)];
+    }
+    [[unroll]] for (uint e = 0; e < B_PER_T; e++) {
+        const uint u = t + NT * e, r = u >> 1, h = u & 1u;
+        if (EPI == 2) {
+            const uint g = r >> 5, up = (r >> 4) & 1u, c = r & 15u;
+            const uint row = min(n0 / 2 + g * 16 + c, pc.N - 1);
+            if (up == 0u) st.w[e] = load_raw(base, pc.a0, pc.b0, pc.c0, pc.d0, row, k0 + 16u * h);
+            else st.w[e] = load_raw(base, pc.a1, pc.b1, pc.c1, pc.d1, row, k0 + 16u * h);
+        } else {
+            st.w[e] = load_raw(base, pc.a0, pc.b0, pc.c0, pc.d0, min(n0 + r, pc.N - 1), k0 + 16u * h);
+        }
+    }
+}
+
+void store_stage(in Stage st, uint buf, uint k0) {
+    const uint t = gl_LocalInvocationID.x;
+    [[unroll]] for (uint e = 0; e < A_PER_T; e++) {
+        const uint i = t + NT * e;
+        As[buf][(i >> 2) * LDS4 + (i & 3u)] = st.a[e];
+    }
+    [[unroll]] for (uint e = 0; e < B_PER_T; e++) {
+        const uint u = t + NT * e, r = u >> 1, h = u & 1u;
+        uvec4 o0, o1;
+        convert(st.w[e], k0 + 16u * h, o0, o1);
+        Bs[buf][r * LDS4 + 2u * h] = o0;
+        Bs[buf][r * LDS4 + 2u * h + 1u] = o1;
+    }
+}
+
+void main() {
+    uint cnt = pc.M, seg = 0;
+    uint64_t base = packUint2x32(pc.addr);
+    const uint m0 = gl_WorkGroupID.y * BM;
+    if (MODE == 1) {
+        const uint e = gl_WorkGroupID.z;
+        cnt = act_u[pc.cnt_off + e];
+        if (m0 >= cnt) return;
+        seg = act_u[pc.cnt_off + 256u + e];
+        base = pq[pc.tbl + e];
+    }
+    if (TYPE == 23) {
+        if (gl_LocalInvocationID.x < 16u) KV_IQ4[gl_LocalInvocationID.x] = float(KV_IQ4_C[gl_LocalInvocationID.x]);
+        barrier();
+    }
+    const uint n0 = gl_WorkGroupID.x * BN;
+    const uint warp = gl_SubgroupID, wm = warp / WARPS_N, wn = warp % WARPS_N;
+    const uint g0 = seg + m0;
+    FC acc[FM][FN];
+    [[unroll]] for (uint i = 0; i < FM; i++) [[unroll]] for (uint j = 0; j < FN; j++) acc[i][j] = FC(0.0);
+    const uint nk = pc.K / BK;
+    Stage st;
+    load_stage(st, base, g0, n0, 0);
+    store_stage(st, 0, 0);
+    barrier();
+    for (uint kt = 0; kt < nk; kt++) {
+        const uint buf = kt & 1u;
+        if (kt + 1 < nk) load_stage(st, base, g0, n0, (kt + 1) * BK);
+        FA a[FM][2];
+        [[unroll]] for (uint i = 0; i < FM; i++) [[unroll]] for (uint kk = 0; kk < 2; kk++)
+            coopMatLoad(a[i][kk], As[buf], (wm * FM * 16 + i * 16) * LDS4 + kk * 2, LDS4, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint j = 0; j < FN; j++) {
+            FB b0, b1;
+            coopMatLoad(b0, Bs[buf], (wn * FN * 16 + j * 16) * LDS4, LDS4, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, Bs[buf], (wn * FN * 16 + j * 16) * LDS4 + 2, LDS4, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0; i < FM; i++) {
+                if (ACC16 == 1) {
+                    FH t = coopMatMulAdd(a[i][0], b0, FH(0.0));
+                    t = coopMatMulAdd(a[i][1], b1, t);
+                    acc[i][j] += FC(t);
+                } else {
+                    acc[i][j] = coopMatMulAdd(a[i][0], b0, acc[i][j]);
+                    acc[i][j] = coopMatMulAdd(a[i][1], b1, acc[i][j]);
+                }
+            }
+        }
+        if (kt + 1 < nk) store_stage(st, buf ^ 1u, (kt + 1) * BK);
+        barrier();
+    }
+    // epilogue: fragments starting past the rows (M, or the expert's rows: padding / the next expert's) are skipped
+    const uint lbase = m0 + wm * FM * 16;
+    if (EPI == 0 || EPI == 1) {
+        [[unroll]] for (uint i = 0; i < FM; i++) [[unroll]] for (uint j = 0; j < FN; j++) {
+            const uint col = n0 + wn * FN * 16 + j * 16;
+            if (col >= pc.N || lbase + i * 16 >= cnt) continue;
+            FC c = acc[i][j] * pc.scale;
+            if (col < pc.n_silu) for (uint q = 0; q < c.length(); q++) c[q] = silu(c[q]);
+            const uint o = pc.c_off + (seg + lbase + i * 16) * pc.ldc + col;
+            if (EPI == 0) coopMatStore(c, act, o, pc.ldc, gl_CooperativeMatrixLayoutRowMajor);
+            else { FH hh = FH(c); coopMatStore(hh, act_h, o, pc.ldc, gl_CooperativeMatrixLayoutRowMajor); }
+        }
+    } else {
+        [[unroll]] for (uint i = 0; i < FM; i++) [[unroll]] for (uint p = 0; p < FN / 2; p++) {
+            if (lbase + i * 16 >= cnt) continue;
+            FC g = acc[i][2 * p];
+            for (uint q = 0; q < g.length(); q++) g[q] = silu(g[q]) * acc[i][2 * p + 1][q];
+            FH hh = FH(g);
+            const uint col = (n0 + wn * FN * 16) / 2 + p * 16;
+            coopMatStore(hh, act_h, pc.c_off + (seg + lbase + i * 16) * pc.ldc + col, pc.ldc, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

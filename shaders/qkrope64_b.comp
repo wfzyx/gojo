@@ -1,0 +1,36 @@
+#version 450
+// Batched LFM2 q/k RMS norm + NEOX rope (head dim 64) + KV-cache write. Workgroup (token, head):
+// heads 0..31 = q (stored f16, pre-scaled, into q_out [M, 32, 64]), 32..39 = k, 40..47 = v.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+    uint qkv_off, qn_off, kn_off, k_off;
+    uint v_off, cap, q_out, pad;
+    float base, eps, scale, pad2;
+} pc;
+shared float v_sh[64];
+shared float red[2];
+void main() {
+    const uint tok = gl_WorkGroupID.x, hd = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    const uint pos = p_pos + tok, slot = pos % pc.cap;
+    const uint row = pc.qkv_off + tok * 3072;
+    if (hd >= 40) {
+        kv[pc.v_off + (slot * 8 + hd - 40) * 64 + t] = float16_t(act[row + 2560 + (hd - 40) * 64 + t]);
+        return;
+    }
+    const bool isq = hd < 32;
+    const float x = act[row + (isq ? hd * 64 : 2048 + (hd - 32) * 64) + t];
+    float ss = subgroupAdd(x * x);
+    if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
+    barrier();
+    ss = gl_NumSubgroups == 1 ? red[0] : red[0] + red[1];
+    const float n = x * inversesqrt(ss / 64.0 + pc.eps) * w_f32[(isq ? pc.qn_off : pc.kn_off) + t];
+    v_sh[t] = n;
+    barrier();
+    const uint i = t & 31u;
+    const float th = float(pos) * pow(pc.base, -2.0 * float(i) / 64.0);
+    const float c = cos(th), s = sin(th), pr = v_sh[t ^ 32u];
+    const float r = t < 32u ? n * c - pr * s : pr * s + n * c;
+    if (isq) act_h[pc.q_out + (tok * 32 + hd) * 64 + t] = float16_t(r * pc.scale);
+    else kv[pc.k_off + (slot * 8 + hd - 32) * 64 + t] = float16_t(r);
+}

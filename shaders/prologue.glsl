@@ -3,6 +3,8 @@
 //  PRO 1: x = rmsnorm(act[in]) * w_pre
 //  PRO 2: r = act[in] + rmsnorm(act[delta]) * w_post   (residual update, WG0 stores r)
 //         x = rmsnorm(r) * w_pre
+//  PRO 3: r = act[in] + act[delta]                     (plain residual add, WG0 stores r)
+//         x = rmsnorm(r) * w_pre
 // Push-constant words used: K, in_off, delta_off, postw_off, prew_off, res_out_off, eps
 shared vec4 xs[KMAX / 4];
 shared float red_sh[32];
@@ -34,6 +36,13 @@ void prologue(uint K, uint in_off, uint delta_off, uint postw_off, uint prew_off
         const float scd = inversesqrt(sd / float(K) + eps);
         for (uint i = tid; i < K4; i += NT) {
             vec4 r = act4[in_off / 4 + i] + (act4[delta_off / 4 + i] * scd) * w_f4[postw_off / 4 + i];
+            xs[i] = r;
+            ss += dot(r, r);
+            if (gl_WorkGroupID.x == 0 && gl_WorkGroupID.y == 0) act4[res_out_off / 4 + i] = r;
+        }
+    } else if (PRO == 3) {
+        for (uint i = tid; i < K4; i += NT) {
+            vec4 r = act4[in_off / 4 + i] + act4[delta_off / 4 + i];
             xs[i] = r;
             ss += dot(r, r);
             if (gl_WorkGroupID.x == 0 && gl_WorkGroupID.y == 0) act4[res_out_off / 4 + i] = r;

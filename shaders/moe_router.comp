@@ -1,0 +1,92 @@
+#version 450
+// MoE router for one token: residual update + RMS norm (prologue), f32 router logits, and in the last workgroup
+// to finish: sigmoid scores, biased top-k selection, normalised weights, and the GPU->CPU mailbox post.
+#include "common.glsl"
+#include "moe_common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint PRO = 3;
+layout(constant_id = 1) const uint EPI = 0;
+layout(constant_id = 2) const uint KMAX = 2048;
+
+layout(push_constant) uniform PC {
+    uint K, NE, w_off, bias_off;           // router weight f32 [NE][K], selection bias f32 [NE]
+    uint in_off, delta_off, postw_off, prew_off;
+    uint res_out_off, sel_off, xn_off, mb_req; // sel: [0,NE) logits, NE+0..3 ids, NE+4..7 weights, NE+8 ncpu, NE+9 counter
+    uint tbl_off, pad0, pad1; float eps;       // tbl_off: u64 index of this layer's address table
+} pc;
+
+#include "prologue.glsl"
+
+shared bool is_last;
+shared uint s_ids[4];
+shared float s_w[4];
+shared uint s_ncpu;
+
+void main() {
+    prologue(pc.K, pc.in_off, pc.delta_off, pc.postw_off, pc.prew_off, pc.res_out_off, pc.eps);
+    const uint t = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    const uint K4 = pc.K / 4;
+    if (gl_WorkGroupID.x == 0) for (uint i = t; i < K4; i += 256) act4[pc.xn_off / 4 + i] = xs[i];
+
+    // one logit per subgroup
+    const uint row = gl_WorkGroupID.x * gl_NumSubgroups + warp;
+    if (row < pc.NE) {
+        float s = 0.0;
+        for (uint i = lane; i < K4; i += gl_SubgroupSize) s += dot(w_f4[(pc.w_off + row * pc.K) / 4 + i], xs[i]);
+        s = subgroupAdd(s);
+        if (lane == 0) act_cf[pc.sel_off + row] = s;
+    }
+    mb_fence();
+    barrier();
+    if (t == 0) is_last = atomicAdd(act_cu[pc.sel_off + pc.NE + 9], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, SEM_AR) == gl_NumWorkGroups.x - 1;
+    barrier();
+    if (!is_last) return;
+    mb_fence();
+
+    if (warp == 0) {
+        // NE <= 64: lane l holds experts l and l + 32
+        const float NEG = -1e30;
+        const float l0 = lane < pc.NE ? act_cf[pc.sel_off + lane] : 0.0;
+        const float l1 = lane + 32 < pc.NE ? act_cf[pc.sel_off + lane + 32] : 0.0;
+        const float p0 = sigmoid_f(l0), p1 = sigmoid_f(l1);
+        float s0 = lane < pc.NE ? p0 + w_f32[pc.bias_off + lane] : NEG;
+        float s1 = lane + 32 < pc.NE ? p1 + w_f32[pc.bias_off + lane + 32] : NEG;
+        uint ids[4];
+        float ws[4];
+        float wsum = 0.0;
+        [[unroll]] for (uint k = 0; k < 4; k++) {
+            const float mx = subgroupMax(max(s0, s1));
+            const uint cand = s0 == mx ? lane : (s1 == mx ? lane + 32 : 1000u);
+            const uint idx = subgroupMin(cand);
+            const float src = idx < 32 ? p0 : p1;
+            const float p = subgroupShuffle(src, idx & 31u);
+            if (lane == (idx & 31u)) { if (idx < 32) s0 = NEG; else s1 = NEG; }
+            ids[k] = idx;
+            ws[k] = p;
+            wsum += p;
+        }
+        wsum = max(wsum, 6.103515625e-5);
+        if (lane == 0) {
+            uint ncpu = 0;
+            [[unroll]] for (uint k = 0; k < 4; k++) {
+                s_ids[k] = ids[k];
+                s_w[k] = ws[k] / wsum;
+                act[pc.sel_off + pc.NE + k] = uintBitsToFloat(ids[k]);
+                act[pc.sel_off + pc.NE + 4 + k] = ws[k] / wsum;
+                if (pq[pc.tbl_off + ids[k]] == 0ul) ncpu++;
+            }
+            act[pc.sel_off + pc.NE + 8] = uintBitsToFloat(ncpu);
+            act_cu[pc.sel_off + pc.NE + 9] = 0u; // reset the arrival counter for the next step
+            s_ncpu = ncpu;
+        }
+    }
+    barrier();
+    // post the request to the host: payload first, sequence number last
+    const uint mb = pc.mb_req;
+    if (s_ncpu > 0) for (uint i = t; i < pc.K; i += 256) io_cf[mb + MB_VEC + i] = xs[i / 4][i % 4];
+    if (t < 4) { io_u[mb + MB_IDS + t] = s_ids[t]; io_cf[mb + MB_W + t] = s_w[t]; } // always: the host keeps routing statistics
+    if (t == 0) io_u[mb + MB_NCPU] = s_ncpu;
+    mb_fence();
+    barrier();
+    if (t == 0) host_store(mb + MB_SEQ, p_aux);
+}

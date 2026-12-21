@@ -1,0 +1,28 @@
+#version 450
+// Qwen4 prefill: expert segments + gather. Expert e owns gathered rows [off[e], off[e] + cnt[e]), off = exclusive
+// prefix sum of cnt rounded up to 16 (an MMA fragment never straddles two experts). WG = token: copies its f16
+// input row (2048) into the rows of its 8 selections; WG 0 publishes off[] at cnt_off + 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint x_off, xg_off, sel_off, cnt_off; } pc; // x_off, xg_off in halves
+shared uint off[256];
+void main() {
+    const uint tok = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    // inclusive scan of the rounded counts over 256 threads (subgroup scan + per-subgroup totals)
+    const uint c = (act_u[pc.cnt_off + t] + 15u) & ~15u;
+    const uint inc = subgroupInclusiveAdd(c);
+    off[t] = inc;
+    barrier();
+    uint base = 0;
+    const uint sgsz = gl_SubgroupSize;
+    for (uint w = 0; w < gl_SubgroupID; w++) base += off[w * sgsz + sgsz - 1u];
+    barrier();
+    off[t] = base + inc - c;
+    barrier();
+    if (tok == 0) act_u[pc.cnt_off + 256u + t] = off[t];
+    const uint so = pc.sel_off + tok * 28u;
+    [[unroll]] for (uint k = 0; k < 8; k++) {
+        const uint e = act_u[so + k], r = off[e] + act_u[so + 16u + k];
+        act_u4[pc.xg_off / 8u + r * 256u + t] = act_u4[pc.x_off / 8u + tok * 256u + t];
+    }
+}

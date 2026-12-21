@@ -2,6 +2,7 @@
 // Batched residual update + RMSNorm, one workgroup per token row (n_embd = 2048).
 //  MODE 1: x = rmsnorm(r) * w_pre                       -> f16
 //  MODE 2: r' = r + rmsnorm(d) * w_post (stored), x = rmsnorm(r') * w_pre -> f16
+//  MODE 3: r' = r + d (stored), x = rmsnorm(r') * w_pre -> f16
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint MODE = 2;
@@ -25,6 +26,12 @@ void main() {
         const float sd = inversesqrt(wsum(dot(d0, d0) + dot(d1, d1)) / 2048.0 + pc.eps);
         r0 += (d0 * sd) * w_f4[pc.postw_off / 4 + t];
         r1 += (d1 * sd) * w_f4[pc.postw_off / 4 + 256 + t];
+        act4[pc.res_out_off / 4 + o4 + t] = r0;
+        act4[pc.res_out_off / 4 + o4 + 256 + t] = r1;
+    }
+    if (MODE == 3) {
+        r0 += act4[pc.delta_off / 4 + o4 + t];
+        r1 += act4[pc.delta_off / 4 + o4 + 256 + t];
         act4[pc.res_out_off / 4 + o4 + t] = r0;
         act4[pc.res_out_off / 4 + o4 + 256 + t] = r1;
     }

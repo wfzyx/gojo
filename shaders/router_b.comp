@@ -1,0 +1,61 @@
+#version 450
+// Batched MoE router, one workgroup per token: RMS norm of the residual row (f32), f32 router logits, sigmoid
+// scores, biased top-4, normalised weights (as moe_router.comp). Each selection takes the next row of its
+// expert's segment: sel[tok*12 + 0..3] ids, 4..7 weights, 8..11 row within the expert's segment; cnt[e] += 1.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint K, NE, w_off, bias_off, res_off, prew_off, sel_off, cnt_off; float eps; } pc;
+shared vec4 xs[512];
+shared float red[8];
+shared float logit[64];
+void main() {
+    const uint tok = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    const uint o4 = (pc.res_off + tok * 2048) / 4;
+    const vec4 r0 = act4[o4 + t], r1 = act4[o4 + 256 + t];
+    float ss = subgroupAdd(dot(r0, r0) + dot(r1, r1));
+    if (lane == 0) red[warp] = ss;
+    barrier();
+    ss = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) ss += red[i];
+    const float sc = inversesqrt(ss / 2048.0 + pc.eps);
+    xs[t] = r0 * sc * w_f4[pc.prew_off / 4 + t];
+    xs[256 + t] = r1 * sc * w_f4[pc.prew_off / 4 + 256 + t];
+    barrier();
+    for (uint e = warp; e < pc.NE; e += gl_NumSubgroups) {
+        float s = 0.0;
+        for (uint i = lane; i < 512; i += gl_SubgroupSize) s += dot(w_f4[(pc.w_off + e * pc.K) / 4 + i], xs[i]);
+        s = subgroupAdd(s);
+        if (lane == 0) logit[e] = s;
+    }
+    barrier();
+    if (warp != 0) return;
+    const float NEG = -1e30;
+    const float l0 = lane < pc.NE ? logit[lane] : 0.0;
+    const float l1 = lane + 32 < pc.NE ? logit[lane + 32] : 0.0;
+    const float p0 = sigmoid_f(l0), p1 = sigmoid_f(l1);
+    float s0 = lane < pc.NE ? p0 + w_f32[pc.bias_off + lane] : NEG;
+    float s1 = lane + 32 < pc.NE ? p1 + w_f32[pc.bias_off + lane + 32] : NEG;
+    uint ids[4];
+    float ws[4];
+    float wsum = 0.0;
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        const float mx = subgroupMax(max(s0, s1));
+        const uint cand = s0 == mx ? lane : (s1 == mx ? lane + 32 : 1000u);
+        const uint idx = subgroupMin(cand);
+        const float src = idx < 32 ? p0 : p1;
+        const float p = subgroupShuffle(src, idx & 31u);
+        if (lane == (idx & 31u)) { if (idx < 32) s0 = NEG; else s1 = NEG; }
+        ids[k] = idx;
+        ws[k] = p;
+        wsum += p;
+    }
+    wsum = max(wsum, 6.103515625e-5);
+    if (lane < 4) {
+        uint id = ids[0]; float w = ws[0];
+        [[unroll]] for (uint k = 1; k < 4; k++) if (lane == k) { id = ids[k]; w = ws[k]; }
+        const uint so = pc.sel_off + tok * 12;
+        act[so + lane] = uintBitsToFloat(id);
+        act[so + 4 + lane] = w / wsum;
+        act[so + 8 + lane] = uintBitsToFloat(atomicAdd(act_u[pc.cnt_off + id], 1u));
+    }
+}

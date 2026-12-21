@@ -1,0 +1,18 @@
+#version 450
+// Combine split-K attention partials (head dim 64, stride 68) for one query head; no output gate.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC { uint part_off, S, out_off, pad0; } pc;
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    float M = -1e30;
+    for (uint s = 0; s < pc.S; s++) M = max(M, act[pc.part_off + (h * pc.S + s) * 68 + 64]);
+    float L = 0.0, O = 0.0;
+    for (uint s = 0; s < pc.S; s++) {
+        const uint b = pc.part_off + (h * pc.S + s) * 68;
+        const float c = exp(act[b + 64] - M);
+        L += act[b + 65] * c;
+        O += act[b + t] * c;
+    }
+    act[pc.out_off + h * 64 + t] = O / L;
+}

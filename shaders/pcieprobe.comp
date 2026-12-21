@@ -1,0 +1,15 @@
+#version 450
+// debug: GPU read bandwidth from a buffer device address (pinned host memory or VRAM)
+#include "common.glsl"
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RB { uvec4 v[]; };
+layout(push_constant) uniform PC { uvec2 addr; uint n4, out_off; } pc;
+void main() {
+    RB b = RB(pc.addr);
+    uvec4 acc = uvec4(0);
+    const uint stride = gl_NumWorkGroups.x * 256;
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n4; i += stride) acc ^= b.v[i];
+    if (acc.x == 0x12345678u) act[pc.out_off] = float(acc.y);
+}

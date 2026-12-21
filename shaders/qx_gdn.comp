@@ -1,0 +1,86 @@
+#version 450
+// Qwen4 Gated DeltaNet, ntok tokens (spec decode: first the previous step's accepted tokens are applied to the stored
+// state from their saved k, v, beta, decay inputs, then this step's tokens run on a register copy). WG = value head h (32), thread j = value dim (128).
+//   input: conv output of the qkv projection (qx_gdn_conv)
+//   q, k: l2-normalised (key head h % 16), q scaled by 1/sqrt(128)
+//   state S[h][i][j] (i key dim, j value dim; j contiguous): S = exp(g) S; delta = (v - S^T k) beta; S += k delta^T
+//   out_j = (S^T q)_j, then rmsnorm over j * ssm_norm * sigmoid(z)
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qx_common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint qkvz_off, ba_off, cv_off, fs;
+    uint dt_off, a_off, norm_off, state_off;
+    uint out_off, ntok, pend_off; float eps;
+} pc;
+// pend (per layer, per token, 8256 floats): k per value head (4096: each workgroup touches only its own slices, so
+// the commit reads and this step's writes never race across workgroups), v (4096), the ba row (64)
+const uint PEND = 8256u;
+shared float qs[128], ks[128];
+shared float red[3][8];
+
+void sum3(inout float a, inout float b, inout float c) {
+    a = subgroupAdd(a); b = subgroupAdd(b); c = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0) { red[0][gl_SubgroupID] = a; red[1][gl_SubgroupID] = b; red[2][gl_SubgroupID] = c; }
+    barrier();
+    a = 0.0; b = 0.0; c = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) { a += red[0][i]; b += red[1][i]; c += red[2][i]; }
+    barrier();
+}
+
+// one token's k (l2-normalised, into ks), v, beta, decay from a conv-output row cv and a ba row
+void prep(uint qa, uint ka, uint va, uint ba, uint h, uint j, out float v, out float beta, out float decay, bool want_q) {
+    const float q = want_q ? act[qa + j] : 0.0;
+    const float k = act[ka + j];
+    v = act[va + j];
+    float sq = q * q, sk = k * k, dummy = 0.0;
+    sum3(sq, sk, dummy);
+    if (want_q) qs[j] = q * inversesqrt(sq + pc.eps) * inversesqrt(128.0);
+    ks[j] = k * inversesqrt(sk + pc.eps);
+    beta = sigmoid_f(act[ba + h]);
+    const float xa = act[ba + 32u + h] + w_f32[pc.dt_off + h];
+    const float sp = xa > 20.0 ? xa : log(1.0 + exp(xa));
+    decay = exp(sp * w_f32[pc.a_off + h]);
+    barrier();
+}
+
+void main() {
+    const uint h = gl_WorkGroupID.x, j = gl_LocalInvocationID.x;
+    const uint hk = h % 16u;
+    const uint sb = pc.state_off + h * 16384u + j;
+    float s[128];
+    [[unroll]] for (uint i = 0; i < 128; i++) s[i] = act[sb + i * 128u];
+    const uint nc = qx_ncommit();
+    for (uint p = 0; p < nc; p++) {
+        float v, beta, decay;
+        const uint pd = pc.pend_off + p * PEND;
+        prep(0u, pd + h * 128u, pd + 4096u + h * 128u, pd + 8192u, h, j, v, beta, decay, false);
+        float kv = 0.0;
+        [[unroll]] for (uint i = 0; i < 128; i++) { s[i] *= decay; kv += s[i] * ks[i]; }
+        const float delta = (v - kv) * beta;
+        [[unroll]] for (uint i = 0; i < 128; i++) s[i] += ks[i] * delta;
+        barrier();
+    }
+    if (nc > 0u) [[unroll]] for (uint i = 0; i < 128; i++) act[sb + i * 128u] = s[i];
+    for (uint t = 0; t < pc.ntok; t++) {
+        const uint fo = t * pc.fs;
+        // save this token's inputs for the commit
+        const uint pd = pc.pend_off + t * PEND;
+        act[pd + h * 128u + j] = act[pc.cv_off + fo + 2048u + hk * 128u + j];
+        act[pd + 4096u + h * 128u + j] = act[pc.cv_off + fo + 4096u + h * 128u + j];
+        if (j == 0u) { act[pd + 8192u + h] = act[pc.ba_off + fo + h]; act[pd + 8192u + 32u + h] = act[pc.ba_off + fo + 32u + h]; }
+        float v, beta, decay;
+        const uint cv = pc.cv_off + fo;
+        prep(cv + hk * 128u, cv + 2048u + hk * 128u, cv + 4096u + h * 128u, pc.ba_off + fo, h, j, v, beta, decay, true);
+        float kv = 0.0;
+        [[unroll]] for (uint i = 0; i < 128; i++) { s[i] *= decay; kv += s[i] * ks[i]; }
+        const float delta = (v - kv) * beta;
+        float o = 0.0;
+        [[unroll]] for (uint i = 0; i < 128; i++) { s[i] += ks[i] * delta; o += s[i] * qs[i]; }
+        float so = o * o, d1 = 0.0, d2 = 0.0;
+        sum3(so, d1, d2);
+        const float z = act[pc.qkvz_off + fo + 8192u + h * 128u + j];
+        act[pc.out_off + fo + h * 128u + j] = o * inversesqrt(so / 128.0 + pc.eps) * w_f32[pc.norm_off + j] * sigmoid_f(z);
+    }
+}
