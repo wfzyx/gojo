@@ -75,11 +75,17 @@ PORTABLE=1 ./build.sh
 Architectures are auto-dispatched from GGUF `general.architecture` (`qwen4exp`, `lfm2moe`, `lfm3`, or `generic` fallback):
 
 ```bash
+# Serve an OpenAI-compatible API (/health, /v1/models, /v1/chat/completions) — drop-in for llama-swap
+./build/gojo serve -m model.gguf --port 8080
+
 # Generate tokens (auto-dispatches fast kernels or generic fallback)
 ./build/gojo gen -m model.gguf -f prompt.ids -n 512 -r 2 --draft 3
 
-# Force the universal generic reference driver (any quant: F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS)
+# Force the universal generic reference driver (dense + MoE RAM offload + arch quirks)
 ./build/gojo gen --generic -m model.gguf --tokens 1,2,3 -n 64 --draft 4
+
+# CI/CD kernel verification gate: compare specialized arch vs --generic (zero llama.cpp needed)
+./build/gojo verify-arch -m model.gguf --tokens 1,6,6423,708 -n 32 --max-kld 0.005 --min-speedup 1.5
 
 # Measure KL divergence vs a llama.cpp .kld baseline (add GOJO_KLD_DECODE=1 for decode KLD)
 ./build/gojo kld -m model.gguf -f base.kld --chunks 4
@@ -130,7 +136,9 @@ gojo/
 │   │   ├── common.odin               # Args, repacking helpers, KLD evaluator
 │   │   ├── vkctx.odin                # Vulkan 1.3 compute + async transfer queue context
 │   │   ├── gguf.odin                 # Zero-copy mmap GGUF v3 reader
-│   │   ├── generic.odin              # Universal raw-GGUF reference driver (--generic, dense split)
+│   │   ├── generic.odin              # Universal raw-GGUF reference driver (--generic, dense split, MoE offload, arch quirks)
+│   │   ├── tokenizer.odin            # Zero-dependency GGUF BPE / SentencePiece tokenizer
+│   │   ├── serve.odin                # Minimal OpenAI HTTP server (/health, /v1/chat/completions) for llama-swap
 │   │   ├── freeweights.odin          # Always-on orthogonal subspace projection loader & hook
 │   │   └── drafter.odin              # N-gram lookup + DFlash / DFlash 2 / DSpark drafter
 │   └── models/                       # Specialized arch backends, 1 file per arch (package gojo_models)

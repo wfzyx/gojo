@@ -1371,3 +1371,47 @@ moe_prof_report :: proc(m: ^MoeModel) {
 	slice.sort(keys[:])
 	for k in keys do fmt.eprintfln("  %-14s %8.1f us  (%d)", k, totals[k], counts[k])
 }
+
+lfm2moe_verify_eval :: proc(ctx: ^core.VkCtx, a: core.Args, prompt, ref_toks: []i32, ref_logits: []f32, V: int) -> (r: core.VerifyResult) {
+	m: MoeModel
+	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : max(len(prompt) + len(ref_toks) + 16, 512))
+	if !moe_load(&m, ctx, a.model, n_ctx, a.cache_mib, a.threads, moe_ubatch(a)) do return
+	logits := moe_prefill(&m, prompt, false)
+	sum_kl, max_kl: f64 = 0, 0
+	same := 0
+	kl0, st0 := core.kl_divergence_logits(ref_logits[:V], logits[:V])
+	sum_kl += kl0; max_kl = max(max_kl, kl0)
+	if st0 do same += 1
+	t0 := time.tick_now()
+	for i in 1 ..< len(ref_toks) {
+		logits = moe_decode(&m, ref_toks[i - 1])
+		kl, st := core.kl_divergence_logits(ref_logits[i * V:(i + 1) * V], logits[:V])
+		sum_kl += kl; max_kl = max(max_kl, kl)
+		if st do same += 1
+	}
+	dt := time.duration_seconds(time.tick_since(t0))
+	n := len(ref_toks)
+	r = {
+		mean_kld     = sum_kl / f64(n),
+		max_kld      = max_kl,
+		same_top_pct = 100.0 * f64(same) / f64(n),
+		tps          = n > 1 && dt > 0 ? f64(n - 1) / dt : 0,
+		ok           = true,
+	}
+	return
+}
+
+cmd_moe_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
+	tok: core.Tokenizer
+	if !core.tokenizer_load(&tok, a.model) do return
+	m: MoeModel
+	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : 4096)
+	if !moe_load(&m, ctx, a.model, n_ctx, a.cache_mib, a.threads, moe_ubatch(a)) do return
+	be := core.ServeBackend{
+		userdata = &m,
+		reset    = proc(ud: rawptr) {moe_reset((^MoeModel)(ud))},
+		prefill  = proc(ud: rawptr, toks: []i32) -> i32 {return i32(slice.max_index(moe_prefill((^MoeModel)(ud), toks, false)))},
+		decode   = proc(ud: rawptr, id: i32) -> i32 {return i32(slice.max_index(moe_decode((^MoeModel)(ud), id)))},
+	}
+	core.serve_run(&tok, be, a.model, a.host, a.port)
+}

@@ -1323,3 +1323,47 @@ cmd_specgen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	fmt.printfln("identical to plain greedy for the first %d/%d tokens (cycles: dspark %d [acc %d], lookup %d [acc %d])",
 		same, G, st.n_dspark, st.acc_dspark, st.n_lookup, st.acc_lookup)
 }
+
+lfm3_verify_eval :: proc(ctx: ^core.VkCtx, a: core.Args, prompt, ref_toks: []i32, ref_logits: []f32, V: int) -> (r: core.VerifyResult) {
+	m: Model
+	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : max(len(prompt) + len(ref_toks) + 16, 512))
+	if !model_load(&m, ctx, a.model, n_ctx, u32(a.ubatch)) do return
+	logits := model_prefill(&m, prompt, false)
+	sum_kl, max_kl: f64 = 0, 0
+	same := 0
+	kl0, st0 := core.kl_divergence_logits(ref_logits[:V], logits[:V])
+	sum_kl += kl0; max_kl = max(max_kl, kl0)
+	if st0 do same += 1
+	t0 := time.tick_now()
+	for i in 1 ..< len(ref_toks) {
+		logits = model_decode(&m, ref_toks[i - 1])
+		kl, st := core.kl_divergence_logits(ref_logits[i * V:(i + 1) * V], logits[:V])
+		sum_kl += kl; max_kl = max(max_kl, kl)
+		if st do same += 1
+	}
+	dt := time.duration_seconds(time.tick_since(t0))
+	n := len(ref_toks)
+	r = {
+		mean_kld     = sum_kl / f64(n),
+		max_kld      = max_kl,
+		same_top_pct = 100.0 * f64(same) / f64(n),
+		tps          = n > 1 && dt > 0 ? f64(n - 1) / dt : 0,
+		ok           = true,
+	}
+	return
+}
+
+cmd_lfm3_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
+	tok: core.Tokenizer
+	if !core.tokenizer_load(&tok, a.model) do return
+	m: Model
+	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : 4096)
+	if !model_load(&m, ctx, a.model, n_ctx, u32(a.ubatch)) do return
+	be := core.ServeBackend{
+		userdata = &m,
+		reset    = proc(ud: rawptr) {model_reset((^Model)(ud))},
+		prefill  = proc(ud: rawptr, toks: []i32) -> i32 {return i32(slice.max_index(model_prefill((^Model)(ud), toks, false)))},
+		decode   = proc(ud: rawptr, id: i32) -> i32 {return i32(slice.max_index(model_decode((^Model)(ud), id)))},
+	}
+	core.serve_run(&tok, be, a.model, a.host, a.port)
+}

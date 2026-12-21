@@ -10,12 +10,14 @@ import models "models"
 usage :: proc() {
 	fmt.eprintln(`gojo - Vulkan LLM & MoE inference engine (Odin + Vulkan)
 usage:
-  gojo gen        -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [-ngl N]
-  gojo kld        -m model.gguf -f base.kld [--chunks N] [--generic] [-ngl N]
-  gojo bench      -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
-  gojo mem        -m model.gguf [-c ctx]
-  gojo fw-test    (verify freeweights orthogonal subspace projection kernel on GPU)
-  gojo draft-test (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
+  gojo serve       -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--generic] [-ngl N]
+  gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [-ngl N]
+  gojo verify-arch -m model.gguf [--tokens 1,2,3 | -f prompt.ids] [-n 32] [--max-kld 0.005] [--min-speedup 1.0]
+  gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [-ngl N]
+  gojo bench       -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
+  gojo mem         -m model.gguf [-c ctx]
+  gojo fw-test     (verify freeweights orthogonal subspace projection kernel on GPU)
+  gojo draft-test  (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
 
 Architectures are auto-dispatched from GGUF general.architecture:
   qwen4exp, lfm2moe, lfm3 -> specialized fast kernels (src/models/)
@@ -27,7 +29,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 	if len(args) < 2 do return
 	a.cmd = args[1]
 	a.n_prompt = 512
-	a.n_gen = 128
+	a.n_gen = a.cmd == "verify-arch" ? 32 : 128
 	a.reps = 5
 	a.n_ctx = 0
 	a.ubatch = 1024 // prefill batch: +3% over 512 at 4k context, +46 MiB activations
@@ -37,6 +39,10 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 	a.threads = 0 // MoE / CPU workers: 0 = one per physical core
 	a.gpu_layers = -1
 	a.draft_p_min = 0.5
+	a.max_kld = 0.005
+	a.min_speedup = 1.0
+	a.port = 8080
+	a.host = "127.0.0.1"
 	for i := 2; i < len(args); i += 1 {
 		k := args[i]
 		v := i + 1 < len(args) ? args[i + 1] : ""
@@ -62,6 +68,14 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--draft-p-min":
 			if f, fok := strconv.parse_f32(v); fok do a.draft_p_min = f
 			i += 1
+		case "--max-kld":
+			if f, fok := strconv.parse_f64(v); fok do a.max_kld = f
+			i += 1
+		case "--min-speedup":
+			if f, fok := strconv.parse_f64(v); fok do a.min_speedup = f
+			i += 1
+		case "--port": a.port = core.atoi(v); i += 1
+		case "--host": a.host = v; i += 1
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
@@ -82,6 +96,43 @@ gguf_peek_arch :: proc(path: string) -> (arch: string, is_q4_0: bool) {
 	return arch, is_q4_0
 }
 
+cmd_verify_arch :: proc(ctx: ^core.VkCtx, a: core.Args) {
+	arch, is_q4_0 := gguf_peek_arch(a.model)
+	prompt := core.generic_parse_prompt(a)
+	defer delete(prompt)
+	n_gen := max(a.n_gen, 2)
+
+	fmt.eprintfln("verify-arch [%s]: running --generic reference (%d prompt + %d decode tokens)...", arch, len(prompt), n_gen)
+	ref_toks, ref_logits, gen_tps, V, ok := core.generic_verify_ref(ctx, a, prompt[:], n_gen)
+	if !ok {fmt.eprintln("verify-arch: --generic reference failed"); os.exit(1)}
+	defer delete(ref_toks)
+	defer delete(ref_logits)
+
+	fmt.eprintfln("verify-arch [%s]: running specialized backend...", arch)
+	res: core.VerifyResult
+	switch arch {
+	case "lfm3":
+		if is_q4_0 do res = models.lfm3_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
+		else {fmt.eprintln("verify-arch: lfm3 specialized backend requires Q4_0 weights"); os.exit(1)}
+	case "lfm2moe":
+		res = models.lfm2moe_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
+	case "qwen4exp":
+		res = models.qwen4exp_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
+	case:
+		fmt.eprintfln("verify-arch: no specialized backend registered for '%s'", arch)
+		os.exit(1)
+	}
+	if !res.ok {fmt.eprintln("verify-arch: specialized backend failed"); os.exit(1)}
+
+	speedup := gen_tps > 0 ? res.tps / gen_tps : 0
+	pass_kld := res.mean_kld <= a.max_kld
+	pass_spd := speedup >= a.min_speedup
+	status := (pass_kld && pass_spd) ? "PASS" : "FAIL"
+	fmt.printfln("verify-arch [%s]: %s | mean_kld=%.6f (max=%.6f, limit=%.6f) | same_top=%.2f%% | generic=%.1f t/s -> spec=%.1f t/s (%.2fx, min=%.2fx)",
+		arch, status, res.mean_kld, res.max_kld, a.max_kld, res.same_top_pct, gen_tps, res.tps, speedup, a.min_speedup)
+	if !(pass_kld && pass_spd) do os.exit(1)
+}
+
 main :: proc() {
 	a, ok := parse_args()
 	if !ok {usage(); os.exit(1)}
@@ -90,6 +141,21 @@ main :: proc() {
 	fmt.eprintfln("device: %s (subgroup %d, coopmat %v)", ctx.device_name, ctx.subgroup_size, ctx.coopmat)
 	switch a.cmd {
 	case "bench": models.cmd_bench(&ctx, a)
+	case "verify-arch": cmd_verify_arch(&ctx, a)
+	case "serve":
+		arch, is_q4_0 := gguf_peek_arch(a.model)
+		if a.generic {
+			core.cmd_generic_serve(&ctx, a)
+		} else {
+			switch arch {
+			case "qwen4exp": models.cmd_qx_serve(&ctx, a)
+			case "lfm2moe":  models.cmd_moe_serve(&ctx, a)
+			case "lfm3":
+				if is_q4_0 do models.cmd_lfm3_serve(&ctx, a)
+				else do core.cmd_generic_serve(&ctx, a)
+			case: core.cmd_generic_serve(&ctx, a)
+			}
+		}
 	case "kld":
 		arch, is_q4_0 := gguf_peek_arch(a.model)
 		if a.generic {

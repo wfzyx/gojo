@@ -28,6 +28,10 @@ Args :: struct {
 	gpu_layers:     int,    // generic dense layer-split (-ngl / --gpu-layers, -1 = auto-fit VRAM)
 	draft_model:    string, // DFlash / DFlash 2 / DSpark draft GGUF (-md / --draft-model)
 	draft_p_min:    f32,    // DSpark confidence truncation threshold (default 0.5)
+	max_kld:        f64,    // verify-arch: max allowed mean KLD vs --generic (default 0.005)
+	min_speedup:    f64,    // verify-arch: min allowed speedup vs --generic (default 1.0)
+	port:           int,    // serve: HTTP port (default 8080)
+	host:           string, // serve: bind address (default 127.0.0.1)
 }
 
 atoi :: proc(s: string) -> int {
@@ -201,4 +205,38 @@ kld_token :: proc(logits: []f32, base: []u16, tok: int, st: ^KLD_Stats) {
 	p_diff := math.exp(-nll) - math.exp(-nll_base)
 	st.sum_p_diff += f64(p_diff); st.sum_p_diff2 += f64(p_diff * p_diff)
 	st.max_p_diff = max(st.max_p_diff, abs(p_diff))
+}
+
+VerifyResult :: struct {
+	mean_kld, max_kld, same_top_pct, tps: f64,
+	ok:                                   bool,
+}
+
+// Direct KL divergence KL(P || Q) between two f32 logit vectors (P = reference/--generic, Q = candidate).
+kl_divergence_logits :: proc(p_logits, q_logits: []f32) -> (kld: f64, same_top: bool) {
+	n := len(p_logits)
+	assert(len(q_logits) == n && n > 0)
+	mp, mq := p_logits[0], q_logits[0]
+	ip, iq := 0, 0
+	for i in 1 ..< n {
+		if p_logits[i] > mp {mp = p_logits[i]; ip = i}
+		if q_logits[i] > mq {mq = q_logits[i]; iq = i}
+	}
+	sp, sq: f64 = 0, 0
+	for i in 0 ..< n {
+		sp += math.exp(f64(p_logits[i] - mp))
+		sq += math.exp(f64(q_logits[i] - mq))
+	}
+	lp := f64(mp) + math.ln(sp)
+	lq := f64(mq) + math.ln(sq)
+	kl: f64 = 0
+	for i in 0 ..< n {
+		log_p := f64(p_logits[i]) - lp
+		if log_p > -20.0 {
+			p := math.exp(log_p)
+			log_q := f64(q_logits[i]) - lq
+			kl += p * (log_p - log_q)
+		}
+	}
+	return max(kl, 0.0), ip == iq
 }

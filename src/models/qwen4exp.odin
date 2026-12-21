@@ -2454,3 +2454,47 @@ qx_pf_worth :: proc(m: ^QxModel, n: int) -> bool {
 	est_d := f64(n) * (m.step_s > 0 ? m.step_s : 0.017)
 	return est_b < est_d
 }
+
+qwen4exp_verify_eval :: proc(ctx: ^core.VkCtx, a: core.Args, prompt, ref_toks: []i32, ref_logits: []f32, V: int) -> (r: core.VerifyResult) {
+	m: QxModel
+	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : max(len(prompt) + len(ref_toks) + 16, 512))
+	if !qx_load(&m, ctx, a.model, n_ctx, a.cache_mib, a.threads, qx_ubatch(a), false) do return
+	logits := qx_prefill(&m, prompt, false)
+	sum_kl, max_kl: f64 = 0, 0
+	same := 0
+	kl0, st0 := core.kl_divergence_logits(ref_logits[:V], logits[:V])
+	sum_kl += kl0; max_kl = max(max_kl, kl0)
+	if st0 do same += 1
+	t0 := time.tick_now()
+	for i in 1 ..< len(ref_toks) {
+		logits = qx_decode(&m, ref_toks[i - 1])
+		kl, st := core.kl_divergence_logits(ref_logits[i * V:(i + 1) * V], logits[:V])
+		sum_kl += kl; max_kl = max(max_kl, kl)
+		if st do same += 1
+	}
+	dt := time.duration_seconds(time.tick_since(t0))
+	n := len(ref_toks)
+	r = {
+		mean_kld     = sum_kl / f64(n),
+		max_kld      = max_kl,
+		same_top_pct = 100.0 * f64(same) / f64(n),
+		tps          = n > 1 && dt > 0 ? f64(n - 1) / dt : 0,
+		ok           = true,
+	}
+	return
+}
+
+cmd_qx_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
+	tok: core.Tokenizer
+	if !core.tokenizer_load(&tok, a.model) do return
+	m: QxModel
+	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : 4096)
+	if !qx_load(&m, ctx, a.model, n_ctx, a.cache_mib, a.threads, qx_ubatch(a), false) do return
+	be := core.ServeBackend{
+		userdata = &m,
+		reset    = proc(ud: rawptr) {qx_reset((^QxModel)(ud))},
+		prefill  = proc(ud: rawptr, toks: []i32) -> i32 {return i32(slice.max_index(qx_prefill((^QxModel)(ud), toks, false)))},
+		decode   = proc(ud: rawptr, id: i32) -> i32 {return i32(slice.max_index(qx_decode((^QxModel)(ud), id)))},
+	}
+	core.serve_run(&tok, be, a.model, a.host, a.port)
+}
