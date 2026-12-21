@@ -32,7 +32,7 @@ Qx_Fields :: struct {
 }
 
 Qx_Layer_C :: struct {
-	gu_t, dn_t:      u32,
+	gu_t, up_t, dn_t: u32, // types of gate, up (a GSQ-RCO model may give it another bit width) and down
 	gate, up, down:  Qx_Fields,
 }
 
@@ -60,6 +60,8 @@ foreign qxcpu {
 	qx_layout_c :: proc(t: u32, nb: u32, off: u32, m: ^Qx_Fields) -> u32 ---
 	qx_repack_c :: proc(t: u32, src: [^]u8, nb: u32, base: [^]u8, m: ^Qx_Fields) ---
 	qx_dequant_row :: proc(t: u32, src: [^]u8, y: [^]f32, n: i32) ---
+	qx_native_bytes_c :: proc(t: u32) -> u32 ---
+	qx_is_raw_c :: proc(t: u32) -> u32 ---
 }
 
 QX_E :: 2048
@@ -231,11 +233,96 @@ p_f32 :: proc(p: ^core.Packer, t: ^core.GGUF_Tensor, dry: bool) -> u32 {
 }
 
 // Q8_0 (rows of several tensors concatenated) -> qs array (32 B per block) + f16 scale array; BF16 copied.
+// GSQ-RCO: the quantisations that stay as native GGUF blocks (rows concatenated, decoded by qwen4exp_gsq.glsl on the GPU
+// and qx_deq256 on the CPU). The four fast types are field-split instead; Q8_0 / BF16 have their own layouts.
+@(private = "file")
+qx_is_raw_type :: proc(t: core.GGML_Type) -> bool {
+	#partial switch t {
+	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S: return true
+	}
+	return false
+}
+
+// types qx_dequant_row (cpu/qwen4exp_cpu.c) can turn into f32: token embedding / PLE rows, requantisation
+@(private = "file")
+qx_deq_type_ok :: proc(t: core.GGML_Type) -> bool {
+	#partial switch t {
+	case .F32, .F16, .BF16, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K, .IQ4_NL, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S: return true
+	}
+	return false
+}
+
+// types a dense matrix can keep as stored (anything else is requantised to Q8_0 by p_mat)
+@(private = "file")
+qx_dense_native :: proc(t: core.GGML_Type) -> bool {
+	#partial switch t {
+	case .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS: return true
+	}
+	return qx_is_raw_type(t)
+}
+
+@(private = "file")
+qx_requant_n: int // dense matrices p_mat had to requantise to Q8_0 (reported once after loading)
+
+// bytes of one row of K elements of type t
+@(private = "file")
+qx_row_bytes :: proc(t: core.GGML_Type, K: int) -> int {
+	be, bb := core.ggml_block_size(t)
+	return K / be * bb
+}
+
+// Rows of several tensors whose types differ (a GSQ-RCO model may give q / k / v, or gate / up of the shared expert,
+// different bit widths) or that no kernel reads natively (F32 / F16): dequantised and requantised to one Q8_0 matrix.
+@(private = "file")
+p_mat_q8 :: proc(p: ^core.Packer, base: u64, ts: []^core.GGUF_Tensor, dry: bool) -> QMat {
+	K := int(ts[0].dims[0])
+	N := 0
+	for t in ts {
+		if !qx_deq_type_ok(t.type) do fmt.panicf("p_mat: %s has unsupported type %v", t.name, t.type)
+		assert(int(t.dims[0]) == K && K % 32 == 0, t.name)
+		N += int(t.dims[1])
+	}
+	if !dry do qx_requant_n += 1
+	q8 := core.GGUF_Tensor{name = ts[0].name, type = .Q8_0, dims = {u64(K), u64(N), 1, 1}}
+	if !dry {
+		out := make([]u8, N * K / 32 * 34)
+		row := make([]f32, K)
+		defer delete(row)
+		o := 0
+		for t in ts {
+			rb := qx_row_bytes(t.type, K)
+			for r in 0 ..< int(t.dims[1]) {
+				qx_dequant_row(u32(t.type), raw_data(t.data[r * rb:]), raw_data(row), i32(K))
+				for b in 0 ..< K / 32 {
+					amax: f32
+					for i in 0 ..< 32 do amax = max(amax, abs(row[b * 32 + i]))
+					d := amax / 127
+					id: f32 = d > 0 ? 1 / d : 0
+					dh := f16(d)
+					mem.copy(&out[o], &dh, 2)
+					for i in 0 ..< 32 do out[o + 2 + i] = u8(i8(math.round(row[b * 32 + i] * id)))
+					o += 34
+				}
+			}
+		}
+		q8.data = out
+	}
+	defer if !dry do delete(q8.data)
+	one := [1]^core.GGUF_Tensor{&q8}
+	return p_mat(p, base, one[:], dry)
+}
+
 @(private = "file")
 p_mat :: proc(p: ^core.Packer, base: u64, ts: []^core.GGUF_Tensor, dry: bool) -> QMat {
 	K := int(ts[0].dims[0])
 	N := 0
-	for t in ts {assert(int(t.dims[0]) == K && t.type == ts[0].type, t.name); N += int(t.dims[1])}
+	mixed := false
+	for t in ts {
+		assert(int(t.dims[0]) == K, t.name)
+		N += int(t.dims[1])
+		if t.type != ts[0].type || !qx_dense_native(t.type) do mixed = true
+	}
+	if mixed do return p_mat_q8(p, base, ts, dry)
 	m := QMat{type = u32(ts[0].type), K = u32(K), N = u32(N)}
 	#partial switch ts[0].type {
 	case .BF16:
@@ -290,6 +377,23 @@ p_mat :: proc(p: ^core.Packer, base: u64, ts: []^core.GGUF_Tensor, dry: bool) ->
 			for s := 0; s < size; s += 32 << 20 {
 				n := min(32 << 20, size - s)
 				copy(core.uploader_alloc(p.ctx, &p.up, p.dst, o + s, n), tmp[s:][:n])
+			}
+		}
+	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S:
+		// GSQ-RCO: native GGUF blocks, rows of the tensors concatenated (offset a from the base address)
+		size := 0
+		for t in ts do size += len(t.data)
+		o := core.pk_alloc(p, size)
+		m.addr = base + u64(o)
+		m.a = 0
+		if !dry {
+			off := o
+			for t in ts {
+				for s := 0; s < len(t.data); s += 32 << 20 {
+					n := min(32 << 20, len(t.data) - s)
+					copy(core.uploader_alloc(p.ctx, &p.up, p.dst, off + s, n), t.data[s:][:n])
+				}
+				off += len(t.data)
 			}
 		}
 	case:
@@ -412,7 +516,11 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	m.ple_eos = i32(core.gguf_u(g, A + "ple.eos_token_id"))
 	m.tok_embd = qt(m, "token_embd.weight")
 	m.ple_tbl = qt(m, "per_layer_token_embd.weight")
-	assert(m.ple_tbl.type == .IQ4_NL && m.ple_tbl.dims[0] == 128)
+	// PLE rows are 128 wide, so only 32-element block types (IQ4_NL, Q4_0, Q5_0, Q8_0, ...) or plain floats can hold them
+	if m.ple_tbl.dims[0] != 128 || !qx_deq_type_ok(m.ple_tbl.type) do return qfail("unsupported PLE table (type %v, row %d)", m.ple_tbl.type, m.ple_tbl.dims[0])
+	if be, _ := core.ggml_block_size(m.ple_tbl.type); 128 % be != 0 do return qfail("PLE table type %v cannot hold 128-wide rows", m.ple_tbl.type)
+	if !qx_deq_type_ok(m.tok_embd.type) do return qfail("unsupported token embedding type %v", m.tok_embd.type)
+	if be, _ := core.ggml_block_size(m.tok_embd.type); QX_E % be != 0 do return qfail("token embedding type %v does not divide %d", m.tok_embd.type, QX_E)
 	m.n_vocab = int(m.tok_embd.dims[1])
 	m.n_ctx = n_ctx
 	core.freeweights_init(&m.fw, path, g, "qwen4exp", QX_E, u32(m.n_layer))
@@ -429,6 +537,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	qx_load_dense(m, &p, wbase, false)
 	core.uploader_destroy(ctx, &p.up)
 	fmt.eprintfln("dense weights: %.1f MiB in VRAM (%.1fs)", f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
+	if qx_requant_n > 0 do fmt.eprintfln("note: %d dense matrices mix quantisations (or are F16/F32) and were requantised to Q8_0", qx_requant_n)
 
 	// experts -> pinned host memory, one allocation per layer
 	t1 := time.now()
@@ -442,26 +551,37 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		gt := qt(m, qn(il, "ffn_gate_exps.weight"))
 		ut := qt(m, qn(il, "ffn_up_exps.weight"))
 		dt := qt(m, qn(il, "ffn_down_exps.weight"))
-		assert(gt.type == ut.type && gt.dims[0] == QX_E && gt.dims[1] == QX_FE && dt.dims[0] == QX_FE && dt.dims[1] == QX_E)
+		if gt.dims[0] != QX_E || gt.dims[1] != QX_FE || ut.dims[0] != QX_E || ut.dims[1] != QX_FE || dt.dims[0] != QX_FE || dt.dims[1] != QX_E {
+			return qfail("layer %d: unexpected expert tensor shape", il)
+		}
+		// GSQ-RCO allocates bit widths per tensor: gate, up and down may all differ (also from layer to layer)
+		for t in ([]^core.GGUF_Tensor{gt, ut, dt}) {
+			if !qx_deq_type_ok(t.type) || t.type == .F32 || t.type == .F16 || t.type == .BF16 || t.type == .Q8_0 || t.type == .Q4_1 || t.type == .Q5_0 || t.type == .Q5_1 {
+				return qfail("layer %d: expert tensor %s has unsupported type %v", il, t.name, t.type)
+			}
+		}
 		ex := &L.ex
 		ex.gu_t = u32(gt.type)
+		ex.up_t = u32(ut.type)
 		ex.dn_t = u32(dt.type)
 		nb_gu := u32(QX_FE * QX_E / 256)
 		nb_dn := u32(QX_E * QX_FE / 256)
 		off := qx_layout_c(ex.gu_t, nb_gu, 0, &ex.gate)
-		off = qx_layout_c(ex.gu_t, nb_gu, off, &ex.up)
+		off = qx_layout_c(ex.up_t, nb_gu, off, &ex.up)
 		off = qx_layout_c(ex.dn_t, nb_dn, off, &ex.down)
 		L.rec = int(off)
 		m.layers_c[il] = ex^
 		m.store[il] = core.buffer_create(ctx, QX_NE * L.rec, .Host, true, true)
 		base := m.store[il].mapped
-		_, gbytes := core.ggml_block_size(gt.type)
-		_, dbytes := core.ggml_block_size(dt.type)
+		// bytes of one expert's slice of each tensor (32-element block types hold 8 blocks per 256 elements)
+		gbytes := QX_FE * qx_row_bytes(gt.type, QX_E)
+		ubytes := QX_FE * qx_row_bytes(ut.type, QX_E)
+		dbytes := QX_E * qx_row_bytes(dt.type, QX_FE)
 		for e in 0 ..< QX_NE {
 			rec := base[e * L.rec:]
-			qx_repack_c(ex.gu_t, raw_data(gt.data[e * int(nb_gu) * gbytes:]), nb_gu, rec, &ex.gate)
-			qx_repack_c(ex.gu_t, raw_data(ut.data[e * int(nb_gu) * gbytes:]), nb_gu, rec, &ex.up)
-			qx_repack_c(ex.dn_t, raw_data(dt.data[e * int(nb_dn) * dbytes:]), nb_dn, rec, &ex.down)
+			qx_repack_c(ex.gu_t, raw_data(gt.data[e * gbytes:]), nb_gu, rec, &ex.gate)
+			qx_repack_c(ex.up_t, raw_data(ut.data[e * ubytes:]), nb_gu, rec, &ex.up)
+			qx_repack_c(ex.dn_t, raw_data(dt.data[e * dbytes:]), nb_dn, rec, &ex.down)
 			m.exp_host[il * QX_NE + e] = rec
 		}
 		total_exp += QX_NE * L.rec
@@ -866,13 +986,15 @@ QX_MV_MODE_EXP_GU :: 2
 QX_MV_MODE_EXP_DN :: 3
 
 // x of nt columns of K in shared memory up to 8192 values, else read from the activations (xg)
-qx_mv_pipe :: proc(m: ^QxModel, type, mode, K: u32, nt: u32 = 1, wg_x: u32 = 256) -> core.Pipeline {
+// type1: MODE 2's up matrix type when it differs from the gate's (0: same)
+qx_mv_pipe :: proc(m: ^QxModel, type, mode, K: u32, nt: u32 = 1, wg_x: u32 = 256, type1: u32 = 0) -> core.Pipeline {
+	t1 := type1 == 0 ? type : type1
 	need := nt * K
 	xg: u32 = need > QX_MV_XS_MAX ? 1 : 0
 	xcap: u32 = need <= 256 ? 256 : (need <= 512 ? 512 : (need <= 2048 ? 2048 : (need <= 4096 ? 4096 : 8192)))
-	key := u64(type) << 32 | u64(mode) << 24 | u64(nt) << 20 | u64(xg) << 16 | u64(xcap) | u64(wg_x == 128 ? 1 : 0) << 40
+	key := u64(type) << 32 | u64(mode) << 24 | u64(nt) << 20 | u64(xg) << 16 | u64(xcap) | u64(wg_x == 128 ? 1 : 0) << 40 | u64(t1) << 48
 	if p, ok := m.pipes[key]; ok do return p
-	p := core.pipeline_create(m.ctx, fmt.aprintf("mv_t%d_m%d_n%d%s%s", type, mode, nt, xg == 1 ? "g" : "", wg_x == 128 ? "_w4" : ""), SPV_QX_MV, {type, mode, xcap, 0, nt, xg, wg_x}, 32)
+	p := core.pipeline_create(m.ctx, fmt.aprintf("mv_t%d%s_m%d_n%d%s%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", mode, nt, xg == 1 ? "g" : "", wg_x == 128 ? "_w4" : ""), SPV_QX_MV, {type, mode, xcap, 0, nt, xg, wg_x, t1}, 32)
 	m.pipes[key] = p
 	return p
 }
@@ -941,7 +1063,7 @@ qx_emv :: proc(m: ^QxModel, cb: vk.CommandBuffer, L: ^QxLayer, gu: bool, in_off,
 	rows_wg := (32 / lpr) * 8
 	tiles := (N + rows_wg - 1) / rows_wg
 	// Dedupe MODE 3 (down, K=512, small smem) across verify tokens; keep MODE 2 (gate/up, K=2048) at NT=1 for occupancy.
-	core.cmd_dispatch(cb, m.ctx, qx_mv_pipe(m, t, gu ? QX_MV_MODE_EXP_GU : QX_MV_MODE_EXP_DN, K, gu ? 1 : nt), tiles, QX_TOPK, nt, push[:])
+	core.cmd_dispatch(cb, m.ctx, qx_mv_pipe(m, t, gu ? QX_MV_MODE_EXP_GU : QX_MV_MODE_EXP_DN, K, gu ? 1 : nt, 256, gu ? ex.up_t : 0), tiles, QX_TOPK, nt, push[:])
 	if bar do core.cmd_barrier(cb)
 }
 
@@ -1196,22 +1318,26 @@ qx_willneed :: proc(p: rawptr, n: int) {
 	_ = posix.posix_madvise(rawptr(a), uint(e - a), .WILLNEED)
 }
 
+// bytes of one token-embedding row / one 128-wide PLE row in their GGUF types (any block size: GSQ-RCO picks them)
+qx_emb_row_bytes :: proc(m: ^QxModel) -> int {return qx_row_bytes(m.tok_embd.type, QX_E)}
+qx_ple_row_bytes :: proc(m: ^QxModel) -> int {return qx_row_bytes(m.ple_tbl.type, 128)}
+
 qx_prefetch_inputs :: proc(m: ^QxModel, tok: i32) {
-	_, eb := core.ggml_block_size(m.tok_embd.type)
-	row_bytes := QX_E / 256 * eb
+	row_bytes := qx_emb_row_bytes(m)
+	prb := qx_ple_row_bytes(m)
 	qx_willneed(&m.tok_embd.data[int(tok) * row_bytes], row_bytes)
-	for row in qx_ple_rows(m, tok) do qx_willneed(&m.ple_tbl.data[int(row) * 72], 72)
+	for row in qx_ple_rows(m, tok) do qx_willneed(&m.ple_tbl.data[int(row) * prb], prb)
 }
 
 // Host-side token inputs: the embedding row and the 16 PLE n-gram rows.
 qx_inputs :: proc(m: ^QxModel, tok: i32, emb: [^]f32, ple: [^]f32) {
-	_, eb := core.ggml_block_size(m.tok_embd.type)
-	row_bytes := QX_E / 256 * eb
+	row_bytes := qx_emb_row_bytes(m)
+	prb := qx_ple_row_bytes(m)
 	rows := qx_ple_rows(m, tok)
 	qx_willneed(&m.tok_embd.data[int(tok) * row_bytes], row_bytes)
-	for row in rows do qx_willneed(&m.ple_tbl.data[int(row) * 72], 72)
+	for row in rows do qx_willneed(&m.ple_tbl.data[int(row) * prb], prb)
 	qx_dequant_row(u32(m.tok_embd.type), raw_data(m.tok_embd.data[int(tok) * row_bytes:]), emb, QX_E)
-	for row, h in rows do qx_dequant_row(20, raw_data(m.ple_tbl.data[int(row) * 72:]), ple[h * 128:], 128)
+	for row, h in rows do qx_dequant_row(u32(m.ple_tbl.type), raw_data(m.ple_tbl.data[int(row) * prb:]), ple[h * 128:], 128)
 }
 
 // One trunk step over toks (1 .. QX_TMAX tokens at m.pos .. m.pos + T - 1), committing the m.pend accepted tokens
@@ -1343,8 +1469,7 @@ qx_decode :: proc(m: ^QxModel, tok: i32) -> []f32 {
 
 // Embedding row of tok (f32) -> dst.
 qx_emb_row :: proc(m: ^QxModel, tok: i32, dst: [^]f32) {
-	_, eb := core.ggml_block_size(m.tok_embd.type)
-	row_bytes := QX_E / 256 * eb
+	row_bytes := qx_emb_row_bytes(m)
 	qx_dequant_row(u32(m.tok_embd.type), raw_data(m.tok_embd.data[int(tok) * row_bytes:]), dst, QX_E)
 }
 
@@ -2005,7 +2130,7 @@ qx_batch_init :: proc(m: ^QxModel) {
 	for &L in m.layers {
 		for W in ([]QMat{L.hc_attn_di, L.hc_attn_up, L.qkv, L.wo, L.qkvz, L.ba, L.ssm_out, L.ple_key, L.ple_value, L.router16, L.sh_down}) do if W.K > 0 do mm_pipe(m, W.type, 0, 0, QX_MM_DENSE_FM)
 		mm_pipe(m, L.sh_gu.type, 2, 0, QX_MM_DENSE_FM)
-		mm_pipe(m, L.ex.gu_t, 2, 1, QX_MM_EXP_FM)
+		mm_pipe(m, L.ex.gu_t, 2, 1, QX_MM_EXP_FM, L.ex.up_t)
 		mm_pipe(m, L.ex.dn_t, 0, 1, QX_MM_EXP_FM)
 	}
 	mm_pipe(m, m.hc_head_down.type, 1, 0, QX_MM_DENSE_FM)
@@ -2020,11 +2145,12 @@ QX_MM_DENSE_FM :: 4 // 128-row tiles
 QX_MM_EXP_FM :: 2   // 64-row tiles (experts get ~8n/256 rows each)
 
 @(private = "file")
-mm_pipe :: proc(m: ^QxModel, type, epi, mode, fm: u32) -> core.Pipeline {
+mm_pipe :: proc(m: ^QxModel, type, epi, mode, fm: u32, type1: u32 = 0) -> core.Pipeline {
 	b := &m.pf
-	key := u64(type) << 32 | u64(epi) << 16 | u64(mode) << 8 | u64(fm)
+	t1 := type1 == 0 ? type : type1 // EPI 2: the up rows' type when it differs from the gate's
+	key := u64(type) << 32 | u64(epi) << 16 | u64(mode) << 8 | u64(fm) | u64(t1) << 48
 	if p, ok := b.mm[key]; ok do return p
-	p := core.pipeline_create(m.ctx, fmt.aprintf("pf_mm_t%d_e%d%s", type, epi, mode == 1 ? "_exp" : ""), SPV_QX_MM, {epi, b.acc16, 2, type, fm, 128, 4, mode}, 32)
+	p := core.pipeline_create(m.ctx, fmt.aprintf("pf_mm_t%d%s_e%d%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", epi, mode == 1 ? "_exp" : ""), SPV_QX_MM, {epi, b.acc16, 2, type, fm, 128, 4, mode, t1}, 32)
 	b.mm[key] = p
 	return p
 }
@@ -2047,9 +2173,15 @@ pf_gemm :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, epi, M, a_h, lda, c_
 			case 13: qh, meta = 32, 16
 			case 14: qh, meta, d2 = 64, 16, 2
 			case 23: meta = 8
-			case: fmt.panicf("pf_gemm: SwiGLU pair of type %d", W.type)
+			case:
+				if qx_is_raw_c(W.type) == 0 do fmt.panicf("pf_gemm: SwiGLU pair of type %d", W.type)
 			}
-			s1 = {W.a + nb * 128, W.b + nb * qh, W.c + nb * meta, W.d + nb * d2}
+			if qx_is_raw_c(W.type) != 0 {
+				// GSQ-RCO raw blocks: the up rows follow the gate rows in the one array
+				s1 = {W.a + nb * qx_native_bytes_c(W.type), 0, 0, 0}
+			} else {
+				s1 = {W.a + nb * 128, W.b + nb * qh, W.c + nb * meta, W.d + nb * d2}
+			}
 		}
 	}
 	push := [24]u32{u32(W.addr), u32(W.addr >> 32), M, N, W.K, a_h, lda, c_off, ldc, 0, 0, n_silu, W.a, W.b, W.c, W.d, s1[0], s1[1], s1[2], s1[3], core.f32w(scale), 0, 0, 0}
@@ -2071,10 +2203,11 @@ pf_gemm_exp :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, gu: bool, n, a_h
 	tbl := b.ptbl + u32(il) * QX_NE
 	push := [24]u32{0, 0, 0, N, K, a_h, lda, c_off, ldc, cnt, tbl, 0, f0.qs, f0.qh, f0.meta, f0.d2, f1.qs, f1.qh, f1.meta, f1.d2, core.f32w(1), 0, 0, 0}
 	t := gu ? ex.gu_t : ex.dn_t
+	t1 := gu ? ex.up_t : 0
 	epi: u32 = gu ? 2 : 0
 	cols := gu ? 2 * N : N
 	bm := u32(16 * QX_MM_EXP_FM * 2)
-	core.cmd_dispatch(cb, m.ctx, mm_pipe(m, t, epi, 1, QX_MM_EXP_FM), cols / 128, (n + bm - 1) / bm, QX_NE, push[:])
+	core.cmd_dispatch(cb, m.ctx, mm_pipe(m, t, epi, 1, QX_MM_EXP_FM, t1), cols / 128, (n + bm - 1) / bm, QX_NE, push[:])
 	core.cmd_barrier(cb)
 }
 

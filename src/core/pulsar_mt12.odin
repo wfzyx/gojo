@@ -868,7 +868,7 @@ mt12_gpu_matmul :: proc(g: ^MT12_Gpu_Ctx, gt: ^MT12_Gpu_Tensor, x: []f32, y: []f
 		mt12_gcheck(vk.EndCommandBuffer(g.cb))
 		submit_wait(g.vkc, g.cb)
 	}
-	record(g, gt, xa, ya, u32(M), 1) // warm-up
+	record(g, gt, xa, ya, u32(M), 300) // warm-up (also lets the GPU clocks ramp)
 	record(g, gt, xa, ya, u32(M), iters)
 	ts: [2]u64
 	mt12_gcheck(vk.GetQueryPoolResults(vkc.device, g.qpool, 0, 2, size_of(ts), &ts[0], 8, {._64, .WAIT}))

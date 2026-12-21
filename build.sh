@@ -7,7 +7,7 @@ shopt -s nullglob
 for f in shaders/*.comp shaders/gemm/*.comp shaders/gemm/vendor/*.comp; do
   n=$(basename "${f%.comp}")
   out=build/shaders/$n.spv
-  if [[ ! -f $out || $f -nt $out || shaders/common.glsl -nt $out || shaders/prologue.glsl -nt $out || shaders/rope.glsl -nt $out || shaders/moe_common.glsl -nt $out || shaders/qwen4exp_common.glsl -nt $out || shaders/iq_grids.glsl -nt $out || shaders/pulsar_mt12_common.glsl -nt $out ]]; then
+  if [[ ! -f $out || $f -nt $out || shaders/common.glsl -nt $out || shaders/prologue.glsl -nt $out || shaders/rope.glsl -nt $out || shaders/moe_common.glsl -nt $out || shaders/qwen4exp_common.glsl -nt $out || shaders/qwen4exp_gsq.glsl -nt $out || shaders/iq_grids.glsl -nt $out || shaders/pulsar_mt12_common.glsl -nt $out ]]; then
     glslc --target-env=vulkan1.3 -O -Ishaders -o "$out" "$f"
   fi
 done
@@ -25,7 +25,7 @@ if [[ ! -f build/liblfm2moe_cpu.a || cpu/lfm2moe_cpu.c -nt build/liblfm2moe_cpu.
   ar rcs build/liblfm2moe_cpu.a build/lfm2moe_cpu.o
   echo "$march" > build/liblfm2moe_cpu.march
 fi
-if [[ ! -f build/libqwen4exp_cpu.a || cpu/qwen4exp_cpu.c -nt build/libqwen4exp_cpu.a || cpu/qwen4exp_kern.h -nt build/libqwen4exp_cpu.a || "$(cat build/libqwen4exp_cpu.march 2>/dev/null)" != "$march" ]]; then
+if [[ ! -f build/libqwen4exp_cpu.a || cpu/qwen4exp_cpu.c -nt build/libqwen4exp_cpu.a || cpu/qwen4exp_kern.h -nt build/libqwen4exp_cpu.a || cpu/qwen4exp_iq_tables.h -nt build/libqwen4exp_cpu.a || "$(cat build/libqwen4exp_cpu.march 2>/dev/null)" != "$march" ]]; then
   cc -O3 -fPIE -march=$march -mf16c -fno-math-errno -c -o build/qwen4exp_cpu.o cpu/qwen4exp_cpu.c
   ar rcs build/libqwen4exp_cpu.a build/qwen4exp_cpu.o
   echo "$march" > build/libqwen4exp_cpu.march

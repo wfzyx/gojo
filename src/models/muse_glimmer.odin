@@ -3,12 +3,16 @@ package gojo_models
 // Specialized Muse Glimmer 1.5 30B backend (dense GPU+CPU layer split + DFlash 2 ready).
 //
 // Key optimizations over --generic:
-//   1. GPU layers + 202k LM head: hardware-agnostic core.gemm_q4k() (auto-selects fastest verified kernel).
-//      via 64-bit BDA (zero weight repacking, no 4 GiB VRAM cap, shared Q8_1 pre-quantization
-//      and fused barriers across Q/K/V/gate and FFN gate/up).
+//   1. GPU layers + 202k LM head: hardware-agnostic core.gemm_mat(). Q4_K tensors take the ultra-fast
+//      core.gemm_q4k() path (auto-selects fastest verified kernel); every other GSQ-RCO quant (Q2_K, Q3_K,
+//      Q5_K, Q6_K, Q4_0, Q8_0, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS, F16, F32) keeps its raw GGUF bytes in the same
+//      <= 2 GiB BDA VRAM chunks and runs through the quant_cm_f16 / generic_mv kernels. Zero weight repacking,
+//      no 4 GiB VRAM cap, shared Q8_1 pre-quantization (only when a Q4_K projection exists) and fused barriers
+//      across Q/K/V/gate and FFN gate/up.
 //   2. CPU-offloaded layers: fused AVX2/F16C Q4_K x Q8_K batched matmul (cpu/muse_cpu.c)
 //      with a persistent thread pool, reading each 144-byte Q4_K superblock ONCE across up to
 //      M tokens simultaneously (critical for DFlash 2 block-16 verification on 8 GB GPUs).
+//      Non-Q4_K CPU layers use muse_cpu_mm (row dequant -> f32 dot, same pool) for every GSQ-RCO type.
 //   3. Exact Muse Glimmer 1.5 graph: weightless embd_norm, 3:1 SWA (interleaved RoPE) / Global
 //      (NoPE) with QK-norm, full-dim sigmoid attn_gate before wo, post-attn/post-FFN RMSNorm
 //      (eps=1e-8), logit_scale, final_logit_softcapping, and always-on freeweights projection.
@@ -34,6 +38,16 @@ foreign import muse_cpu "../../build/libmuse_cpu.a"
 @(default_calling_convention = "c")
 foreign muse_cpu {
 	muse_cpu_q4k_mm :: proc(M, N, K: u32, W: [^]u8, X: [^]f32, Y: [^]f32, n_threads: i32) ---
+	// any raw-GGUF type (Q4_K is routed to the fused kernel); returns -1 for an unsupported type / row length
+	muse_cpu_mm :: proc(ty, M, N, K: u32, W: [^]u8, X: [^]f32, Y: [^]f32, n_threads: i32) -> i32 ---
+}
+
+// CPU Y[M, N] = X[M, K] @ W^T for a host-resident (zero-copy GGUF mmap) projection of any supported quant type.
+@(private = "file")
+muse_cpu_mat :: proc(W: core.GenMat, M: int, X, Y: [^]f32, threads: i32) {
+	if muse_cpu_mm(u32(W.type), u32(M), W.N, W.K, W.host_w, X, Y, threads) != 0 {
+		fmt.panicf("muse: CPU matmul does not support %v with K=%d", W.type, W.K)
+	}
 }
 
 MuseLayer :: struct {
@@ -46,7 +60,7 @@ MuseLayer :: struct {
 	post_attn_norm: u32,
 	post_ffn_norm:  u32,
 	q_norm, k_norm: u32,
-	// GPU Q4_K weight byte offsets (addressed via w_bda + byte_off)
+	// GPU weight BDA addresses (raw GGUF bytes of any GSQ-RCO type, addressed via GenMat.byte_off)
 	wq, wk, wv, wo, wgate: core.GenMat,
 	ffn_gate, ffn_up, ffn_down: core.GenMat,
 	k_off, v_off:   u32,
@@ -102,7 +116,8 @@ MuseModel :: struct {
 	p_ops:         core.Pipeline, // norms, RoPE, KV store, SwiGLU, sigmoid gate (generic_ops)
 	p_attn:        core.Pipeline, // GQA SWA/global attention (generic_attn)
 	p_dops:        core.Pipeline, // batched GPU argmax (dflash_ops op=5,6)
-	gemm:          core.GemmCtx,  // capability-driven Q4_K GEMM dispatch (zero vendor checks in model)
+	gemm:          core.GemmCtx,  // capability-driven GEMM dispatch: Q4_K fast path + multi-quant (zero vendor checks in model)
+	has_q4k:       bool,          // any GPU-resident projection is Q4_K (needs the Q8_1 activation pre-quantize)
 	fw:            core.FreeWeights,
 	work_cb:       vk.CommandBuffer,
 	pos:           u32,
@@ -205,7 +220,7 @@ muse_pack_q4k_chunks :: proc(m: ^MuseModel, up: ^core.Uploader) -> int {
 		}
 	}
 
-	// Split large Q4_K weights into <= 2 GiB VRAM chunks so AMDGPU/RADV TTM never evicts a single giant BO to GTT.
+	// Split large raw-GGUF weights (any quant type) into <= 2 GiB VRAM chunks so AMDGPU/RADV TTM never evicts a single giant BO to GTT.
 	MAX_CHUNK :: 2 << 30
 	total_bytes := 0
 	i := 0
@@ -386,7 +401,15 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 	m.p_ops = core.pipeline_create(ctx, "muse_ops", core.SPV_GEN_OPS)
 	m.p_attn = core.pipeline_create(ctx, "muse_attn", core.SPV_GEN_ATTN)
 	m.p_dops = core.pipeline_create(ctx, "muse_dops", core.SPV_DFLASH_OPS)
-	core.gemm_init(&m.gemm, ctx, want_q4k = true)
+	core.gemm_init(&m.gemm, ctx, want_q4k = true, want_multi = true)
+	// The Q8_1 pre-quantize only feeds the Q4_K kernels: skip it entirely for models without Q4_K projections.
+	m.has_q4k = m.output.type == .Q4_K
+	for &L in m.layers {
+		if !L.on_gpu do continue
+		for W in ([8]core.GenMat{L.wq, L.wk, L.wv, L.wo, L.wgate, L.ffn_gate, L.ffn_up, L.ffn_down}) {
+			if W.type == .Q4_K do m.has_q4k = true
+		}
+	}
 	core.freeweights_pipeline(&m.fw, ctx)
 	m.work_cb = core.cmd_alloc(ctx)
 	muse_reset(m)
@@ -447,13 +470,14 @@ muse_tap_index :: proc(m: ^MuseModel, il: int) -> int {
 @(private = "file")
 muse_quant_x :: proc(m: ^MuseModel, cb: vk.CommandBuffer, x_off, K, M: u32) {
 	a := &m.act
-	core.gemm_q4k_prep(&m.gemm, cb, x_off, a.xq, a.xd, a.xs, K, M)
+	if m.has_q4k do core.gemm_q4k_prep(&m.gemm, cb, x_off, a.xq, a.xd, a.xs, K, M)
 }
 
+// Projection dispatch: Q4_K -> core.gemm_q4k (via gemm_mat, identical kernels); every other type -> multi-quant kernels.
 @(private = "file")
 muse_q4k_mm :: proc(m: ^MuseModel, cb: vk.CommandBuffer, W: core.GenMat, x_off, y_off, M: u32) {
 	a := &m.act
-	core.gemm_q4k(&m.gemm, cb, W, x_off, a.xq, a.xd, a.xs, y_off, M)
+	core.gemm_mat(&m.gemm, cb, W, x_off, a.xq, a.xd, a.xs, y_off, M)
 }
 
 @(private = "file")
@@ -471,10 +495,10 @@ muse_cpu_layer :: proc(m: ^MuseModel, il: int, M: int) {
 	nh, nkv, hd := int(m.n_head), int(m.n_kv), int(m.hd)
 
 	core.cpu_rmsnorm(m.hx, m.hxn, L.h_attn_norm, D, M, m.eps)
-	muse_cpu_q4k_mm(u32(M), L.wq.N, L.wq.K, L.wq.host_w, raw_data(m.hxn), raw_data(m.hq), m.cpu_threads)
-	muse_cpu_q4k_mm(u32(M), L.wk.N, L.wk.K, L.wk.host_w, raw_data(m.hxn), raw_data(m.hk), m.cpu_threads)
-	muse_cpu_q4k_mm(u32(M), L.wv.N, L.wv.K, L.wv.host_w, raw_data(m.hxn), raw_data(m.hv), m.cpu_threads)
-	muse_cpu_q4k_mm(u32(M), L.wgate.N, L.wgate.K, L.wgate.host_w, raw_data(m.hxn), raw_data(m.hagate), m.cpu_threads)
+	muse_cpu_mat(L.wq, M, raw_data(m.hxn), raw_data(m.hq), m.cpu_threads)
+	muse_cpu_mat(L.wk, M, raw_data(m.hxn), raw_data(m.hk), m.cpu_threads)
+	muse_cpu_mat(L.wv, M, raw_data(m.hxn), raw_data(m.hv), m.cpu_threads)
+	muse_cpu_mat(L.wgate, M, raw_data(m.hxn), raw_data(m.hagate), m.cpu_threads)
 
 	core.cpu_rope(m.hq, L.h_q_norm, nil, nh, hd, M, int(m.pos), false, L.use_rope, m.rope_base, m.eps)
 	core.cpu_rope(m.hk, L.h_k_norm, nil, nkv, hd, M, int(m.pos), false, L.use_rope, m.rope_base, m.eps)
@@ -522,18 +546,18 @@ muse_cpu_layer :: proc(m: ^MuseModel, il: int, M: int) {
 		}
 	}
 
-	muse_cpu_q4k_mm(u32(M), L.wo.N, L.wo.K, L.wo.host_w, raw_data(m.hmid), raw_data(m.hop), m.cpu_threads)
+	muse_cpu_mat(L.wo, M, raw_data(m.hmid), raw_data(m.hop), m.cpu_threads)
 	core.cpu_rmsnorm(m.hop, m.hx, L.h_post_attn_norm, D, M, m.post_norm_eps, m.hx)
 
 	core.cpu_rmsnorm(m.hx, m.hxn, L.h_ffn_norm, D, M, m.eps)
-	muse_cpu_q4k_mm(u32(M), L.ffn_gate.N, L.ffn_gate.K, L.ffn_gate.host_w, raw_data(m.hxn), raw_data(m.hfg), m.cpu_threads)
-	muse_cpu_q4k_mm(u32(M), L.ffn_up.N, L.ffn_up.K, L.ffn_up.host_w, raw_data(m.hxn), raw_data(m.hfu), m.cpu_threads)
+	muse_cpu_mat(L.ffn_gate, M, raw_data(m.hxn), raw_data(m.hfg), m.cpu_threads)
+	muse_cpu_mat(L.ffn_up, M, raw_data(m.hxn), raw_data(m.hfu), m.cpu_threads)
 	nff := int(m.n_ff)
 	for i in 0 ..< M * nff {
 		g := m.hfg[i]
 		m.hfh[i] = (g / (1.0 + math.exp(-g))) * m.hfu[i]
 	}
-	muse_cpu_q4k_mm(u32(M), L.ffn_down.N, L.ffn_down.K, L.ffn_down.host_w, raw_data(m.hfh), raw_data(m.hop), m.cpu_threads)
+	muse_cpu_mat(L.ffn_down, M, raw_data(m.hfh), raw_data(m.hop), m.cpu_threads)
 	core.cpu_rmsnorm(m.hop, m.hx, L.h_post_ffn_norm, D, M, m.post_norm_eps, m.hx)
 
 	if m.fw.loaded && il < len(m.fw.layers) && m.fw.layers[il].n_dir > 0 {
@@ -696,7 +720,7 @@ muse_forward_impl :: proc(m: ^MuseModel, toks: []i32, all_logits: bool, transfor
 		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &ub, 0, nil, 0, nil)
 	}
 
-	// 3. Final norm + Q4_K LM head (+ GPU argmax or full logit readback)
+	// 3. Final norm + LM head (Q4_K fast path or any GSQ-RCO quant) (+ GPU argmax or full logit readback)
 	n_out_toks := all_logits ? M : 1
 	if all_logits {
 		muse_rmsnorm(m, cb, a.x, a.xn, m.output_norm, m.n_embd, M)
@@ -1402,16 +1426,16 @@ muse_dflash2_inject_and_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, n_inj: in
 		core.cmd_barrier(cb)
 	}
 
-	// 3. Final norm + selector_hidden + shared target Q4_K LM head for positions 1..B-1
+	// 3. Final norm + selector_hidden + shared target LM head for positions 1..B-1
 	df2_rmsnorm(df, cb, df.a_x, df.a_xn, df.output_norm, df.n_embd, B)
 	df2_quant_x(df, cb, df.a_xn, df.n_embd, B)
 	df2_q8_mm(df, cb, df.sel_hidden, df.a_gate, B)
 	core.cmd_barrier(cb)
 
-	// Run shared target m.output via BDA (hardware-agnostic core.gemm_q4k)
+	// Run shared target m.output via BDA (hardware-agnostic core.gemm_mat: Q4_K fast path or any GSQ-RCO quant)
 	M_lm := B - 1
-	core.gemm_q4k_prep(&m.gemm, cb, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, df.n_embd, M_lm)
-	core.gemm_q4k(&m.gemm, cb, m.output, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, df.a_logits, M_lm)
+	core.gemm_mat_prep(&m.gemm, cb, m.output, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, M_lm)
+	core.gemm_mat(&m.gemm, cb, m.output, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, df.a_logits, M_lm)
 	core.cmd_barrier(cb)
 
 	// Readback gate [B, rank] + logits [B-1, V] in one submit

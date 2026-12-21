@@ -7,22 +7,52 @@
 //   meta : Q4_K/Q5_K 16 B (d, dmin, scales[12]); Q6_K 16 B (scales[16]); IQ4_XS 8 B (d, scales_h, scales_l[4])
 //   d2   : Q6_K only, f16 d (2 B per block)
 // Block b of a matrix = row * (K / 256) + superblock.
+//
+// GSQ-RCO mixed-precision GGUFs also use Q4_0, Q2_K, Q3_K, IQ4_NL, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S ("raw" types).
+// Those matrices keep the native GGUF row-major block layout (no field split) in the `qs` array; their dot products
+// dequantise a 256-element superblock to f32 (exact ggml grids, qwen4exp_iq_tables.h) and multiply with the Q8 activation.
 #pragma once
 #include <immintrin.h>
 #include <stdint.h>
 #include <string.h>
+#include "qwen4exp_iq_tables.h"
 
-enum { QX_Q4_K = 12, QX_Q5_K = 13, QX_Q6_K = 14, QX_IQ4_XS = 23 };
+enum {
+    QX_Q4_0 = 2, QX_Q2_K = 10, QX_Q3_K = 11, QX_Q4_K = 12, QX_Q5_K = 13, QX_Q6_K = 14, QX_IQ2_XXS = 16, QX_IQ2_XS = 17,
+    QX_IQ3_XXS = 18, QX_IQ4_NL = 20, QX_IQ3_S = 21, QX_IQ2_S = 22, QX_IQ4_XS = 23,
+};
+
+// types stored as native GGUF blocks (everything but the four field-split fast types)
+static inline int qx_is_raw(int t) { return t != QX_Q4_K && t != QX_Q5_K && t != QX_Q6_K && t != QX_IQ4_XS; }
 
 typedef struct { uint32_t qs, qh, meta, d2; } qx_mat; // byte offsets of the field arrays inside an expert record
 
-static inline int qx_native_bytes(int t) { return t == QX_Q4_K ? 144 : t == QX_Q5_K ? 176 : t == QX_Q6_K ? 210 : 136; }
+// bytes of 256 elements in the native GGUF layout (Q4_0 / IQ4_NL: eight 18-byte blocks of 32)
+static inline int qx_native_bytes(int t) {
+    switch (t) {
+    case QX_Q4_K: return 144;
+    case QX_Q5_K: return 176;
+    case QX_Q6_K: return 210;
+    case QX_Q4_0: case QX_IQ4_NL: return 144;
+    case QX_Q2_K: return 84;
+    case QX_Q3_K: case QX_IQ3_S: return 110;
+    case QX_IQ2_XXS: return 66;
+    case QX_IQ2_XS: return 74;
+    case QX_IQ2_S: return 82;
+    case QX_IQ3_XXS: return 98;
+    default: return 136; // IQ4_XS
+    }
+}
 static inline int qx_qh_bytes(int t) { return t == QX_Q5_K ? 32 : t == QX_Q6_K ? 64 : 0; }
 static inline int qx_meta_bytes(int t) { return t == QX_IQ4_XS ? 8 : 16; }
 static inline int qx_d2_bytes(int t) { return t == QX_Q6_K ? 2 : 0; }
 
 // Field layout of a matrix of nb blocks starting at byte `off`; returns the end offset (16-byte aligned).
 static inline uint32_t qx_layout(int t, uint32_t nb, uint32_t off, qx_mat *m) {
+    if (qx_is_raw(t)) { // native blocks in one array
+        m->qs = off; m->qh = m->meta = m->d2 = 0;
+        return (off + nb * (uint32_t)qx_native_bytes(t) + 15) & ~15u;
+    }
     m->qs = off; off += nb * 128;
     m->qh = off; off += nb * qx_qh_bytes(t);
     m->meta = off; off += nb * qx_meta_bytes(t);
@@ -33,6 +63,7 @@ static inline uint32_t qx_layout(int t, uint32_t nb, uint32_t off, qx_mat *m) {
 // Split nb native blocks into the field arrays.
 static inline void qx_repack(int t, const uint8_t *src, uint32_t nb, uint8_t *base, qx_mat m) {
     const int nbytes = qx_native_bytes(t);
+    if (qx_is_raw(t)) { memcpy(base + m.qs, src, (size_t)nb * nbytes); return; }
     for (uint32_t b = 0; b < nb; b++) {
         const uint8_t *s = src + (size_t)b * nbytes;
         switch (t) {
@@ -210,6 +241,138 @@ static inline float qx_dot_iq4xs(const uint8_t *base, qx_mat m, int b0, int nsb,
     return qx_hsum(acc);
 }
 
+// ---- raw (native GGUF layout) types: dequantise one 256-element superblock (exactly ggml's dequantize_row_*) ----
+static inline float qx_sgn(uint32_t signs, int j) { return (signs >> j) & 1u ? -1.0f : 1.0f; }
+
+// 8 consecutive grid values of ggml's 64-bit iq2 grids (stored as lo/hi u32 pairs) / one iq3 u32 grid entry
+static inline uint8_t qx_gb(const uint32_t *grid32, int idx, int j) { return (uint8_t)(grid32[idx] >> (8 * j)); }
+
+static inline void qx_deq256(int t, const uint8_t *s, float *y) {
+    switch (t) {
+    case QX_Q4_0: case QX_IQ4_NL:
+        for (int b = 0; b < 8; b++) {
+            const float d = qx_h2f(s + b * 18);
+            for (int j = 0; j < 16; j++) {
+                const int lo = s[b * 18 + 2 + j] & 0xF, hi = s[b * 18 + 2 + j] >> 4;
+                y[b * 32 + j] = t == QX_Q4_0 ? d * (lo - 8) : d * qx_kvalues_iq4nl[lo];
+                y[b * 32 + 16 + j] = t == QX_Q4_0 ? d * (hi - 8) : d * qx_kvalues_iq4nl[hi];
+            }
+        }
+        break;
+    case QX_Q2_K: { // scales[16], qs[64], d, dmin
+        const float d = qx_h2f(s + 80), dmin = qx_h2f(s + 82);
+        for (int n = 0; n < 2; n++)
+            for (int jq = 0; jq < 4; jq++)
+                for (int l = 0; l < 32; l++) {
+                    const int sc = s[8 * n + 2 * jq + (l >> 4)];
+                    y[128 * n + 32 * jq + l] = d * (sc & 15) * ((s[16 + 32 * n + l] >> (2 * jq)) & 3) - dmin * (sc >> 4);
+                }
+        break;
+    }
+    case QX_Q3_K: { // hmask[32], qs[64], scales[12], d
+        const float d = qx_h2f(s + 108);
+        for (int n = 0; n < 2; n++)
+            for (int jq = 0; jq < 4; jq++)
+                for (int l = 0; l < 32; l++) {
+                    const int is = 8 * n + 2 * jq + (l >> 4), grp = is >> 2, i4 = is & 3;
+                    const int lo = grp >= 2 ? s[96 + (grp & 1) * 4 + i4] >> 4 : s[96 + (grp & 1) * 4 + i4] & 15;
+                    const int sc = (lo | (((s[104 + i4] >> (2 * grp)) & 3) << 4)) - 32;
+                    const int q = ((s[32 + 32 * n + l] >> (2 * jq)) & 3) - (((s[l] >> (4 * n + jq)) & 1) ? 0 : 4);
+                    y[128 * n + 32 * jq + l] = d * sc * q;
+                }
+        break;
+    }
+    case QX_IQ2_XXS: { // d, then per 32 elements two u32: 4 grid indices | 4 x 7-bit signs, 4-bit scale
+        const float d = qx_h2f(s);
+        for (int ib = 0; ib < 8; ib++) {
+            uint32_t a0, a1;
+            memcpy(&a0, s + 2 + 8 * ib, 4);
+            memcpy(&a1, s + 6 + 8 * ib, 4);
+            const float db = d * (0.5f + (a1 >> 28)) * 0.25f;
+            for (int l = 0; l < 4; l++) {
+                const int gi = (a0 >> (8 * l)) & 255;
+                const uint32_t sg = qx_ksigns_iq2xs[(a1 >> (7 * l)) & 127];
+                for (int j = 0; j < 8; j++) y[32 * ib + 8 * l + j] = db * qx_gb(qx_iq2xxs_grid, 2 * gi + (j >> 2), j & 3) * qx_sgn(sg, j);
+            }
+        }
+        break;
+    }
+    case QX_IQ2_XS: { // d, u16 qs[32] (9-bit grid index | 7-bit signs), scales[8]
+        const float d = qx_h2f(s);
+        for (int ib = 0; ib < 8; ib++)
+            for (int l = 0; l < 4; l++) {
+                uint16_t q;
+                memcpy(&q, s + 2 + 2 * (4 * ib + l), 2);
+                const float db = d * (0.5f + (l < 2 ? s[66 + ib] & 15 : s[66 + ib] >> 4)) * 0.25f;
+                const uint32_t sg = qx_ksigns_iq2xs[q >> 9];
+                for (int j = 0; j < 8; j++) y[32 * ib + 8 * l + j] = db * qx_gb(qx_iq2xs_grid, 2 * (q & 511) + (j >> 2), j & 3) * qx_sgn(sg, j);
+            }
+        break;
+    }
+    case QX_IQ2_S: { // d, qs[32], signs[32], qh[8], scales[8]
+        const float d = qx_h2f(s);
+        for (int ib = 0; ib < 8; ib++)
+            for (int l = 0; l < 4; l++) {
+                const float db = d * (0.5f + (l < 2 ? s[74 + ib] & 15 : s[74 + ib] >> 4)) * 0.25f;
+                const int gi = s[2 + 4 * ib + l] | ((s[66 + ib] << (8 - 2 * l)) & 0x300);
+                const uint32_t sg = s[34 + 4 * ib + l];
+                for (int j = 0; j < 8; j++) y[32 * ib + 8 * l + j] = db * qx_gb(qx_iq2s_grid, 2 * gi + (j >> 2), j & 3) * qx_sgn(sg, j);
+            }
+        break;
+    }
+    case QX_IQ3_XXS: { // d, qs[64], u32 scales_and_signs[8]
+        const float d = qx_h2f(s);
+        for (int ib = 0; ib < 8; ib++) {
+            uint32_t aux;
+            memcpy(&aux, s + 66 + 4 * ib, 4);
+            const float db = d * (0.5f + (aux >> 28)) * 0.5f;
+            for (int l = 0; l < 4; l++) {
+                const uint32_t sg = qx_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+                for (int j = 0; j < 8; j++) y[32 * ib + 8 * l + j] = db * qx_gb(qx_iq3xxs_grid, s[2 + 8 * ib + 2 * l + (j >> 2)], j & 3) * qx_sgn(sg, j);
+            }
+        }
+        break;
+    }
+    default: { // QX_IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
+        const float d = qx_h2f(s);
+        for (int ib = 0; ib < 8; ib++) {
+            const int sc = ib & 1 ? s[106 + (ib >> 1)] >> 4 : s[106 + (ib >> 1)] & 15;
+            const float db = d * (1 + 2 * sc);
+            for (int l = 0; l < 4; l++) {
+                const uint32_t sg = s[74 + 4 * ib + l];
+                for (int j = 0; j < 8; j++) {
+                    const int hf = j >> 2;
+                    const int gi = s[2 + 8 * ib + 2 * l + hf] | ((s[66 + ib] << (8 - 2 * l - hf)) & 256);
+                    y[32 * ib + 8 * l + j] = db * qx_gb(qx_iq3s_grid, gi, j & 3) * qx_sgn(sg, j);
+                }
+            }
+        }
+        break;
+    }
+    }
+}
+
+// Raw types: row of K elements dequantised superblock by superblock, then dotted with the Q8 activation.
+static inline float qx_dot_raw(int t, const uint8_t *base, qx_mat m, int row, int K, qx_act y) {
+    const int nsb = K / 256, bb = qx_native_bytes(t);
+    const uint8_t *src = base + m.qs + (size_t)row * nsb * bb;
+    __m256 acc = _mm256_setzero_ps();
+    float w[256] __attribute__((aligned(32)));
+    for (int sb = 0; sb < nsb; sb++) {
+        qx_deq256(t, src + (size_t)sb * bb, w);
+        for (int g = 0; g < 8; g++) {
+            const int yb = sb * 8 + g;
+            __m256 a = _mm256_setzero_ps();
+            for (int j = 0; j < 32; j += 8) {
+                const __m256i q = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(y.q + yb * 32 + j)));
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(w + g * 32 + j), _mm256_cvtepi32_ps(q), a);
+            }
+            acc = _mm256_fmadd_ps(a, _mm256_set1_ps(y.d[yb]), acc);
+        }
+    }
+    return qx_hsum(acc);
+}
+
 // Row `row` of a matrix of type t with K columns.
 static inline float qx_dot(int t, const uint8_t *base, qx_mat m, int row, int K, qx_act y) {
     const int nsb = K / 256;
@@ -217,7 +380,8 @@ static inline float qx_dot(int t, const uint8_t *base, qx_mat m, int row, int K,
     case QX_Q4_K: return qx_dot_q45k(base, m, row * nsb, nsb, y, 0);
     case QX_Q5_K: return qx_dot_q45k(base, m, row * nsb, nsb, y, 1);
     case QX_Q6_K: return qx_dot_q6k(base, m, row * nsb, nsb, y);
-    default: return qx_dot_iq4xs(base, m, row * nsb, nsb, y);
+    case QX_IQ4_XS: return qx_dot_iq4xs(base, m, row * nsb, nsb, y);
+    default: return qx_dot_raw(t, base, m, row, K, y); // GSQ-RCO types
     }
 }
 
@@ -225,6 +389,11 @@ static inline float qx_dot(int t, const uint8_t *base, qx_mat m, int row, int K,
 static inline void qx_pf_row(int t, const uint8_t *base, qx_mat m, int row, int K) {
     const int nsb = K / 256;
     const size_t b = (size_t)row * nsb;
+    if (qx_is_raw(t)) {
+        const int bb = qx_native_bytes(t);
+        for (int c = 0; c < nsb * bb; c += 64) _mm_prefetch((const char *)base + m.qs + b * bb + c, _MM_HINT_T0);
+        return;
+    }
     for (int c = 0; c < nsb * 128; c += 64) _mm_prefetch((const char *)base + m.qs + b * 128 + c, _MM_HINT_T0);
     const int qhb = qx_qh_bytes(t);
     for (int c = 0; c < nsb * qhb; c += 64) _mm_prefetch((const char *)base + m.qh + b * qhb + c, _MM_HINT_T0);

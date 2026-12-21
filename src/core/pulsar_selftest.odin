@@ -249,6 +249,11 @@ pulsar_check_gpu_parity :: proc(vkc: ^VkCtx, kind: MT12_Kind) -> (fails: int) {
 			best_name = name
 		}
 	}
+	if tn := os.get_env("GOJO_PULSAR_TENSOR", context.temp_allocator); tn != "" { // pick a specific tensor (perf experiments)
+		if ti, found := &g.tensors[tn]; found && ti.type == ty {
+			best, best_name = ti, tn
+		}
+	}
 	if best == nil {
 		check(&fails, false, "no %v tensor", kind)
 		return
@@ -275,7 +280,7 @@ pulsar_check_gpu_parity :: proc(vkc: ^VkCtx, kind: MT12_Kind) -> (fails: int) {
 	}
 	GB :: 1.0e9
 	for M in ([?]int{1, 3, 8, 11, 16}) {
-		ITERS :: 100
+		ITERS :: 300
 		ms := mt12_gpu_matmul(&gctx, &gt, x[:M * cols], y_gpu[:M * rows], M, ITERS)
 		max_abs, num, den: f64
 		for i in 0 ..< rows * M {

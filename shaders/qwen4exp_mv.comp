@@ -2,6 +2,8 @@
 // Qwen4 matvec: y = W x for the quantisations Qwen4 uses, weights addressed by 64-bit device address.
 //   TYPE 8 Q8_0 (repacked: 32-byte qs blocks, f16 scales apart), 12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS (field arrays,
 //   see cpu/qx_kern.h), 30 BF16 (row-major).
+//   GSQ-RCO types (raw GGUF blocks, matrix at byte offset a): 2 Q4_0, 10 Q2_K, 11 Q3_K, 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS,
+//   20 IQ4_NL, 21 IQ3_S, 22 IQ2_S (qwen4exp_gsq.glsl). MODE 2: gate uses TYPE, up TYPE1.
 //   MODE 0: dense            y[r] = epi(scale * W[r] x)       (silu on rows < n_silu, * sigmoid(act[mul_off]))
 //   MODE 1: dense SwiGLU     y[r] = silu(W[r] x) * W[r + N] x
 //   MODE 2: expert gate/up   y[k][r] = silu(G[r] x) * U[r] x     (expert of top-k slot k = workgroup y)
@@ -15,6 +17,7 @@
 #include "common.glsl"
 #include "moe_common.glsl"
 #include "qwen4exp_common.glsl"
+#include "qwen4exp_gsq.glsl"
 layout(local_size_x_id = 6) in;
 layout(constant_id = 0) const uint TYPE = 8;
 layout(constant_id = 1) const uint MODE = 0;
@@ -23,6 +26,7 @@ layout(constant_id = 3) const uint ACC = 0;
 layout(constant_id = 4) const uint NT = 1;
 layout(constant_id = 5) const uint XG = 0;
 layout(constant_id = 6) const uint WG_X = 256;
+layout(constant_id = 7) const uint TYPE1 = 8; // MODE 2: the up matrix's type (gate/up may differ in a GSQ-RCO model)
 
 layout(push_constant) uniform PC {
     uvec2 addr; uint K, N;
@@ -37,7 +41,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BU
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BU2 { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BH { float16_t v[]; };
 
-const bool NEED_XSUM = (TYPE == 12 || TYPE == 13);
+const bool NEED_XSUM = (TYPE == 12 || TYPE == 13 || (MODE == 2 && (TYPE1 == 12 || TYPE1 == 13)));
 // Stride 17 vec4 per 64-element chunk: odd stride avoids 32-way shared-memory bank conflicts on NVIDIA,
 // and slot 16 holds the two 32-value sums when NEED_XSUM is true (Q4_K / Q5_K).
 const uint XSTRIDE = 17u;
@@ -46,7 +50,7 @@ shared float red[8][8][NT][2];
 
 const int KV_IQ4_C[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
 // IQ4_XS values from shared memory: a constant array indexed per lane by data is serialised on NVIDIA
-shared float KV_IQ4[TYPE == 23 ? 16 : 1];
+shared float KV_IQ4[(TYPE == 23 || (MODE == 2 && TYPE1 == 23)) ? 16 : 1];
 
 uint g_in;   // x of column 0 (f32 units)
 uint g_cin;  // column stride
@@ -70,8 +74,19 @@ vec4 bytes4s(uint v) { return vec4(bitfieldExtract(int(v), 0, 8), bitfieldExtrac
 vec4 nib4(uint v, uint sh) { return vec4((v >> sh) & 0xFu, (v >> (sh + 8u)) & 0xFu, (v >> (sh + 16u)) & 0xFu, (v >> (sh + 24u)) & 0xFu); }
 
 // acc[n] += dot of 64 weights (chunk c of row r) with column n of x
-void dot64(uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, inout float acc[NT]) {
-    if (TYPE == 8) {
+// GSQ-RCO raw-GGUF types (see qwen4exp_gsq.glsl): 64 elements decoded one by one (correctness first, not a fast path)
+void dot64_gsq(uint ty, uint64_t base, uint a, uint r, uint c, inout float acc[NT]) {
+    GsqRef w = GsqRef(base + uint64_t(a));
+    const uint rb = r * gsq_rowbytes(ty, pc.K);
+    for (uint e = 0; e < 64u; e++) {
+        const float v = gsq_elem(w, ty, rb, c * 64u + e);
+        [[unroll]] for (uint n = 0; n < NT; n++) acc[n] += v * XV(n, c, e >> 2u)[e & 3u];
+    }
+}
+
+void dot64(uint ty, uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, inout float acc[NT]) {
+    if (gsq_is(ty)) { dot64_gsq(ty, base, a, r, c, acc); return; }
+    if (ty == 8) {
         const uint blk = r * (pc.K / 32u) + 2u * c;
         BU4 q = BU4(base + a);
         [[unroll]] for (uint h = 0; h < 2; h++) {
@@ -86,7 +101,7 @@ void dot64(uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, ino
             [[unroll]] for (uint n = 0; n < NT; n++) acc[n] += d * t[n];
         }
         return;
-    } else if (TYPE == 30) {
+    } else if (ty == 30) {
         BU4 q = BU4(base + a);
         const uint i0 = (r * pc.K + 64u * c) / 8u;
         [[unroll]] for (uint u = 0; u < 8; u++) {
@@ -100,11 +115,11 @@ void dot64(uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, ino
     const uint nsb = pc.K / 256u;
     const uint blk = r * nsb + c / 4u;
     const uint g = c & 3u;
-    if (TYPE == 12 || TYPE == 13) {
+    if (ty == 12 || ty == 13) {
         BU4 q = BU4(base + a);
         const uvec4 qs0 = q.v[blk * 8u + 2u * g], qs1 = q.v[blk * 8u + 2u * g + 1u];
         uvec4 qh0 = uvec4(0), qh1 = uvec4(0);
-        if (TYPE == 13) { BU4 h = BU4(base + b_); qh0 = h.v[blk * 2u]; qh1 = h.v[blk * 2u + 1u]; }
+        if (ty == 13) { BU4 h = BU4(base + b_); qh0 = h.v[blk * 2u]; qh1 = h.v[blk * 2u + 1u]; }
         const uvec4 m = BU4(base + cc).v[blk];
         const vec2 dm = unpackHalf2x16(m.x);
         // scales bytes 0..11 live in m.y, m.z, m.w
@@ -126,7 +141,7 @@ void dot64(uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, ino
             // 4 bytes: low nibbles = values 4w.., high nibbles = values 32 + 4w..
             const uint qw = w < 4 ? qs0[w] : qs1[w - 4];
             vec4 lo = nib4(qw, 0u), hi = nib4(qw, 4u);
-            if (TYPE == 13) {
+            if (ty == 13) {
                 const uint hw = w < 4 ? qh0[w] : qh1[w - 4];
                 lo += 16.0 * vec4((hw >> j0) & 1u, (hw >> (8u + j0)) & 1u, (hw >> (16u + j0)) & 1u, (hw >> (24u + j0)) & 1u);
                 hi += 16.0 * vec4((hw >> j1) & 1u, (hw >> (8u + j1)) & 1u, (hw >> (16u + j1)) & 1u, (hw >> (24u + j1)) & 1u);
@@ -138,7 +153,7 @@ void dot64(uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, ino
             acc[n] += sc[0] * s0[n] - mn[0] * xs.x + sc[1] * s1[n] - mn[1] * xs.y;
         }
         return;
-    } else if (TYPE == 14) {
+    } else if (ty == 14) {
         const uint n_ = g >> 1, part = g & 1u;
         BU4 q = BU4(base + a);
         const uvec4 ql0[2] = uvec4[2](q.v[blk * 8u + 4u * n_], q.v[blk * 8u + 4u * n_ + 1u]);
@@ -194,7 +209,7 @@ void dot64(uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, ino
 }
 
 void main() {
-    if (TYPE == 23) {
+    if (TYPE == 23 || (MODE == 2 && TYPE1 == 23)) {
         if (gl_LocalInvocationID.x < 16u) KV_IQ4[gl_LocalInvocationID.x] = float(KV_IQ4_C[gl_LocalInvocationID.x]);
         barrier();
     }
@@ -280,9 +295,9 @@ void main() {
         float s0[NT], s1[NT];
         [[unroll]] for (uint n = 0; n < NT; n++) { s0[n] = 0.0; s1[n] = 0.0; }
         for (uint c = gi * LPR + li; c < NC; c += LPR * G) {
-            dot64(base, pc.a0, pc.b0, pc.c0, pc.d0, r, c, s0);
-            if (MODE == 1) dot64(base, pc.a0, pc.b0, pc.c0, pc.d0, r + pc.N, c, s1);
-            if (MODE == 2) dot64(base, pc.a1, pc.b1, pc.c1, pc.d1, r, c, s1);
+            dot64(TYPE, base, pc.a0, pc.b0, pc.c0, pc.d0, r, c, s0);
+            if (MODE == 1) dot64(TYPE, base, pc.a0, pc.b0, pc.c0, pc.d0, r + pc.N, c, s1);
+            if (MODE == 2) dot64(TYPE1, base, pc.a1, pc.b1, pc.c1, pc.d1, r, c, s1);
         }
         [[unroll]] for (uint n = 0; n < NT; n++) {
             for (uint o = LPR / 2u; o > 0u; o >>= 1) {

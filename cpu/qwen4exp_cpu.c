@@ -18,7 +18,7 @@
 #include <time.h>
 
 typedef struct {
-    uint32_t gu_t, dn_t;     // ggml types of gate/up and of down
+    uint32_t gu_t, up_t, dn_t; // ggml types of gate, of up (GSQ-RCO: may differ from gate) and of down
     qx_mat gate, up, down;   // field offsets inside the expert record
 } qx_layer;
 
@@ -158,12 +158,12 @@ static void *worker(void *arg) {
                 const int rp = r + PF_ROWS;
                 if (rp < r1) {
                     qx_pf_row(L->gu_t, eb[g0[rp / F]], L->gate, rp % F, K);
-                    qx_pf_row(L->gu_t, eb[g0[rp / F]], L->up, rp % F, K);
+                    qx_pf_row(L->up_t, eb[g0[rp / F]], L->up, rp % F, K);
                 }
                 for (int p = g0[g]; p < g0[g + 1]; p++) {
                     const qx_act xa = {xq[pt[p]], xd[pt[p]], xs[pt[p]]};
                     const float gv = qx_dot(L->gu_t, eb[p], L->gate, row, K, xa);
-                    const float uv = qx_dot(L->gu_t, eb[p], L->up, row, K, xa);
+                    const float uv = qx_dot(L->up_t, eb[p], L->up, row, K, xa);
                     hp_shared[p][row] = silu(gv) * uv;
                 }
             }
@@ -251,8 +251,8 @@ void qx_cpu_phases(uint64_t ph[5]) { for (int i = 0; i < 5; i++) ph[i] = atomic_
 uint32_t qx_layout_c(uint32_t t, uint32_t nb, uint32_t off, qx_mat *m) { return qx_layout((int)t, nb, off, m); }
 void qx_repack_c(uint32_t t, const uint8_t *src, uint32_t nb, uint8_t *base, const qx_mat *m) { qx_repack((int)t, src, nb, base, *m); }
 
-// Host-side row dequantisation for the token embedding (Q5_K / Q4_K / Q6_K rows, native layout) and the PLE table
-// (IQ4_NL), so the GPU never has to hold either.
+// Host-side row dequantisation for the token embedding and the PLE table (native layout, any supported type), so the
+// GPU never has to hold either.
 static void deq_q45k_block(const uint8_t *s, float *y, int q5) {
     const float d = qx_h2f(s), dmin = qx_h2f(s + 2);
     const uint8_t *sc = s + 4, *qh = s + 16, *qs = q5 ? s + 48 : s + 16;
@@ -269,17 +269,61 @@ static void deq_q45k_block(const uint8_t *s, float *y, int q5) {
     }
 }
 
+// Row dequantisation (f32) of n elements of any type the model can use: the fast K-quants and every GSQ-RCO type
+// (token embedding and PLE rows, and requantising mixed-type dense concatenations on the host).
 void qx_dequant_row(uint32_t t, const uint8_t *src, float *y, int n) {
-    if (t == 20) { // IQ4_NL: 18-byte blocks of 32
+    switch (t) {
+    case 0: memcpy(y, src, (size_t)n * 4); return; // F32
+    case 1: for (int i = 0; i < n; i++) y[i] = qx_h2f(src + 2 * i); return; // F16
+    case 30: // BF16
+        for (int i = 0; i < n; i++) {
+            uint32_t u = (uint32_t)src[2 * i] << 16 | (uint32_t)src[2 * i + 1] << 24;
+            memcpy(&y[i], &u, 4);
+        }
+        return;
+    case 2: case 20: // Q4_0 / IQ4_NL: 18-byte blocks of 32
         for (int b = 0; b < n / 32; b++) {
             const uint8_t *s = src + b * 18;
             const float d = qx_h2f(s);
             for (int j = 0; j < 16; j++) {
-                y[b * 32 + j] = d * qx_kvalues_iq4nl[s[2 + j] & 0xF];
-                y[b * 32 + 16 + j] = d * qx_kvalues_iq4nl[s[2 + j] >> 4];
+                const int lo = s[2 + j] & 0xF, hi = s[2 + j] >> 4;
+                y[b * 32 + j] = t == 2 ? d * (lo - 8) : d * qx_kvalues_iq4nl[lo];
+                y[b * 32 + 16 + j] = t == 2 ? d * (hi - 8) : d * qx_kvalues_iq4nl[hi];
             }
         }
         return;
+    case 3: // Q4_1: d, m, 16 bytes
+        for (int b = 0; b < n / 32; b++) {
+            const uint8_t *s = src + b * 20;
+            const float d = qx_h2f(s), mn = qx_h2f(s + 2);
+            for (int j = 0; j < 16; j++) {
+                y[b * 32 + j] = d * (s[4 + j] & 0xF) + mn;
+                y[b * 32 + 16 + j] = d * (s[4 + j] >> 4) + mn;
+            }
+        }
+        return;
+    case 6: case 7: { // Q5_0 (d, qh[4], qs[16]) / Q5_1 (d, m, qh[4], qs[16])
+        const int hb = t == 6 ? 22 : 24, o = t == 6 ? 6 : 8;
+        for (int b = 0; b < n / 32; b++) {
+            const uint8_t *s = src + b * hb;
+            const float d = qx_h2f(s), mn = t == 7 ? qx_h2f(s + 2) : 0.0f;
+            uint32_t qh;
+            memcpy(&qh, s + (t == 6 ? 2 : 4), 4);
+            for (int j = 0; j < 16; j++) {
+                const int lo = (s[o + j] & 0xF) | (((qh >> j) & 1) << 4), hi = (s[o + j] >> 4) | (((qh >> (j + 16)) & 1) << 4);
+                y[b * 32 + j] = t == 6 ? d * (lo - 16) : d * lo + mn;
+                y[b * 32 + 16 + j] = t == 6 ? d * (hi - 16) : d * hi + mn;
+            }
+        }
+        return;
+    }
+    case 8: // Q8_0: 34-byte blocks of 32
+        for (int b = 0; b < n / 32; b++) {
+            const float d = qx_h2f(src + b * 34);
+            for (int j = 0; j < 32; j++) y[b * 32 + j] = d * (int8_t)src[b * 34 + 2 + j];
+        }
+        return;
+    default: break;
     }
     for (int b = 0; b < n / 256; b++) {
         const uint8_t *s = src + (size_t)b * qx_native_bytes((int)t);
@@ -298,6 +342,21 @@ void qx_dequant_row(uint32_t t, const uint8_t *src, float *y, int n) {
                     o[128 * n2 + l + 64] = d * sc[8 * n2 + is + 4] * (((L0 >> 4) | (((H >> 4) & 3) << 4)) - 32);
                     o[128 * n2 + l + 96] = d * sc[8 * n2 + is + 6] * (((L1 >> 4) | (((H >> 6) & 3) << 4)) - 32);
                 }
-        }
+        } else if (t == QX_IQ4_XS) {
+            const float d = qx_h2f(s);
+            uint16_t sh;
+            memcpy(&sh, s + 2, 2);
+            for (int sb = 0; sb < 8; sb++) {
+                const int ls = (((s[4 + sb / 2] >> (4 * (sb % 2))) & 0xF) | (((sh >> (2 * sb)) & 3) << 4)) - 32;
+                for (int j = 0; j < 16; j++) {
+                    o[32 * sb + j] = d * ls * qx_kvalues_iq4nl[s[8 + 16 * sb + j] & 0xF];
+                    o[32 * sb + 16 + j] = d * ls * qx_kvalues_iq4nl[s[8 + 16 * sb + j] >> 4];
+                }
+            }
+        } else qx_deq256((int)t, s, o); // Q2_K, Q3_K, IQ2_*, IQ3_*
     }
 }
+
+// Layout queries for the host program (so the Odin side does not duplicate the per-type tables).
+uint32_t qx_native_bytes_c(uint32_t t) { return (uint32_t)qx_native_bytes((int)t); } // bytes of 256 elements
+uint32_t qx_is_raw_c(uint32_t t) { return (uint32_t)qx_is_raw((int)t); }              // native GGUF blocks, no field split

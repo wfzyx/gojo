@@ -9,6 +9,15 @@ package gojo_models
 //     and the cache is filled from it by DMA.
 // Per decode step the GPU routes each MoE layer, posts the selection to a host mailbox, computes the experts that
 // are resident in the cache, and only at the very end of the layer (moe_combine) waits for the CPU's share.
+//
+// GSQ-RCO mixed-precision GGUFs (any of Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q4_0, Q8_0, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS):
+//   * The all-Q4_0 / Q6_K-embedding layout above stays the fast path (repacked weights, fused shaders, zero change).
+//   * Dense weights: if any dense projection is not Q4_0 (or the embedding is not Q6_K) the whole dense stack keeps its
+//     raw GGUF bytes in <= 2 GiB BDA VRAM chunks and runs through core.gemm_mat (m2_record_decode_gen), reusing the
+//     router / expert / combine shaders and the generic ops (rmsnorm, add, swiglu, short conv).
+//   * Experts: a MoE layer whose gate/up/down are not all Q4_0 keeps raw GGUF rows in pinned host RAM (any type per
+//     tensor) and is computed entirely by the CPU workers (cpu/lfm2moe_cpu.c raw mode); it never enters the GPU cache.
+//   * Either of those disables batched prefill (it relies on repacked Q4_0 tiles): prompts go through the decode graph.
 
 import "core:fmt"
 import "core:math"
@@ -33,6 +42,7 @@ Moe_Cpu_Cfg :: struct {
 	gu_d, dn_qs, dn_d:                              u32,
 	nthreads:                                       i32,
 	cpus:                                           [^]i32,
+	lay:                                            [^]u32, // [nlayers * 6]: raw, gate_ty, up_ty, dn_ty, up_off, dn_off (nil: all repacked Q4_0)
 }
 
 @(default_calling_convention = "c")
@@ -71,6 +81,8 @@ M2Layer :: struct {
 	li:                u32, // MoE layer index
 	attn_norm, ffn_norm: u32,
 	in_proj, out_proj: core.Q4Mat,
+	// raw-GGUF dense weights (MoeModel.dense_gen): GPU addresses of the original tensor bytes, any quant type
+	g_in, g_out, g_q, g_k, g_v, g_wo, g_gate, g_up, g_down: core.GenMat,
 	conv_w:            u32,
 	qkv, wo:           core.Q4Mat,
 	q_norm, k_norm:    u32,
@@ -85,11 +97,13 @@ M2Layer :: struct {
 M2Shaders :: struct {
 	conv_in_first, conv_in, qkv_first, qkv, copy, dense_gateup, dense_down, head, embed: core.Pipeline,
 	attn, attn_comb, router, exp_gateup, exp_down, combine: core.Pipeline,
+	g_mv, g_ops: core.Pipeline, // dense_gen: embedding gather (generic_mv) and generic ops (norm / add / swiglu / short conv)
 }
 
 M2Act :: struct {
 	res:     [2]u32,
 	op_out, mid, qkv, part, ffn_h, ffn_out, xn, moe_h, ypart, logits, scratch: u32,
+	gxn, gbcx, gfg, gfu, gfh, gxq, gxd, gxs: u32, // dense_gen scratch (normed x, in_proj out, gate/up/hidden, Q8_1 activations)
 	total:   u32,
 }
 
@@ -100,6 +114,14 @@ MoeModel :: struct {
 	n_moe:        int,
 	layers:       []M2Layer,
 	tok_embd:     core.Q6Mat,
+	g_embd:       core.GenMat,    // dense_gen: raw token_embd (embedding lookup + tied LM head), any quant type
+	dense_gen:    bool,           // dense stack runs on raw GGUF weights through core.gemm_mat
+	force_decode: bool,           // no batched prefill (dense_gen or any raw-expert layer)
+	gemm:         core.GemmCtx,
+	w_chunks:     [dynamic]core.Buffer, // dense_gen: <= 2 GiB BDA VRAM chunks of raw tensors
+	exp_raw:      []bool,         // per MoE layer: experts kept as raw GGUF rows (CPU only)
+	exp_rec:      []int,          // per MoE layer: expert record bytes (EXP_BYTES for repacked Q4_0)
+	lay:          []u32,          // per MoE layer CPU record description (see Moe_Cpu_Cfg.lay)
 	output_norm:  u32,
 	eps:          f32,
 	rope_base:    f32,
@@ -154,11 +176,107 @@ fail :: proc(msg: string, args: ..any) -> bool {
 	return false
 }
 
+// True when the dense stack cannot use the repacked Q4_0 / Q6_K fast path.
+@(private = "file")
+m2_dense_needs_generic :: proc(m: ^MoeModel) -> bool {
+	g := &m.gguf
+	chk :: proc(g: ^core.GGUF_File, il: int, s: string) -> bool {
+		t := core.gen_opt_t(g, fmt.tprintf("blk.%d.%s", il, s))
+		return t != nil && t.type != .Q4_0
+	}
+	if core.gguf_tensor(g, "token_embd.weight").type != .Q6_K do return true
+	for il in 0 ..< m.n_layer {
+		L := &m.layers[il]
+		if L.is_attn {
+			for s in ([4]string{"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"}) do if chk(g, il, s) do return true
+		} else {
+			for s in ([2]string{"shortconv.in_proj.weight", "shortconv.out_proj.weight"}) do if chk(g, il, s) do return true
+		}
+		if !L.is_moe {
+			for s in ([3]string{"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) do if chk(g, il, s) do return true
+		}
+	}
+	return false
+}
+
+// dense_gen: upload the raw bytes of every dense projection (and token_embd) into <= 2 GiB BDA VRAM chunks.
+@(private = "file")
+m2_pack_raw :: proc(m: ^MoeModel, up: ^core.Uploader) -> int {
+	g := &m.gguf
+	n :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
+	Item :: struct {
+		dst: ^core.GenMat,
+		t:   ^core.GGUF_Tensor,
+		off: int,
+	}
+	items := make([dynamic]Item, 0, 3 + m.n_layer * 5)
+	defer delete(items)
+	add :: proc(items: ^[dynamic]Item, g: ^core.GGUF_File, dst: ^core.GenMat, name: string) {
+		append(items, Item{dst, core.gguf_tensor(g, name), 0})
+	}
+	add(&items, g, &m.g_embd, "token_embd.weight")
+	for il in 0 ..< m.n_layer {
+		L := &m.layers[il]
+		if L.is_attn {
+			add(&items, g, &L.g_q, n(il, "attn_q.weight"))
+			add(&items, g, &L.g_k, n(il, "attn_k.weight"))
+			add(&items, g, &L.g_v, n(il, "attn_v.weight"))
+			add(&items, g, &L.g_wo, n(il, "attn_output.weight"))
+		} else {
+			add(&items, g, &L.g_in, n(il, "shortconv.in_proj.weight"))
+			add(&items, g, &L.g_out, n(il, "shortconv.out_proj.weight"))
+		}
+		if !L.is_moe {
+			add(&items, g, &L.g_gate, n(il, "ffn_gate.weight"))
+			add(&items, g, &L.g_up, n(il, "ffn_up.weight"))
+			add(&items, g, &L.g_down, n(il, "ffn_down.weight"))
+		}
+	}
+	MAX_CHUNK :: 2 << 30
+	total := 0
+	i := 0
+	for i < len(items) {
+		j := i
+		sz := 0
+		for j < len(items) {
+			nb := core.align_up(len(items[j].t.data), 256)
+			if j > i && sz + nb > MAX_CHUNK do break
+			items[j].off = sz
+			sz += nb
+			j += 1
+		}
+		buf := core.buffer_create(m.ctx, max(sz, 256), .Device, bda = true)
+		bda := core.buffer_address(m.ctx, buf)
+		append(&m.w_chunks, buf)
+		chunk_ptr := &m.w_chunks[len(m.w_chunks) - 1]
+		for k in i ..< j {
+			t := items[k].t
+			items[k].dst^ = core.GenMat{
+				type = t.type,
+				K = u32(t.dims[0]),
+				N = u32(t.dims[1]),
+				byte_off = bda + u64(items[k].off),
+				bias_off = 0xFFFFFFFF,
+			}
+			for o := 0; o < len(t.data); o += 32 << 20 {
+				nb := min(32 << 20, len(t.data) - o)
+				dst := core.uploader_alloc(m.ctx, up, chunk_ptr, items[k].off + o, nb)
+				copy(dst, t.data[o:][:nb])
+			}
+		}
+		core.uploader_flush(m.ctx, up)
+		total += sz
+		i = j
+	}
+	return total
+}
+
 @(private = "file")
 m2_load_dense :: proc(m: ^MoeModel, p: ^core.Packer, dry: bool) {
 	g := &m.gguf
 	T :: proc(g: ^core.GGUF_File, name: string) -> ^core.GGUF_Tensor {return core.gguf_tensor(g, name)}
 	n :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
+	gen := m.dense_gen // projections stay raw (m2_pack_raw); only the f32 tensors are packed here
 	m.output_norm = core.pk_f32(p, T(g, "token_embd_norm.weight"), dry)
 	for il in 0 ..< m.n_layer {
 		L := &m.layers[il]
@@ -167,16 +285,22 @@ m2_load_dense :: proc(m: ^MoeModel, p: ^core.Packer, dry: bool) {
 		if L.is_attn {
 			L.q_norm = core.pk_f32(p, T(g, n(il, "attn_q_norm.weight")), dry)
 			L.k_norm = core.pk_f32(p, T(g, n(il, "attn_k_norm.weight")), dry)
-			L.qkv = core.pk_q4(p, {T(g, n(il, "attn_q.weight")), T(g, n(il, "attn_k.weight")), T(g, n(il, "attn_v.weight"))}, dry)
-			L.wo = core.pk_q4(p, {T(g, n(il, "attn_output.weight"))}, dry)
+			if !gen {
+				L.qkv = core.pk_q4(p, {T(g, n(il, "attn_q.weight")), T(g, n(il, "attn_k.weight")), T(g, n(il, "attn_v.weight"))}, dry)
+				L.wo = core.pk_q4(p, {T(g, n(il, "attn_output.weight"))}, dry)
+			}
 		} else {
 			L.conv_w = core.pk_f32(p, T(g, n(il, "shortconv.conv.weight")), dry)
-			L.in_proj = core.pk_q4(p, {T(g, n(il, "shortconv.in_proj.weight"))}, dry)
-			L.out_proj = core.pk_q4(p, {T(g, n(il, "shortconv.out_proj.weight"))}, dry)
+			if !gen {
+				L.in_proj = core.pk_q4(p, {T(g, n(il, "shortconv.in_proj.weight"))}, dry)
+				L.out_proj = core.pk_q4(p, {T(g, n(il, "shortconv.out_proj.weight"))}, dry)
+			}
 		}
 		if L.is_moe {
 			L.router_w = core.pk_f32(p, T(g, n(il, "ffn_gate_inp.weight")), dry)
 			L.router_b = core.pk_f32(p, T(g, n(il, "exp_probs_b.bias")), dry)
+		} else if gen {
+			L.n_ff = u32(T(g, n(il, "ffn_down.weight")).dims[0])
 		} else {
 			L.gateup = core.pk_q4(p, {T(g, n(il, "ffn_gate.weight")), T(g, n(il, "ffn_up.weight"))}, dry)
 			L.down = core.pk_q4(p, {T(g, n(il, "ffn_down.weight"))}, dry)
@@ -184,19 +308,65 @@ m2_load_dense :: proc(m: ^MoeModel, p: ^core.Packer, dry: bool) {
 		}
 		if !dry do core.uploader_flush(m.ctx, &p.up)
 	}
-	m.tok_embd = core.pk_q6(p, T(g, "token_embd.weight"), dry)
+	if !gen do m.tok_embd = core.pk_q6(p, T(g, "token_embd.weight"), dry)
 }
 
-// Repack one MoE layer's experts from the GGUF straight into its pinned host allocation.
+// Row types the CPU workers can decode (gsq_dequant_row in cpu/lfm2moe_cpu.c) with `k` elements per row.
+@(private = "file")
+m2_cpu_type_ok :: proc(t: core.GGML_Type, k: int) -> bool {
+	#partial switch t {
+	case .F32, .F16, .BF16, .Q4_0, .Q8_0, .IQ4_NL, .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .IQ4_XS:
+		e, _ := core.ggml_block_size(t)
+		return k % e == 0
+	}
+	return false
+}
+
+@(private = "file")
+m2_row_bytes :: proc(t: core.GGML_Type, k: int) -> int {
+	e, b := core.ggml_block_size(t)
+	return k / e * b
+}
+
+// Per MoE layer: the three expert tensors, whether they stay raw GGUF rows (any type but all-Q4_0), and the record size.
+@(private = "file")
+m2_expert_plan :: proc(m: ^MoeModel, il: int) -> (gate, up, down: ^core.GGUF_Tensor, raw: bool, rec: int, ok: bool) {
+	g := &m.gguf
+	gate = core.gguf_tensor(g, fmt.tprintf("blk.%d.ffn_gate_exps.weight", il))
+	up = core.gguf_tensor(g, fmt.tprintf("blk.%d.ffn_up_exps.weight", il))
+	down = core.gguf_tensor(g, fmt.tprintf("blk.%d.ffn_down_exps.weight", il))
+	if gate.dims[0] != M2_EMBD || gate.dims[1] != M2_FE || gate.dims[2] != M2_NE do return gate, up, down, false, 0, fail("%s: unexpected shape", gate.name)
+	if up.dims[0] != M2_EMBD || up.dims[1] != M2_FE || up.dims[2] != M2_NE do return gate, up, down, false, 0, fail("%s: unexpected shape", up.name)
+	if down.dims[0] != M2_FE || down.dims[1] != M2_EMBD || down.dims[2] != M2_NE do return gate, up, down, false, 0, fail("%s: unexpected shape", down.name)
+	raw = gate.type != .Q4_0 || up.type != .Q4_0 || down.type != .Q4_0
+	if !raw do return gate, up, down, false, EXP_BYTES, true
+	if !m2_cpu_type_ok(gate.type, M2_EMBD) || !m2_cpu_type_ok(up.type, M2_EMBD) || !m2_cpu_type_ok(down.type, M2_FE) {
+		return gate, up, down, true, 0, fail("blk.%d experts: unsupported quant types gate=%v up=%v down=%v", il, gate.type, up.type, down.type)
+	}
+	pg := M2_FE * m2_row_bytes(gate.type, M2_EMBD)
+	pu := M2_FE * m2_row_bytes(up.type, M2_EMBD)
+	pd := M2_EMBD * m2_row_bytes(down.type, M2_FE)
+	if len(gate.data) != M2_NE * pg || len(up.data) != M2_NE * pu || len(down.data) != M2_NE * pd {
+		return gate, up, down, true, 0, fail("blk.%d experts: tensor sizes do not match their types", il)
+	}
+	return gate, up, down, true, pg + pu + pd, true
+}
+
+// Copy one MoE layer's experts from the GGUF straight into its pinned host allocation: repacked Q4_0 records
+// (GPU-cacheable) or, for raw layers, [gate rows][up rows][down rows] per expert in the original GGUF row layout.
 @(private = "file")
 m2_load_experts :: proc(m: ^MoeModel, il: int, dst: [^]u8) {
-	g := &m.gguf
-	gate := core.gguf_tensor(g, fmt.tprintf("blk.%d.ffn_gate_exps.weight", il))
-	up := core.gguf_tensor(g, fmt.tprintf("blk.%d.ffn_up_exps.weight", il))
-	down := core.gguf_tensor(g, fmt.tprintf("blk.%d.ffn_down_exps.weight", il))
-	for t in ([]^core.GGUF_Tensor{gate, up, down}) do assert(t.type == .Q4_0, fmt.tprintf("%s is %v, expected Q4_0", t.name, t.type))
-	assert(gate.dims[0] == M2_EMBD && gate.dims[1] == M2_FE && gate.dims[2] == M2_NE)
-	assert(down.dims[0] == M2_FE && down.dims[1] == M2_EMBD)
+	gate, up, down, raw, rec_bytes, _ := m2_expert_plan(m, il)
+	if raw {
+		pg, pu, pd := len(gate.data) / M2_NE, len(up.data) / M2_NE, len(down.data) / M2_NE
+		for e in 0 ..< M2_NE {
+			rec := dst[e * rec_bytes:]
+			mem.copy(&rec[0], &gate.data[e * pg], pg)
+			mem.copy(&rec[pg], &up.data[e * pu], pu)
+			mem.copy(&rec[pg + pu], &down.data[e * pd], pd)
+		}
+		return
+	}
 	rp :: proc(src: []u8, rows, nb: int, qs: [^]u8, d: [^]u8) {
 		for r in 0 ..< rows {
 			for b in 0 ..< nb {
@@ -246,7 +416,12 @@ moe_load :: proc(m: ^MoeModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache
 	m.n_ctx = n_ctx
 	m.cpu_threads = cpu_threads
 
-	// dense weights -> VRAM
+	// dense weights -> VRAM: repacked Q4_0 / Q6_K fast path, or raw GGUF bytes + core.gemm_mat for mixed-quant GGUFs
+	m.dense_gen = m2_dense_needs_generic(m)
+	if m.dense_gen {
+		if core.gguf_tensor(g, "token_embd.weight").dims[1] != N_VOCAB do return fail("unexpected vocabulary size")
+		fmt.eprintln("lfm2moe: non-Q4_0 dense weights -> raw GGUF projections via core.gemm_mat")
+	}
 	p := core.Packer{ctx = ctx, dst = &m.weights}
 	m2_load_dense(m, &p, true)
 	wsize := core.align_up(p.off, 256)
@@ -255,20 +430,47 @@ moe_load :: proc(m: ^MoeModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache
 	p.off = 0
 	core.uploader_init(ctx, &p.up, 64 << 20)
 	m2_load_dense(m, &p, false)
+	raw_bytes := 0
+	if m.dense_gen do raw_bytes = m2_pack_raw(m, &p.up)
 	core.uploader_destroy(ctx, &p.up)
+	wsize += raw_bytes
 
 	// experts -> pinned host memory, one allocation per MoE layer
 	m.store = make([]core.Buffer, m.n_moe)
 	m.exp_host = make([][^]u8, m.n_moe * M2_NE)
 	m.tbl = make([]u64, m.n_moe * M2_NE)
+	m.exp_raw = make([]bool, m.n_moe)
+	m.exp_rec = make([]int, m.n_moe)
+	m.lay = make([]u32, m.n_moe * 6)
+	expert_bytes := 0
+	n_raw := 0
 	for il in 0 ..< m.n_layer {
 		L := m.layers[il]
 		if !L.is_moe do continue
-		m.store[L.li] = core.buffer_create(ctx, M2_NE * EXP_BYTES, .Host, true, true)
-		base := m.store[L.li].mapped
+		gate, up, down, raw, rec_bytes, ok := m2_expert_plan(m, il)
+		if !ok do return false
+		li := int(L.li)
+		m.exp_raw[li] = raw
+		m.exp_rec[li] = rec_bytes
+		if raw {
+			n_raw += 1
+			pg, pu := len(gate.data) / M2_NE, len(up.data) / M2_NE
+			m.lay[li * 6 + 0] = 1
+			m.lay[li * 6 + 1] = u32(gate.type)
+			m.lay[li * 6 + 2] = u32(up.type)
+			m.lay[li * 6 + 3] = u32(down.type)
+			m.lay[li * 6 + 4] = u32(pg)
+			m.lay[li * 6 + 5] = u32(pg + pu)
+		}
+		m.store[li] = core.buffer_create(ctx, M2_NE * rec_bytes, .Host, true, true)
+		base := m.store[li].mapped
 		m2_load_experts(m, il, base)
-		for e in 0 ..< M2_NE do m.exp_host[int(L.li) * M2_NE + e] = base[e * EXP_BYTES:]
+		for e in 0 ..< M2_NE do m.exp_host[li * M2_NE + e] = base[e * rec_bytes:]
+		expert_bytes += M2_NE * rec_bytes
 	}
+	m.force_decode = m.dense_gen || n_raw > 0
+	if n_raw > 0 do fmt.eprintfln("lfm2moe: %d/%d MoE layers keep raw GGUF experts (CPU only, not cached in VRAM)", n_raw, m.n_moe)
+	if m.force_decode do fmt.eprintln("lfm2moe: mixed-quant model: prompts run through the decode graph (no batched prefill)")
 	m.bias_host = make([]f32, m.n_moe * M2_NE)
 	m.counts = make([]u64, m.n_moe * M2_NE)
 	for il in 0 ..< m.n_layer {
@@ -279,7 +481,7 @@ moe_load :: proc(m: ^MoeModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache
 	}
 	core.gguf_close(&m.gguf)
 	fmt.eprintfln("weights: %.1f MiB dense in VRAM, %.1f MiB of experts in pinned RAM, loaded in %.2fs",
-		f64(wsize) / (1 << 20), f64(m.n_moe * M2_NE * EXP_BYTES) / (1 << 20), time.duration_seconds(time.since(t0)))
+		f64(wsize) / (1 << 20), f64(expert_bytes) / (1 << 20), time.duration_seconds(time.since(t0)))
 
 	// KV cache (f16): full-context attention layers
 	kvo: u32 = 0
@@ -310,6 +512,17 @@ moe_load :: proc(m: ^MoeModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache
 	a.ypart = A(&o, M2_TOPK * M2_EMBD)
 	a.logits = A(&o, N_VOCAB)
 	a.scratch = A(&o, M2_EMBD)
+	if m.dense_gen {
+		a.gxn = A(&o, M2_EMBD)
+		a.gbcx = A(&o, 3 * M2_EMBD)
+		a.gfg = A(&o, max(max_ff, 1))
+		a.gfu = A(&o, max(max_ff, 1))
+		a.gfh = A(&o, max(max_ff, 1))
+		max_k := max(max_ff, M2_EMBD)
+		a.gxq = A(&o, max_k / 4)
+		a.gxd = A(&o, max_k / 32)
+		a.gxs = A(&o, max_k / 32)
+	}
 	for &L in m.layers {
 		if !L.is_attn do L.state_off = A(&o, M2_EMBD * 2)
 		if L.is_moe do L.sel_off = A(&o, M2_SEL)
@@ -379,6 +592,7 @@ moe_load :: proc(m: ^MoeModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache
 		exp_ptr = raw_data(m.exp_host), tbl = raw_data(m.tbl),
 		gu_d = EXP_GU_D, dn_qs = EXP_DN_QS, dn_d = EXP_DN_D,
 		nthreads = i32(len(cpus)), cpus = raw_data(cpus),
+		lay = raw_data(m.lay),
 	}
 	if r := moe_cpu_start(&cfg); r != 0 do return fail("moe_cpu_start failed: %d", r)
 	return true
@@ -386,6 +600,8 @@ moe_load :: proc(m: ^MoeModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache
 
 moe_destroy :: proc(m: ^MoeModel) {
 	moe_cpu_stop()
+	for &ch in m.w_chunks do core.buffer_destroy(m.ctx, &ch)
+	delete(m.w_chunks)
 }
 
 
@@ -407,7 +623,9 @@ moe_cache_init :: proc(m: ^MoeModel, cache_mib: int) -> bool {
 		}
 		budget = int(heap) - ctx.allocated - (900 << 20)
 	}
-	m.n_slots = clamp(budget / EXP_BYTES, 0, m.n_moe * M2_NE)
+	n_cacheable := 0 // experts of repacked Q4_0 layers (raw-GGUF layers never enter the VRAM cache)
+	for li in 0 ..< m.n_moe do if !m.exp_raw[li] do n_cacheable += M2_NE
+	m.n_slots = clamp(budget / EXP_BYTES, 0, n_cacheable)
 	per_chunk := (2 << 30) / EXP_BYTES
 	n_chunks := (m.n_slots + per_chunk - 1) / per_chunk
 	m.cache = make([]core.Buffer, n_chunks)
@@ -452,7 +670,10 @@ moe_cache_init :: proc(m: ^MoeModel, cache_mib: int) -> bool {
 		return s[a] > s[b] || (s[a] == s[b] && a < b)
 	})
 	n_spare := m.adapt ? min(MOE_SPARE, m.n_slots / 8) : 0
-	for i in 0 ..< m.n_slots - n_spare do append(&want, i32(idx[i]))
+	for i in 0 ..< len(idx) {
+		if len(want) >= m.n_slots - n_spare do break
+		if !m.exp_raw[idx[i] / M2_NE] do append(&want, i32(idx[i]))
+	}
 	moe_cache_place(m, want[:])
 	for i in m.n_slots - n_spare ..< m.n_slots do append(&m.spare, i)
 	m.score = make([]f32, m.n_moe * M2_NE)
@@ -497,6 +718,7 @@ moe_cache_update :: proc(m: ^MoeModel) {
 		for w in 0 ..< len(m.score) {
 			if taken[w] do continue
 			if m.slot_of[w] < 0 {
+				if m.exp_raw[w / M2_NE] do continue // raw-GGUF experts have no cache-slot format
 				if best < 0 || m.score[w] > m.score[best] do best = w
 			} else {
 				if worst < 0 || m.score[w] < m.score[worst] do worst = w
@@ -575,6 +797,20 @@ m2_pipelines :: proc(m: ^MoeModel) {
 	if v := os.get_env("GOJO_GX_DN", context.temp_allocator); v != "" do MOE_GX_DN = u32(core.atoi(v))
 	max_ff: u32 = 2048
 	for L in m.layers do max_ff = max(max_ff, L.n_ff)
+	if m.dense_gen {
+		// raw-GGUF dense stack: gemm_mat kernels + generic ops; the fused Q4_0 / Q6_K matvecs are not needed
+		core.gemm_init(&m.gemm, c, want_q4k = true, want_multi = true)
+		s.g_mv = core.pipeline_create(c, "m2g_mv", core.SPV_GEN_MV)
+		s.g_ops = core.pipeline_create(c, "m2g_ops", core.SPV_GEN_OPS)
+		s.attn = core.pipeline_create(c, "attn", SPV_ATTN64, nil, 32)
+		s.attn_comb = core.pipeline_create(c, "attn_comb", SPV_ATTN_COMB64, nil, 32)
+		s.router = core.pipeline_create(c, "router", SPV_MOE_ROUTER, {3, 0, 2048}, 32)
+		s.exp_gateup = core.pipeline_create(c, "exp_gateup", SPV_MOE_EXPERT, {0, 0, 2048, 1}, 32)
+		s.exp_down = core.pipeline_create(c, "exp_down", SPV_MOE_EXPERT, {0, 1, M2_FE, 1}, 32)
+		s.combine = core.pipeline_create(c, "combine", SPV_MOE_COMBINE, nil, 32)
+		fmt.eprintfln("lfm2moe: dense gemm=%s (multi-quant)", core.gemm_q4k_name(&m.gemm))
+		return
+	}
 	// matvec spec: PRO, EPI, KMAX, RPW, KSPLIT
 	s.conv_in_first = core.pipeline_create(c, "conv_in", SPV_MV_Q4H_M, {1, 4, 2048, 1, 1}, 32)
 	s.conv_in = core.pipeline_create(c, "conv_in", SPV_MV_Q4H_M, {3, 4, 2048, 1, 1}, 32)
@@ -605,8 +841,114 @@ mb_req :: proc(m: ^MoeModel, li: u32) -> u32 {return N_VOCAB + li * MB_STRIDE}
 mb_resp :: proc(m: ^MoeModel, li: u32) -> u32 {return RESP_BYTE / 4 + li * MB_STRIDE} // params buffer, u32 units
 tbl_off :: proc(li: u32) -> u32 {return TBL_BYTE / 8 + li * M2_NE}
 
+// ---- dense_gen decode graph: every dense projection is a core.gemm_mat over raw GGUF weights (any quant type). The
+// residual stream stays in a.res[cur] (f32, fully updated after each sub-block); norms / adds / swiglu / the short
+// conv are generic ops; attention, router, expert and combine shaders are the same as the fast path.
+
+@(private = "file")
+m2g_mm :: proc(m: ^MoeModel, cb: vk.CommandBuffer, W: core.GenMat, x_off, y_off: u32) {
+	a := &m.act
+	core.gemm_mat_prep(&m.gemm, cb, W, x_off, a.gxq, a.gxd, a.gxs, 1)
+	core.gemm_mat(&m.gemm, cb, W, x_off, a.gxq, a.gxd, a.gxs, y_off, 1)
+	core.cmd_barrier(cb)
+}
+
+@(private = "file")
+m2g_norm :: proc(m: ^MoeModel, cb: vk.CommandBuffer, x_off, y_off, w_off: u32) {
+	pc := [12]u32{0, x_off, 0, y_off, w_off, 0xFFFFFFFF, M2_EMBD, 0, 0, 0, core.f32w(m.eps), 0}
+	core.cmd_dispatch(cb, m.ctx, m.sh.g_ops, 1, 1, 1, pc[:])
+	core.cmd_barrier(cb)
+}
+
+@(private = "file")
+m2g_add :: proc(m: ^MoeModel, cb: vk.CommandBuffer, a_off, b_off, c_off: u32) {
+	pc := [12]u32{1, a_off, b_off, c_off, 0xFFFFFFFF, 0xFFFFFFFF, M2_EMBD, 0, 0, 0, core.f32w(1.0), 0}
+	core.cmd_dispatch(cb, m.ctx, m.sh.g_ops, M2_EMBD / 256, 1, 1, pc[:])
+	core.cmd_barrier(cb)
+}
+
+@(private = "file")
+m2_record_decode_gen :: proc(m: ^MoeModel, cb: vk.CommandBuffer) {
+	c := m.ctx
+	a := &m.act
+	core.cmd_begin(c, cb, false)
+	{
+		// embedding row gather (token id from params) straight from the raw token_embd bytes
+		E := m.g_embd
+		pe := [12]u32{u32(E.byte_off), u32(E.byte_off >> 32), u32(E.type), E.N, E.K, 0, a.res[0], 1, 0, 0, core.f32w(1.0), 0xFFFFFFFF}
+		core.cmd_dispatch(cb, c, m.sh.g_mv, 1, 1, 1, pe[:])
+		core.cmd_barrier(cb)
+	}
+	cur := 0
+	for il in 0 ..< m.n_layer {
+		L := &m.layers[il]
+		m2g_norm(m, cb, a.res[cur], a.gxn, L.attn_norm)
+		if !L.is_attn {
+			m2g_mm(m, cb, L.g_in, a.gxn, a.gbcx)
+			// short conv (generic op 6): in_proj = [B | C | x], l_cache 3, rolling state [2048][2] at state_off
+			pc := [12]u32{6, a.gbcx, 0, a.mid, L.conv_w, 0xFFFFFFFF, M2_EMBD, 3, 0, L.state_off, core.f32w(m.eps), 0}
+			core.cmd_dispatch(cb, c, m.sh.g_ops, M2_EMBD / 256, 1, 1, pc[:])
+			core.cmd_barrier(cb)
+			m2g_mm(m, cb, L.g_out, a.mid, a.op_out)
+		} else {
+			m2g_mm(m, cb, L.g_q, a.gxn, a.qkv)
+			m2g_mm(m, cb, L.g_k, a.gxn, a.qkv + M2_EMBD)
+			m2g_mm(m, cb, L.g_v, a.gxn, a.qkv + M2_EMBD + M2_KV * M2_HD)
+			push := [12]u32{a.qkv, L.q_norm, L.k_norm, L.k_off, L.v_off, L.cap, a.part, M2_ATT_SPLITS, core.f32w(m.rope_base), core.f32w(m.eps), core.f32w(1.0 / math.sqrt(f32(M2_HD))), 0}
+			core.cmd_dispatch(cb, c, m.sh.attn, M2_KV, M2_ATT_SPLITS, 1, push[:])
+			core.cmd_barrier(cb)
+			pc := [4]u32{a.part, M2_ATT_SPLITS, a.mid, 0}
+			core.cmd_dispatch(cb, c, m.sh.attn_comb, M2_HEAD, 1, 1, pc[:])
+			core.cmd_barrier(cb)
+			m2g_mm(m, cb, L.g_wo, a.mid, a.op_out)
+		}
+		if !L.is_moe {
+			m2g_add(m, cb, a.res[cur], a.op_out, a.res[cur])
+			m2g_norm(m, cb, a.res[cur], a.gxn, L.ffn_norm)
+			m2g_mm(m, cb, L.g_gate, a.gxn, a.gfg)
+			m2g_mm(m, cb, L.g_up, a.gxn, a.gfu)
+			pact := [12]u32{2, a.gfg, a.gfu, a.gfh, 0xFFFFFFFF, 0xFFFFFFFF, L.n_ff, 0, 0, 0, 0, 0}
+			core.cmd_dispatch(cb, c, m.sh.g_ops, (L.n_ff + 255) / 256, 1, 1, pact[:])
+			core.cmd_barrier(cb)
+			m2g_mm(m, cb, L.g_down, a.gfh, a.ffn_out)
+			m2g_add(m, cb, a.res[cur], a.ffn_out, a.res[cur])
+		} else {
+			nxt := 1 - cur
+			li := L.li
+			tb := tbl_off(li)
+			// router: res[nxt] = res[cur] + op_out, xn = norm(res[nxt]) * ffn_norm, top-k selection + CPU mailbox post
+			rp := [16]u32{M2_EMBD, M2_NE, L.router_w, L.router_b, a.res[cur], a.op_out, 0, L.ffn_norm, a.res[nxt], L.sel_off, a.xn, mb_req(m, li), tb, 0, 0, core.f32w(m.eps)}
+			core.cmd_dispatch(cb, c, m.sh.router, M2_NE / 8, 1, 1, rp[:])
+			core.cmd_barrier(cb)
+			gp := [12]u32{M2_EMBD, M2_FE, 0, EXP_GU_D, a.xn, 0, a.moe_h, M2_FE, L.sel_off, M2_NE, tb, 0}
+			core.cmd_dispatch(cb, c, m.sh.exp_gateup, MOE_GX_GU, M2_TOPK, 1, gp[:])
+			core.cmd_barrier(cb)
+			dp := [12]u32{M2_FE, M2_EMBD, EXP_DN_QS, EXP_DN_D, a.moe_h, M2_FE, a.ypart, M2_EMBD, L.sel_off, M2_NE, tb, 0}
+			core.cmd_dispatch(cb, c, m.sh.exp_down, MOE_GX_DN, M2_TOPK, 1, dp[:])
+			core.cmd_barrier(cb)
+			cp := [8]u32{a.ypart, M2_EMBD, a.ffn_out, L.sel_off, M2_NE, tb, mb_resp(m, li), M2_EMBD}
+			core.cmd_dispatch(cb, c, m.sh.combine, M2_EMBD / 256, 1, 1, cp[:])
+			core.cmd_barrier(cb)
+			cur = nxt
+			m2g_add(m, cb, a.res[cur], a.ffn_out, a.res[cur])
+		}
+	}
+	// final norm (token_embd_norm) + tied LM head over the raw token_embd
+	m2g_norm(m, cb, a.res[cur], a.gxn, m.output_norm)
+	m2g_mm(m, cb, m.g_embd, a.gxn, a.logits)
+	region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.logits * 4), dstOffset = 0, size = N_VOCAB * 4}
+	vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
+	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE, .SHADER_WRITE}, dstAccessMask = {.HOST_READ}}
+	vk.CmdPipelineBarrier(cb, {.TRANSFER, .COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+	core.cmd_end(cb)
+}
+
 @(private = "file")
 m2_record_decode :: proc(m: ^MoeModel, cb: vk.CommandBuffer) {
+	if m.dense_gen {
+		m2_record_decode_gen(m, cb)
+		return
+	}
 	c := m.ctx
 	a := &m.act
 	core.cmd_begin(c, cb, false)
@@ -828,7 +1170,7 @@ m2_batch_stage :: proc(m: ^MoeModel) {
 	b := &m.pf
 	ctx := m.ctx
 	if v := os.get_env("GOJO_STAGE", context.temp_allocator); v != "" do PF_STAGE = core.atoi(v)
-	b.n_stage = PF_STAGE
+	b.n_stage = m.force_decode ? 0 : PF_STAGE // mixed-quant: no batched prefill, so no staging ring
 	b.ring_start = make([]int, m.n_moe)
 	b.ring_n = make([]int, m.n_moe)
 	b.ring_wait = make([]int, m.n_moe)
@@ -1079,6 +1421,19 @@ m2_record_batch :: proc(m: ^MoeModel, n: u32, all_logits: bool, segs: ^[dynamic]
 // Prefill `toks` at m.pos. Returns the last token's logits, or (all_logits) every token's logits, row-major.
 moe_prefill :: proc(m: ^MoeModel, toks: []i32, all_logits := false) -> []f32 {
 	b := &m.pf
+	if m.force_decode {
+		// mixed-quant model: batched prefill needs repacked Q4_0 weights / experts, so run the decode graph per token
+		assert(int(m.pos) + len(toks) <= int(m.n_ctx), "prompt exceeds the context")
+		logits: []f32
+		out: [dynamic]f32
+		if all_logits do reserve(&out, len(toks) * N_VOCAB)
+		for t in toks {
+			logits = moe_decode(m, t)
+			if all_logits do append(&out, ..logits)
+		}
+		if all_logits do return out[:]
+		return logits
+	}
 	pf_plan(m)
 	use_decode := false
 	if PF_MIN >= 0 {
