@@ -1,128 +1,47 @@
 #version 460
-// Pulsar MT12 fused matvec:  y[r] = sum_k W[r,k] * x[k]   with W stored as an MT12-packed Q4_K tensor.
+// Pulsar MT12 fused matvec (M == 1):  y[r] = sum_k W[r,k] * x[k]   with W stored MT12-packed (Q4_0 or Q4_K).
 //
 // Nothing is decompressed into memory.  Each invocation owns one (row, 256-weight block) pair and
-//   1. reads the block's raw Q4_K metadata (d, dmin, 12 packed 6-bit scales/mins)      [meta]
-//   2. reads the 256-bit sign bitplane (8 words)                                      [signs]
-//   3. walks the block's prefix-coded magnitude stream:  3-bit tail + 85 triples      [stream]
-//      one 12-bit LUT lookup (8 KiB, workgroup shared memory) -> length + 3 magnitudes
-//   4. rebuilds each Q4_K nibble in a register  (sign ? 8+mag : 7-mag),
-//      applies the Q4_K affine dequant  (d*sc*q - dmin*m)  and FMAs it with x.
-// 8 invocations cooperate on one row (block index = lane + 8*i); the reduction is a fixed-order
-// shared-memory sum, so results are deterministic run to run.
-//
-// All buffers are reached through buffer_reference pointers in the push constants.
+//   1. reads the block meta (Q4_0: 8 f16 scales; Q4_K: d, dmin, 6-bit scales/mins)
+//   2. reads the 256-bit sign bitplane, then walks the prefix-coded magnitude stream
+//      (one 12-bit lookup into the 8 KiB workgroup-shared LUT -> length + 3 magnitudes)
+//   3. rebuilds each nibble in a register (sign ? 8+mag : 7-mag), applies the affine dequant, FMAs with x.
+// 8/16/32 invocations cooperate on one row (host picks from the row length so every lane owns <= 1 block and a
+// 32-lane group == one subgroup on NVIDIA; 128 / tpr rows per workgroup keep occupancy high on NVIDIA and AMD); the reduction is a fixed-order shared-memory sum, so results are deterministic run to run.
 
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_control_flow_attributes : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "pulsar_mt12_common.glsl"
 
-#define WG          128u
-#define TPR         8u              // invocations per row
-#define ROWS_PER_WG (WG / TPR)      // 16
-
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
-
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RefU32 { uint  v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RefF32 { vec4 v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer RefOut { float v[]; };
-
-layout(push_constant, std430) uniform PC {
-    RefU32 meta;      // 4 u32 / block : f16 d, f16 dmin, scales[12]
-    RefU32 signs;     // 8 u32 / block : bit w = sign of weight w (1 => nibble >= 8)
-    RefU32 stream;    // LSB-first bitstream of prefix codes, segments word-aligned
-    RefU32 offs;      // u16 / block   : bit offset of block stream relative to its segment base
-    RefU32 seg_base;  // u32 / 32 blocks : word offset of the segment in `stream`
-    RefU32 lut;       // 4096 x u16 : [3:0]=len [7:4]=m0 [11:8]=m1 [15:12]=m2
-    RefF32 x;
-    RefOut y;
-    uint   rows;
-    uint   bpr;       // 256-weight blocks per row
-} pc;
-
-shared uint  s_lut[2048];
 shared float s_part[128];
-
-uint qb(uint i, uvec3 w) { return (w[i >> 2] >> ((i & 3u) * 8u)) & 255u; }
-
-// ggml get_scale_min_k4
-void scale_min(uint j, uvec3 w, out float sc, out float mn) {
-    if (j < 4u) {
-        sc = float(qb(j, w) & 63u);
-        mn = float(qb(j + 4u, w) & 63u);
-    } else {
-        sc = float((qb(j + 4u, w) & 15u) | ((qb(j - 4u, w) >> 6) << 4));
-        mn = float((qb(j + 4u, w) >> 4)  | ((qb(j, w)      >> 6) << 4));
-    }
-}
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
-    for (uint i = tid; i < 2048u; i += WG) s_lut[i] = pc.lut.v[i];
+    load_lut(tid);
     barrier();
 
-    const uint row  = gl_WorkGroupID.x * ROWS_PER_WG + tid / TPR;
-    const uint lane = tid % TPR;
+    const uint tpr  = pc.tpr;                    // 8, 16 or 32 lanes per row (rows per WG = 128 / tpr)
+    const uint row  = gl_WorkGroupID.x * (WG / tpr) + tid / tpr;
+    const uint lane = tid % tpr;
     float acc = 0.0;
 
     if (row < pc.rows) {
-        for (uint blk = lane; blk < pc.bpr; blk += TPR) {
+        for (uint blk = lane; blk < pc.bpr; blk += tpr) {
             const uint bidx = row * pc.bpr + blk;
-
-            // ---- block header -------------------------------------------------------------
-            const uint m0 = pc.meta.v[bidx * 4u + 0u];
-            const uvec3 sw = uvec3(pc.meta.v[bidx * 4u + 1u], pc.meta.v[bidx * 4u + 2u], pc.meta.v[bidx * 4u + 3u]);
-            const vec2 dd = unpackHalf2x16(m0);   // (d, dmin)
-
-            const uint ow  = pc.offs.v[bidx >> 1];
-            const uint rel = (bidx & 1u) != 0u ? (ow >> 16) : (ow & 0xFFFFu);
-            const uint pos0 = pc.seg_base.v[bidx >> 5] * 32u + rel;
-
-            // 64-bit register bit buffer, refilled one word at a time (>= 32 valid bits at every refill point)
-            uint wp = (pos0 >> 5) + 2u;
-            uint64_t bb = (uint64_t(pc.stream.v[wp - 2u]) | (uint64_t(pc.stream.v[wp - 1u]) << 32)) >> (pos0 & 31u);
-            uint nbits = 64u - (pos0 & 31u);
-
-            const uint tail = uint(bb) & 7u;   // magnitude of weight 255
-            bb >>= 3; nbits -= 3u;
-
-            // ---- weights ------------------------------------------------------------------
-            const uint xb = blk * 256u;
-            uint q = 0u;
-            uint cnt = 0u;
+            const uvec4 mw = uvec4(pc.meta.v[bidx * 4u + 0u], pc.meta.v[bidx * 4u + 1u],
+                                   pc.meta.v[bidx * 4u + 2u], pc.meta.v[bidx * 4u + 3u]);
+            Dec d = dec_init(bidx);
+            const uint xb = (blk * 256u) >> 2;
             float total = 0.0;
             for (uint sb = 0u; sb < 8u; sb++) {
-                float sc, mn;
-                scale_min(sb, sw, sc, mn);
-                const float dsc = dd.x * sc;
-                const float dmn = dd.y * mn;
+                float dsc, dmn;
+                block_scale(sb, mw, dsc, dmn);
                 const uint sgn = pc.signs.v[bidx * 8u + sb];
                 float aq = 0.0, ax = 0.0;
                 vec4 xs[8];
-                [[unroll]] for (uint k = 0u; k < 8u; k++) xs[k] = pc.x.v[(xb >> 2) + sb * 8u + k];
+                [[unroll]] for (uint k = 0u; k < 8u; k++) xs[k] = pc.x.v[xb + sb * 8u + k];
                 [[unroll]] for (uint i = 0u; i < 32u; i++) {
-                    const uint w = sb * 32u + i;
-                    uint mag;
-                    if (w == 255u) {
-                        mag = tail;
-                    } else {
-                        if (cnt == 0u) {
-                            const uint p12 = uint(bb) & 4095u;
-                            const uint e = (s_lut[p12 >> 1] >> ((p12 & 1u) * 16u)) & 0xFFFFu;
-                            const uint len = e & 15u;
-                            bb >>= len; nbits -= len;
-                            if (nbits < 32u) { bb |= uint64_t(pc.stream.v[wp]) << nbits; wp++; nbits += 32u; }
-                            q = e >> 4;       // m0 | m1<<4 | m2<<8
-                            cnt = 3u;
-                        }
-                        mag = q & 15u;
-                        q >>= 4;
-                        cnt--;
-                    }
-                    const uint nib = ((sgn >> i) & 1u) != 0u ? (8u + mag) : (7u - mag);
+                    const uint mag = dec_mag(d, sb == 7u && i == 31u);
                     const float xv = xs[i >> 2][i & 3u];
-                    aq = fma(float(nib), xv, aq);
+                    aq = fma(float(nib_of(sgn, i, mag)), xv, aq);
                     ax += xv;
                 }
                 total = fma(dsc, aq, total);
@@ -136,7 +55,7 @@ void main() {
     barrier();
     if (lane == 0u && row < pc.rows) {
         float s = 0.0;
-        for (uint i = 0u; i < TPR; i++) s += s_part[tid + i];
+        for (uint i = 0u; i < tpr; i++) s += s_part[tid + i];
         pc.y.v[row] = s;
     }
 }

@@ -15,12 +15,13 @@ usage:
   gojo serve       -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--generic] [--mmproj mm.gguf] [--disable-freehands] [-ngl N]
   gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [--disable-freehands] [--gemm auto|portable|name] [-ngl N]
   gojo verify-arch -m model.gguf [--tokens 1,2,3 | -f prompt.ids] [-n 32] [--max-kld 0.005] [--min-speedup 1.0]
-  gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [--pulsar] [-ngl N]
+  gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [--pulsar] [--disable-pulsar] [-ngl N]
   gojo bench       -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
   gojo mem         -m model.gguf [-c ctx]
   gojo fw-test      (verify freeweights orthogonal subspace projection kernel on GPU)
   gojo draft-test   (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
   gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
+  gojo pulsar-test  (Pulsar MT12 lossless audit + GPU mv/mm parity; set GOJO_PULSAR_MODEL / GOJO_PULSAR_MODEL_Q4_0 for real tensors)
 
 Architectures are auto-dispatched from GGUF general.architecture:
   qwen4exp, lfm2moe, lfm3, muse-glimmer, qwen35 -> specialized fast kernels (src/models/)
@@ -29,7 +30,9 @@ Architectures are auto-dispatched from GGUF general.architecture:
 
 Options:
   --disable-freehands  disable orthogonal subspace projection on all backends
-                       (alias --disable-freeweights; env GOJO_DISABLE_FREEHANDS=1 / GOJO_DISABLE_FREEWEIGHTS=1)`)
+                       (alias --disable-freeweights; env GOJO_DISABLE_FREEHANDS=1 / GOJO_DISABLE_FREEWEIGHTS=1)
+  --disable-pulsar     disable Pulsar MT12 lossless weight compression (default ON for Q4_0 projections on the
+                       core.gemm path; env GOJO_DISABLE_PULSAR=1).  --pulsar additionally packs Q4_K projections.`)
 }
 
 parse_args :: proc() -> (a: core.Args, ok: bool) {
@@ -82,6 +85,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--threads": a.threads = core.atoi(v); i += 1
 		case "--generic": a.generic = true
 		case "--pulsar": a.pulsar = true
+		case "--disable-pulsar": a.disable_pulsar = true
 		case "--disable-freehands", "--disable-freeweights": a.disable_freehands = true
 		case "-ngl", "--gpu-layers": a.gpu_layers = core.atoi(v); i += 1
 		case "-md", "--draft-model": a.draft_model = v; i += 1
@@ -100,7 +104,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pcieprobe"
+	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "pcieprobe"
 	return
 }
 
@@ -219,6 +223,8 @@ main :: proc() {
 	a, ok := parse_args()
 	if !ok {usage(); os.exit(1)}
 	core.freeweights_disabled = a.disable_freehands
+	core.pulsar_disabled = a.disable_pulsar
+	core.pulsar_force_q4k = a.pulsar
 	ctx: core.VkCtx
 	core.vk_init(&ctx, a.device)
 	if a.gemm != "" do ctx.gemm_mode = a.gemm
@@ -278,6 +284,7 @@ main :: proc() {
 	case "fw-test":      core.cmd_fw_test(&ctx)
 	case "draft-test":   core.cmd_draft_test(&ctx)
 	case "generic-test": core.cmd_generic_test(&ctx)
+	case "pulsar-test":  core.cmd_pulsar_test(&ctx)
 	case "pcieprobe":  core.cmd_pcieprobe(&ctx)
 	case "mem":        models.cmd_mem(&ctx, a)
 	case "dbg":        models.cmd_dbg(&ctx, a)

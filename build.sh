@@ -7,7 +7,7 @@ shopt -s nullglob
 for f in shaders/*.comp shaders/gemm/*.comp shaders/gemm/vendor/*.comp; do
   n=$(basename "${f%.comp}")
   out=build/shaders/$n.spv
-  if [[ ! -f $out || $f -nt $out || shaders/common.glsl -nt $out || shaders/prologue.glsl -nt $out || shaders/rope.glsl -nt $out || shaders/moe_common.glsl -nt $out || shaders/qwen4exp_common.glsl -nt $out || shaders/iq_grids.glsl -nt $out ]]; then
+  if [[ ! -f $out || $f -nt $out || shaders/common.glsl -nt $out || shaders/prologue.glsl -nt $out || shaders/rope.glsl -nt $out || shaders/moe_common.glsl -nt $out || shaders/qwen4exp_common.glsl -nt $out || shaders/iq_grids.glsl -nt $out || shaders/pulsar_mt12_common.glsl -nt $out ]]; then
     glslc --target-env=vulkan1.3 -O -Ishaders -o "$out" "$f"
   fi
 done

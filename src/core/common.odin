@@ -35,7 +35,8 @@ Args :: struct {
 	port:           int,    // serve: HTTP port (default 8080)
 	host:           string, // serve: bind address (default 127.0.0.1)
 	mmproj:         string, // serve: multimodal projector GGUF (--mmproj)
-	pulsar:         bool,   // --pulsar: MT12 lossless Q4_K weight compression + fused pulsar_mt12_mv GPU kernel (lfm3)
+	pulsar:         bool,   // --pulsar: also MT12-pack Q4_K projections (Q4_0 is packed by default)
+	disable_pulsar: bool,   // --disable-pulsar / GOJO_DISABLE_PULSAR=1: never use Pulsar MT12
 	gemm:           string, // GEMM backend override: auto (default), portable, or explicit kernel name
 }
 

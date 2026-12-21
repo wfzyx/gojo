@@ -101,6 +101,8 @@ GemmCtx :: struct {
 	has_quant_cm:    bool,
 	p_mv:            Pipeline,
 	has_mv:          bool,
+	// Pulsar MT12 packed-weight table (GenMat.mt12 != 0); populated by generic_load unless --disable-pulsar.
+	mt12:            GemmMT12,
 	// exact: never quantize activations to Q8_1 (portable FP16 coopmat Q4_K kernels for every M, no dp4a / int8 paths).
 	exact:           bool,
 }
@@ -291,6 +293,7 @@ gemm_q8 :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, qs_off, d_off, N, K, xq_off, 
 // Pre-quantize X[M, K] -> Q8_1 when the weight type's kernel needs it (Q4_K int8 kernels / dp4a fallback).
 // No-op for every other type (they read FP32 X directly). Repacked Q8_0 weights use gemm_q8_prep / gemm_q8 directly.
 gemm_mat_prep :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd_off, xs_off, M: u32) {
+	if W.mt12 != 0 do return
 	#partial switch W.type {
 	case .Q4_K: gemm_q4k_prep(g, cb, x_off, xq_off, xd_off, xs_off, W.K, M)
 	}
@@ -300,6 +303,11 @@ gemm_mat_prep :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_of
 //   W.byte_off is the absolute 64-bit GPU address of the raw tensor (same convention as gemm_q4k). Raw-GGUF Q8_0 / Q4_0 / IQ4_NL / Q2_K / Q3_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S use the quant_cm_f16 pipelines (generic_mv fallback otherwise); repacked Q8_0 (DFlash 2) goes through gemm_q8 directly.
 //   Q4_K requires contiguous X / Y (x_stride, y_stride must be 0 or K / N) and a prior gemm_mat_prep.
 gemm_mat :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd_off, xs_off, y_off, M: u32, x_stride: u32 = 0, y_stride: u32 = 0) {
+	if W.mt12 != 0 { // Pulsar MT12: fused decode+matmul straight from the packed buffers (contiguous X / Y)
+		assert((x_stride == 0 || x_stride == W.K) && (y_stride == 0 || y_stride == W.N), "gemm_mat: MT12 needs contiguous X/Y")
+		gemm_mt12_record(&g.mt12, cb, W, x_off, y_off, M)
+		return
+	}
 	#partial switch W.type {
 	case .Q4_K:
 		assert((x_stride == 0 || x_stride == W.K) && (y_stride == 0 || y_stride == W.N), "gemm_mat: Q4_K needs contiguous X/Y")

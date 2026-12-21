@@ -38,6 +38,7 @@ GenMat :: struct {
 	bias_off: u32,    // f32 offset in weights (0xFFFFFFFF = none)
 	host_w:   [^]u8,  // non-nil when layer is CPU-resident (zero-copy into GGUF mmap)
 	host_b:   []f32,  // optional host-side f32 bias
+	mt12:     u32,    // != 0: weight lives ONLY as a Pulsar MT12 packed tensor (index mt12-1 in GemmCtx.mt12); byte_off unused
 }
 
 GenQuirks :: struct {
@@ -229,6 +230,22 @@ gguf_f_opt :: proc(g: ^GGUF_File, key: string, def: f64) -> f64 {
 	case i64: return f64(x)
 	}
 	return def
+}
+
+// Table of the model currently being loaded; layer projections (gen_pk_proj) register into it.
+@(private = "file")
+gen_mt12_cur: ^GemmMT12
+
+// Layer projection: MT12-packed (no raw VRAM copy at all) when Pulsar applies, else the raw GGUF bytes.
+@(private = "file")
+gen_pk_proj :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool, has_bias := false) -> GenMat {
+	if !has_bias && gen_mt12_cur != nil && mt12_wants(gen_mt12_cur, t.type, u32(t.dims[1]), u32(t.dims[0])) {
+		gm := GenMat{type = t.type, K = u32(t.dims[0]), N = u32(t.dims[1]), bias_off = 0xFFFFFFFF}
+		if !dry do gm.mt12 = gemm_mt12_add(gen_mt12_cur, t.type, t.data, gm.N, gm.K)
+		else do gm.mt12 = 0xFFFFFFFF
+		return gm
+	}
+	return gen_pk_raw(p, t, dry)
 }
 
 @(private = "file")
@@ -453,22 +470,22 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 					L.gdn = gen_load_gdn(g, il, nkh, nvh, khd, vhd, dc)
 				}
 			} else if !L.is_attn {
-				L.in_proj = gen_pk_raw(p, gguf_tensor(g, tn(il, "shortconv.in_proj.weight")), dry)
-				L.out_proj = gen_pk_raw(p, gguf_tensor(g, tn(il, "shortconv.out_proj.weight")), dry)
+				L.in_proj = gen_pk_proj(p, gguf_tensor(g, tn(il, "shortconv.in_proj.weight")), dry)
+				L.out_proj = gen_pk_proj(p, gguf_tensor(g, tn(il, "shortconv.out_proj.weight")), dry)
 			} else {
 				qb, kb, vb, ob := L.wq.bias_off, L.wk.bias_off, L.wv.bias_off, L.wo.bias_off
-				L.wq = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_q.weight")), dry); L.wq.bias_off = qb
-				L.wk = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_k.weight")), dry); L.wk.bias_off = kb
-				L.wv = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_v.weight")), dry); L.wv.bias_off = vb
-				L.wo = gen_pk_raw(p, gguf_tensor(g, tn(il, "attn_output.weight")), dry); L.wo.bias_off = ob
+				L.wq = gen_pk_proj(p, gguf_tensor(g, tn(il, "attn_q.weight")), dry, qb != 0xFFFFFFFF); L.wq.bias_off = qb
+				L.wk = gen_pk_proj(p, gguf_tensor(g, tn(il, "attn_k.weight")), dry, kb != 0xFFFFFFFF); L.wk.bias_off = kb
+				L.wv = gen_pk_proj(p, gguf_tensor(g, tn(il, "attn_v.weight")), dry, vb != 0xFFFFFFFF); L.wv.bias_off = vb
+				L.wo = gen_pk_proj(p, gguf_tensor(g, tn(il, "attn_output.weight")), dry, ob != 0xFFFFFFFF); L.wo.bias_off = ob
 				if gt := gen_opt_t(g, tn(il, "attn_gate.weight")); gt != nil {
-					L.wgate = gen_pk_raw(p, gt, dry)
+					L.wgate = gen_pk_proj(p, gt, dry)
 				}
 			}
 			if !L.is_moe {
-				L.ffn_gate = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
-				L.ffn_up = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
-				L.ffn_down = gen_pk_raw(p, gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
+				L.ffn_gate = gen_pk_proj(p, gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
+				L.ffn_up = gen_pk_proj(p, gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
+				L.ffn_down = gen_pk_proj(p, gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
 			} else if !dry {
 				gen_load_moe_experts(g, il, m.n_expert, L)
 			}
@@ -633,6 +650,13 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 
 	freeweights_init(&m.fw, path, g, m.arch, m.n_embd, m.n_layer)
 
+	// Pulsar MT12 (opt-out): lossless-packed Q4_0 projections (Q4_K with --pulsar) never get a raw VRAM copy.
+	if m.use_gemm && pulsar_enabled() {
+		gemm_mt12_init(&m.gemm.mt12, ctx)
+		gen_mt12_cur = &m.gemm.mt12
+	}
+	defer gen_mt12_cur = nil
+
 	// Pass 1 & 2: pack GPU layers into VRAM; CPU layers stay zero-copy in GGUF mmap
 	p := Packer{ctx = ctx, dst = &m.weights}
 	gen_load_weights(m, &p, true)
@@ -645,6 +669,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	gen_load_weights(m, &p, false)
 	uploader_destroy(ctx, &p.up)
 	if m.n_gpu == m.n_layer && m.n_expert == 0 && !m.has_mla && !m.has_gdn do gguf_close(&m.gguf)
+	gemm_mt12_report(&m.gemm.mt12)
 	fmt.eprintfln("generic [%s]: %dL (%d GPU + %d CPU%s) d=%d h=%d/%d hd=%d ff=%d V=%d | %.1f MiB VRAM in %.2fs",
 		m.arch, m.n_layer, m.n_gpu, m.n_layer - m.n_gpu,
 		m.n_expert > 0 ? fmt.tprintf(", MoE %d/%d RAM", m.n_expert_used, m.n_expert) : "",
@@ -723,7 +748,8 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 		m.xs = A(&o, M * kmax / 32)
 	}
 	a.total = o
-	m.acts = buffer_create(ctx, int(o) * 4, .Device, bda = m.acts_bda)
+	m.acts = buffer_create(ctx, int(o) * 4, .Device, bda = m.acts_bda || m.gemm.mt12.active)
+	if m.gemm.mt12.active do m.gemm.mt12.acts_addr = buffer_address(ctx, m.acts)
 	m.params = buffer_create(ctx, 16 + int(M) * 4 + 256, .Device_Host)
 	m.io = buffer_create(ctx, int(M * m.n_vocab) * 4, .Host)
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
@@ -763,6 +789,11 @@ generic_reset :: proc(m: ^GenModel) {
 @(private = "file")
 gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, mode: u32 = 0, scale: f32 = 1.0) {
 	addr := m.w_bda + W.byte_off
+	if W.mt12 != 0 {
+		gemm_mt12_record(&m.gemm.mt12, cb, W, x_off, y_off, M)
+		cmd_barrier(cb)
+		return
+	}
 	if m.mat_hook != nil && mode == 0 && scale == 1.0 && W.host_w == nil && W.bias_off == 0xFFFFFFFF {
 		a0 := buffer_address(m.ctx, m.acts)
 		if m.mat_hook(m.mat_hook_data, cb, W, a0 + u64(x_off) * 4, a0 + u64(y_off) * 4, M) {
@@ -1351,6 +1382,7 @@ generic_save_state :: proc(m: ^GenModel, restore: bool) {
 }
 
 generic_destroy :: proc(m: ^GenModel) {
+	gemm_mt12_destroy(&m.gemm.mt12)
 	buffer_destroy(m.ctx, &m.weights)
 	buffer_destroy(m.ctx, &m.acts)
 	buffer_destroy(m.ctx, &m.kvbuf)

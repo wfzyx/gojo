@@ -1,0 +1,95 @@
+#version 460
+// Pulsar MT12 batched matmul (M > 1):  Y[t, r] = sum_k W[r,k] * X[t,k]   for BN = 8 tokens per workgroup.
+//
+// Every MT12 sub-block (32 weights) is decoded ONCE into registers (affine-dequantized floats) and multiplied against
+// all BN tokens, so the entropy-decode cost is amortised BN-fold (prefill / kld).  The BN x (8 lanes x 32) activation
+// slice for the current sub-block step is staged cooperatively in shared memory (16 B-aligned lane rows, conflict-free
+// vec4 reads) and shared by the 16 rows of the workgroup.  Workgroup grid: (ceil(rows/16), ceil(M/BN)).
+
+#define BN 8u
+#include "pulsar_mt12_common.glsl"
+
+const uint TSTRIDE = 288u;           // per-token tile stride in floats: 8 lanes x 36 (32 used)
+shared vec4 s_tile4[BN * TSTRIDE / 4u];   // also reused for the final reduction (BN * 128 floats)
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint row  = gl_WorkGroupID.x * (WG / TPR8) + tid / TPR8;
+    const uint lane = tid % TPR8;
+    const uint tok0 = gl_WorkGroupID.y * BN;
+    const uint cols = pc.bpr * 256u;
+    RefX1 xp = RefX1(uint64_t(pc.x));
+
+    load_lut(tid);
+    barrier();
+
+    float acc[BN];
+    [[unroll]] for (uint t = 0u; t < BN; t++) acc[t] = 0.0;
+
+    const uint nkb = (pc.bpr + TPR8 - 1u) / TPR8;
+    for (uint kb = 0u; kb < nkb; kb++) {
+        const uint blk = kb * TPR8 + lane;
+        const bool valid = row < pc.rows && blk < pc.bpr;
+        const uint bidx = row * pc.bpr + blk;
+        uvec4 mw = uvec4(0u);
+        Dec d;
+        if (valid) {
+            mw = uvec4(pc.meta.v[bidx * 4u + 0u], pc.meta.v[bidx * 4u + 1u],
+                       pc.meta.v[bidx * 4u + 2u], pc.meta.v[bidx * 4u + 3u]);
+            d = dec_init(bidx);
+        }
+        for (uint sb = 0u; sb < 8u; sb++) {
+            barrier();   // previous step's tile reads are done
+            for (uint e = tid; e < BN * 256u; e += WG) {
+                const uint t = e >> 8, r = e & 255u, l = r >> 5, i = r & 31u;
+                const uint b2 = kb * TPR8 + l, tok = tok0 + t;
+                float v = 0.0;
+                if (b2 < pc.bpr && tok < pc.M) v = xp.v[tok * cols + b2 * 256u + sb * 32u + i];
+                const uint fi = t * TSTRIDE + l * 36u + i;
+                s_tile4[fi >> 2][fi & 3u] = v;
+            }
+            barrier();
+            if (valid) {
+                float dsc, dmn;
+                block_scale(sb, mw, dsc, dmn);
+                const uint sgn = pc.signs.v[bidx * 8u + sb];
+                float wv[32];
+                [[unroll]] for (uint i = 0u; i < 32u; i++) {
+                    const uint mag = dec_mag(d, sb == 7u && i == 31u);
+                    wv[i] = fma(dsc, float(nib_of(sgn, i, mag)), -dmn);
+                }
+                [[unroll]] for (uint t = 0u; t < BN; t++) {
+                    const uint base4 = (t * TSTRIDE + lane * 36u) >> 2;
+                    float a = acc[t];
+                    [[unroll]] for (uint i4 = 0u; i4 < 8u; i4++) {
+                        const vec4 xv = s_tile4[base4 + i4];
+                        a = fma(wv[4u * i4 + 0u], xv.x, a);
+                        a = fma(wv[4u * i4 + 1u], xv.y, a);
+                        a = fma(wv[4u * i4 + 2u], xv.z, a);
+                        a = fma(wv[4u * i4 + 3u], xv.w, a);
+                    }
+                    acc[t] = a;
+                }
+            }
+        }
+    }
+
+    barrier();
+    [[unroll]] for (uint t = 0u; t < BN; t++) {
+        const uint fi = t * WG + tid;
+        s_tile4[fi >> 2][fi & 3u] = acc[t];
+    }
+    barrier();
+    if (lane == 0u && row < pc.rows) {
+        for (uint t = 0u; t < BN; t++) {
+            if (tok0 + t < pc.M) {
+                float s = 0.0;
+                for (uint i = 0u; i < TPR8; i++) {
+                    const uint fi = t * WG + tid + i;
+                    s += s_tile4[fi >> 2][fi & 3u];
+                }
+                pc.y.v[(tok0 + t) * pc.rows + row] = s;
+            }
+        }
+    }
+}
