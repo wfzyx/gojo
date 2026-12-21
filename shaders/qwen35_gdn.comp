@@ -1,0 +1,109 @@
+#version 450
+// Qwen3.5/3.6 Gated DeltaNet recurrence, ntok tokens. Dispatch (n_v_head, 1, 1), local_size_x = 128.
+// WG = value head h, thread j = value dim (head dims are 128). State S[h][i][j] (i key dim, j value dim) at
+// act[state_off + h * 16384 + i * 128 + j], held in registers.
+//   cv row (conv output, stride cv_stride): [Q (n_k_head*128) | K (n_k_head*128) | V (n_v_head*128)]
+//   key head hk = h % n_k_head (tiled); alpha/beta rows are [ntok, n_v_head] contiguous at alpha_off / beta_off.
+//   q, k l2-normalised (eps), q *= 1/sqrt(128); beta = sigmoid(beta_raw); decay = exp(softplus(alpha + dt_bias) * ssm_a)
+//   S *= decay; delta = (v - S^T k) * beta; S += k delta^T; out = S^T q; out = rmsnorm(out) * ssm_norm * silu(z)
+//
+//   n_commit == 0xFFFFFFFF : direct mode, run ntok tokens, write the final state back to state_off.
+//   otherwise              : speculative mode. Replay n_commit saved tokens from pend onto the stored state, write the
+//                            committed state back (if n_commit > 0), then run ntok tokens on a register copy while saving
+//                            their raw k, v, alpha, beta to pend for the next step's commit.
+// pend stride per token (floats): PS = 2*v_dim + 2*n_v_head, v_dim = n_v_head*128. Everything is stored per VALUE head h, so
+// every WG reads/writes only its own slices (no inter-workgroup race between replay and save):
+//   k     [h*128 + j]                raw k (duplicated across value heads sharing a key head)
+//   v     [v_dim + h*128 + j]        raw v
+//   alpha [2*v_dim + h]              raw alpha
+//   beta  [2*v_dim + n_v_head + h]   raw beta
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint cv_off, cv_stride, z_off, z_stride;
+    uint alpha_off, beta_off, dt_off, a_off;
+    uint norm_off, state_off, out_off, out_stride;
+    uint pend_off, n_k_head, n_v_head, ntok;
+    uint n_commit; float eps;
+} pc;
+
+shared float qs[128], ks[128];
+shared float red[3][8];
+
+void sum3(inout float a, inout float b, inout float c) {
+    a = subgroupAdd(a); b = subgroupAdd(b); c = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0) { red[0][gl_SubgroupID] = a; red[1][gl_SubgroupID] = b; red[2][gl_SubgroupID] = c; }
+    barrier();
+    a = 0.0; b = 0.0; c = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) { a += red[0][i]; b += red[1][i]; c += red[2][i]; }
+    barrier();
+}
+
+// Normalise k (and q when want_q) into shared ks/qs; compute beta/decay from raw alpha/beta of value head h.
+void prep(float q, float k, float alpha_raw, float beta_raw, uint h, uint j, out float beta, out float decay, bool want_q) {
+    float sq = q * q, sk = k * k, dummy = 0.0;
+    sum3(sq, sk, dummy);
+    if (want_q) qs[j] = q * inversesqrt(sq + pc.eps) * inversesqrt(128.0);
+    ks[j] = k * inversesqrt(sk + pc.eps);
+    beta = sigmoid_f(beta_raw);
+    const float xa = alpha_raw + w_f32[pc.dt_off + h];
+    const float sp = xa > 20.0 ? xa : log(1.0 + exp(xa));
+    decay = exp(sp * w_f32[pc.a_off + h]);
+    barrier();
+}
+
+void main() {
+    const uint h = gl_WorkGroupID.x, j = gl_LocalInvocationID.x;
+    const uint nk = pc.n_k_head, nv = pc.n_v_head;
+    const uint hk = h % nk;
+    const uint VD = nv * 128u;
+    const uint PS = 2u * VD + 2u * nv;
+    const uint AB = 2u * VD;
+    const uint sb = pc.state_off + h * 16384u + j;
+    const bool direct = (pc.n_commit == 0xFFFFFFFFu);
+    float s[128];
+    [[unroll]] for (uint i = 0; i < 128; i++) s[i] = act[sb + i * 128u];
+
+    if (!direct) {
+        for (uint p = 0; p < pc.n_commit; p++) {
+            const uint pd = pc.pend_off + p * PS;
+            float beta, decay;
+            prep(0.0, act[pd + h * 128u + j], act[pd + AB + h], act[pd + AB + nv + h], h, j, beta, decay, false);
+            const float v = act[pd + VD + h * 128u + j];
+            float kv = 0.0;
+            [[unroll]] for (uint i = 0; i < 128; i++) { s[i] *= decay; kv += s[i] * ks[i]; }
+            const float delta = (v - kv) * beta;
+            [[unroll]] for (uint i = 0; i < 128; i++) s[i] += ks[i] * delta;
+            barrier();
+        }
+        if (pc.n_commit > 0u) [[unroll]] for (uint i = 0; i < 128; i++) act[sb + i * 128u] = s[i];
+    }
+
+    for (uint t = 0; t < pc.ntok; t++) {
+        const uint cv = pc.cv_off + t * pc.cv_stride;
+        const float q = act[cv + hk * 128u + j];
+        const float k = act[cv + nk * 128u + hk * 128u + j];
+        const float v = act[cv + 2u * nk * 128u + h * 128u + j];
+        const float alpha_raw = act[pc.alpha_off + t * nv + h];
+        const float beta_raw = act[pc.beta_off + t * nv + h];
+        if (!direct) {
+            const uint pd = pc.pend_off + t * PS;
+            act[pd + h * 128u + j] = k;
+            act[pd + VD + h * 128u + j] = v;
+            if (j == 0u) { act[pd + AB + h] = alpha_raw; act[pd + AB + nv + h] = beta_raw; }
+        }
+        float beta, decay;
+        prep(q, k, alpha_raw, beta_raw, h, j, beta, decay, true);
+        float kv = 0.0;
+        [[unroll]] for (uint i = 0; i < 128; i++) { s[i] *= decay; kv += s[i] * ks[i]; }
+        const float delta = (v - kv) * beta;
+        float o = 0.0;
+        [[unroll]] for (uint i = 0; i < 128; i++) { s[i] += ks[i] * delta; o += s[i] * qs[i]; }
+        float so = o * o, d1 = 0.0, d2 = 0.0;
+        sum3(so, d1, d2);
+        const float z = act[pc.z_off + t * pc.z_stride + h * 128u + j];
+        act[pc.out_off + t * pc.out_stride + h * 128u + j] = o * inversesqrt(so / 128.0 + pc.eps) * w_f32[pc.norm_off + j] * silu(z);
+    }
+
+    if (direct) [[unroll]] for (uint i = 0; i < 128; i++) act[sb + i * 128u] = s[i];
+}

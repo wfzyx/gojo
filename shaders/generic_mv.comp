@@ -1,7 +1,7 @@
 #version 460
 // Universal reference quantized matvec / small-batch matmul / embedding lookup.
 // Reads raw GGUF tensor bytes directly from binding 0 (no repacking required).
-// Supports any (M, N, K) and GGML types: F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS.
+// Supports any (M, N, K) and GGML types: F32, F16, BF16, Q4_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S.
 //
 // Dispatch:
 //   mode == 0 (matvec/matmul): (N, M, 1), local_size_x = 64. Y[t, n] = dot(W[n, :], X[t, :]) (+ optional bias/add)
@@ -33,6 +33,74 @@ const float KVALUES_IQ4NL[16] = float[16](
        1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
 );
 
+// iq3s_grid[512] from ggml-common.h (each entry = 4 packed u8 magnitudes, little-endian)
+const uint IQ3S_GRID[512] = uint[512](
+    0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
+    0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
+    0x0101090bu, 0x0101090fu, 0x01010b03u, 0x01010b07u, 0x01010d01u, 0x01010d05u, 0x01010f03u, 0x01010f09u,
+    0x01010f0fu, 0x01030101u, 0x01030103u, 0x01030105u, 0x01030109u, 0x01030301u, 0x01030303u, 0x0103030bu,
+    0x01030501u, 0x01030507u, 0x0103050fu, 0x01030703u, 0x0103070bu, 0x01030909u, 0x01030d03u, 0x01030d0bu,
+    0x01030f05u, 0x01050101u, 0x01050103u, 0x0105010bu, 0x0105010fu, 0x01050301u, 0x01050307u, 0x0105030du,
+    0x01050503u, 0x0105050bu, 0x01050701u, 0x01050709u, 0x01050905u, 0x0105090bu, 0x0105090fu, 0x01050b03u,
+    0x01050b07u, 0x01050f01u, 0x01050f07u, 0x01070107u, 0x01070303u, 0x0107030bu, 0x01070501u, 0x01070505u,
+    0x01070703u, 0x01070707u, 0x0107070du, 0x01070909u, 0x01070b01u, 0x01070b05u, 0x01070d0fu, 0x01070f03u,
+    0x01070f0bu, 0x01090101u, 0x01090307u, 0x0109030fu, 0x01090503u, 0x01090509u, 0x01090705u, 0x01090901u,
+    0x01090907u, 0x01090b03u, 0x01090f01u, 0x010b0105u, 0x010b0109u, 0x010b0501u, 0x010b0505u, 0x010b050du,
+    0x010b0707u, 0x010b0903u, 0x010b090bu, 0x010b090fu, 0x010b0d0du, 0x010b0f07u, 0x010d010du, 0x010d0303u,
+    0x010d0307u, 0x010d0703u, 0x010d0b05u, 0x010d0f03u, 0x010f0101u, 0x010f0105u, 0x010f0109u, 0x010f0501u,
+    0x010f0505u, 0x010f050du, 0x010f0707u, 0x010f0b01u, 0x010f0b09u, 0x03010101u, 0x03010103u, 0x03010105u,
+    0x03010109u, 0x03010301u, 0x03010303u, 0x03010307u, 0x0301030bu, 0x0301030fu, 0x03010501u, 0x03010505u,
+    0x03010703u, 0x03010709u, 0x0301070du, 0x03010b09u, 0x03010b0du, 0x03010d03u, 0x03010f05u, 0x03030101u,
+    0x03030103u, 0x03030107u, 0x0303010du, 0x03030301u, 0x03030309u, 0x03030503u, 0x03030701u, 0x03030707u,
+    0x03030903u, 0x03030b01u, 0x03030b05u, 0x03030f01u, 0x03030f0du, 0x03050101u, 0x03050305u, 0x0305030bu,
+    0x0305030fu, 0x03050501u, 0x03050509u, 0x03050705u, 0x03050901u, 0x03050907u, 0x03050b0bu, 0x03050d01u,
+    0x03050f05u, 0x03070103u, 0x03070109u, 0x0307010fu, 0x03070301u, 0x03070307u, 0x03070503u, 0x0307050fu,
+    0x03070701u, 0x03070709u, 0x03070903u, 0x03070d05u, 0x03070f01u, 0x03090107u, 0x0309010bu, 0x03090305u,
+    0x03090309u, 0x03090703u, 0x03090707u, 0x03090905u, 0x0309090du, 0x03090b01u, 0x03090b09u, 0x030b0103u,
+    0x030b0301u, 0x030b0307u, 0x030b0503u, 0x030b0701u, 0x030b0705u, 0x030b0b03u, 0x030d0501u, 0x030d0509u,
+    0x030d050fu, 0x030d0909u, 0x030d090du, 0x030f0103u, 0x030f0107u, 0x030f0301u, 0x030f0305u, 0x030f0503u,
+    0x030f070bu, 0x030f0903u, 0x030f0d05u, 0x030f0f01u, 0x05010101u, 0x05010103u, 0x05010107u, 0x0501010bu,
+    0x0501010fu, 0x05010301u, 0x05010305u, 0x05010309u, 0x0501030du, 0x05010503u, 0x05010507u, 0x0501050fu,
+    0x05010701u, 0x05010705u, 0x05010903u, 0x05010907u, 0x0501090bu, 0x05010b01u, 0x05010b05u, 0x05010d0fu,
+    0x05010f01u, 0x05010f07u, 0x05010f0bu, 0x05030101u, 0x05030105u, 0x05030301u, 0x05030307u, 0x0503030fu,
+    0x05030505u, 0x0503050bu, 0x05030703u, 0x05030709u, 0x05030905u, 0x05030b03u, 0x05050103u, 0x05050109u,
+    0x0505010fu, 0x05050503u, 0x05050507u, 0x05050701u, 0x0505070fu, 0x05050903u, 0x05050b07u, 0x05050b0fu,
+    0x05050f03u, 0x05050f09u, 0x05070101u, 0x05070105u, 0x0507010bu, 0x05070303u, 0x05070505u, 0x05070509u,
+    0x05070703u, 0x05070707u, 0x05070905u, 0x05070b01u, 0x05070d0du, 0x05090103u, 0x0509010fu, 0x05090501u,
+    0x05090507u, 0x05090705u, 0x0509070bu, 0x05090903u, 0x05090f05u, 0x05090f0bu, 0x050b0109u, 0x050b0303u,
+    0x050b0505u, 0x050b070fu, 0x050b0901u, 0x050b0b07u, 0x050b0f01u, 0x050d0101u, 0x050d0105u, 0x050d010fu,
+    0x050d0503u, 0x050d0b0bu, 0x050d0d03u, 0x050f010bu, 0x050f0303u, 0x050f050du, 0x050f0701u, 0x050f0907u,
+    0x050f0b01u, 0x07010105u, 0x07010303u, 0x07010307u, 0x0701030bu, 0x0701030fu, 0x07010505u, 0x07010703u,
+    0x07010707u, 0x0701070bu, 0x07010905u, 0x07010909u, 0x0701090fu, 0x07010b03u, 0x07010d07u, 0x07010f03u,
+    0x07030103u, 0x07030107u, 0x0703010bu, 0x07030309u, 0x07030503u, 0x07030507u, 0x07030901u, 0x07030d01u,
+    0x07030f05u, 0x07030f0du, 0x07050101u, 0x07050305u, 0x07050501u, 0x07050705u, 0x07050709u, 0x07050b01u,
+    0x07070103u, 0x07070301u, 0x07070309u, 0x07070503u, 0x07070507u, 0x0707050fu, 0x07070701u, 0x07070903u,
+    0x07070907u, 0x0707090fu, 0x07070b0bu, 0x07070f07u, 0x07090107u, 0x07090303u, 0x0709030du, 0x07090505u,
+    0x07090703u, 0x07090b05u, 0x07090d01u, 0x07090d09u, 0x070b0103u, 0x070b0301u, 0x070b0305u, 0x070b050bu,
+    0x070b0705u, 0x070b0909u, 0x070b0b0du, 0x070b0f07u, 0x070d030du, 0x070d0903u, 0x070f0103u, 0x070f0107u,
+    0x070f0501u, 0x070f0505u, 0x070f070bu, 0x09010101u, 0x09010109u, 0x09010305u, 0x09010501u, 0x09010509u,
+    0x0901050fu, 0x09010705u, 0x09010903u, 0x09010b01u, 0x09010f01u, 0x09030105u, 0x0903010fu, 0x09030303u,
+    0x09030307u, 0x09030505u, 0x09030701u, 0x0903070bu, 0x09030907u, 0x09030b03u, 0x09030b0bu, 0x09050103u,
+    0x09050107u, 0x09050301u, 0x0905030bu, 0x09050503u, 0x09050707u, 0x09050901u, 0x09050b0fu, 0x09050d05u,
+    0x09050f01u, 0x09070109u, 0x09070303u, 0x09070307u, 0x09070501u, 0x09070505u, 0x09070703u, 0x0907070bu,
+    0x09090101u, 0x09090105u, 0x09090509u, 0x0909070fu, 0x09090901u, 0x09090f03u, 0x090b010bu, 0x090b010fu,
+    0x090b0503u, 0x090b0d05u, 0x090d0307u, 0x090d0709u, 0x090d0d01u, 0x090f0301u, 0x090f030bu, 0x090f0701u,
+    0x090f0907u, 0x090f0b03u, 0x0b010105u, 0x0b010301u, 0x0b010309u, 0x0b010505u, 0x0b010901u, 0x0b010909u,
+    0x0b01090fu, 0x0b010b05u, 0x0b010d0du, 0x0b010f09u, 0x0b030103u, 0x0b030107u, 0x0b03010bu, 0x0b030305u,
+    0x0b030503u, 0x0b030705u, 0x0b030f05u, 0x0b050101u, 0x0b050303u, 0x0b050507u, 0x0b050701u, 0x0b05070du,
+    0x0b050b07u, 0x0b070105u, 0x0b07010fu, 0x0b070301u, 0x0b07050fu, 0x0b070909u, 0x0b070b03u, 0x0b070d0bu,
+    0x0b070f07u, 0x0b090103u, 0x0b090109u, 0x0b090501u, 0x0b090705u, 0x0b09090du, 0x0b0b0305u, 0x0b0b050du,
+    0x0b0b0b03u, 0x0b0b0b07u, 0x0b0d0905u, 0x0b0f0105u, 0x0b0f0109u, 0x0b0f0505u, 0x0d010303u, 0x0d010307u,
+    0x0d01030bu, 0x0d010703u, 0x0d010707u, 0x0d010d01u, 0x0d030101u, 0x0d030501u, 0x0d03050fu, 0x0d030d09u,
+    0x0d050305u, 0x0d050709u, 0x0d050905u, 0x0d050b0bu, 0x0d050d05u, 0x0d050f01u, 0x0d070101u, 0x0d070309u,
+    0x0d070503u, 0x0d070901u, 0x0d09050bu, 0x0d090907u, 0x0d090d05u, 0x0d0b0101u, 0x0d0b0107u, 0x0d0b0709u,
+    0x0d0b0d01u, 0x0d0d010bu, 0x0d0d0901u, 0x0d0f0303u, 0x0d0f0307u, 0x0f010101u, 0x0f010109u, 0x0f01010fu,
+    0x0f010501u, 0x0f010505u, 0x0f01070du, 0x0f010901u, 0x0f010b09u, 0x0f010d05u, 0x0f030105u, 0x0f030303u,
+    0x0f030509u, 0x0f030907u, 0x0f03090bu, 0x0f050103u, 0x0f050109u, 0x0f050301u, 0x0f05030du, 0x0f050503u,
+    0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
+    0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u
+);
+
 // Read bytes via 64-bit BDA (no 4 GiB maxStorageBufferRange limit)
 uint rd_u8(WRef w, uint64_t b)  { return (w.u[uint(b >> 2ul)] >> ((uint(b) & 3u) * 8u)) & 255u; }
 int  rd_i8(WRef w, uint64_t b)  { uint v = rd_u8(w, b); return v >= 128u ? int(v) - 256 : int(v); }
@@ -51,10 +119,12 @@ uint row_bytes(uint ty, uint k) {
     if (ty == 30u) return k * 2u;               // BF16
     if (ty == 2u)  return (k / 32u) * 18u;      // Q4_0
     if (ty == 8u)  return (k / 32u) * 34u;      // Q8_0
+    if (ty == 11u) return (k / 256u) * 110u;    // Q3_K
     if (ty == 12u) return (k / 256u) * 144u;    // Q4_K
     if (ty == 13u) return (k / 256u) * 176u;    // Q5_K
     if (ty == 14u) return (k / 256u) * 210u;    // Q6_K
     if (ty == 20u) return (k / 32u) * 18u;      // IQ4_NL
+    if (ty == 21u) return (k / 256u) * 110u;    // IQ3_S
     if (ty == 23u) return (k / 256u) * 136u;    // IQ4_XS
     return k * 4u;
 }
@@ -169,6 +239,47 @@ float dequant_elem(WRef w, uint ty, uint64_t row_b, uint k) {
         uint idx = ((j & 31u) < 16u) ? (qbyte & 15u) : (qbyte >> 4u);
         return d * float(ls) * KVALUES_IQ4NL[idx];
     }
+    if (ty == 11u) {
+        // Q3_K: 256 elems / 110 bytes: hmask[32] (0), qs[64] (32), scales[12] (96), f16 d (108)
+        uint blk = k >> 8u;
+        uint j = k & 255u;
+        uint64_t p = row_b + uint64_t(blk) * 110ul;
+        float d = rd_f16(w, p + 108ul);
+        uint n = j >> 7u;            // 128-elem half
+        uint jj = j & 127u;
+        uint jq = jj >> 5u;          // 0..3 (2-bit plane)
+        uint l = jj & 31u;
+        uint is = n * 8u + jq * 2u + (l >> 4u); // 0..15 scale index
+        uint grp = is >> 2u, i4 = is & 3u;
+        uint sb_lo = rd_u8(w, p + 96ul + uint64_t((grp & 1u) * 4u + i4));
+        uint lo = (grp >= 2u) ? (sb_lo >> 4u) : (sb_lo & 15u);
+        uint hi = (rd_u8(w, p + 104ul + uint64_t(i4)) >> (2u * grp)) & 3u;
+        int sc = int(lo | (hi << 4u)) - 32;
+        uint qb = rd_u8(w, p + 32ul + uint64_t(n * 32u + l));
+        uint hm = rd_u8(w, p + uint64_t(l));
+        int q = int((qb >> (2u * jq)) & 3u) - (((hm >> (n * 4u + jq)) & 1u) != 0u ? 0 : 4);
+        return d * float(sc) * float(q);
+    }
+    if (ty == 21u) {
+        // IQ3_S: 256 elems / 110 bytes: f16 d (0), qs[64] (2), qh[8] (66), signs[32] (74), scales[4] (106)
+        uint blk = k >> 8u;
+        uint j = k & 255u;
+        uint64_t p = row_b + uint64_t(blk) * 110ul;
+        float d = rd_f16(w, p);
+        uint ib32 = j >> 5u;         // 0..7
+        uint l = (j & 31u) >> 3u;    // 0..3
+        uint e = j & 7u;             // 0..7 (4 from grid1, 4 from grid2)
+        uint hf = e >> 2u;
+        uint sc = rd_u8(w, p + 106ul + uint64_t(ib32 >> 1u));
+        sc = ((ib32 & 1u) == 0u) ? (sc & 15u) : (sc >> 4u);
+        float db = d * float(1u + 2u * sc);
+        uint qs = rd_u8(w, p + 2ul + uint64_t(ib32 * 8u + 2u * l + hf));
+        uint qh = rd_u8(w, p + 66ul + uint64_t(ib32));
+        uint gi = qs | ((qh << (8u - 2u * l - hf)) & 256u);
+        uint mag = (IQ3S_GRID[gi] >> (8u * (e & 3u))) & 255u;
+        uint sg = rd_u8(w, p + 74ul + uint64_t(ib32 * 4u + l));
+        return (((sg >> e) & 1u) != 0u) ? -db * float(mag) : db * float(mag);
+    }
     return 0.0;
 }
 
@@ -192,33 +303,36 @@ void main() {
         return;
     }
 
-    uint n = gl_WorkGroupID.x;
-    if (n >= N) return;
     uint xs = (x_stride != 0u) ? x_stride : K;
     uint ys = (y_stride != 0u) ? y_stride : N;
     uint xbase = x_off + t * xs;
-    uint64_t row_b = uint64_t(n) * rb;
-
-    float acc = 0.0;
-    for (uint k = tid; k < K; k += 64u) {
-        acc += dequant_elem(w, w_type, row_b, k) * act[xbase + k];
-    }
-    acc = subgroupAdd(acc);
     uint n_sg = 64u / gl_SubgroupSize;
-    if (n_sg > 1u) {
-        if (subgroupElect()) s_red[gl_SubgroupID] = acc;
-        barrier();
-        if (tid == 0u) {
-            float tot = 0.0;
-            for (uint s = 0u; s < n_sg; s++) tot += s_red[s];
-            acc = tot;
+
+    // Grid-stride over rows: host clamps gl_NumWorkGroups.x to <= 65535 (maxComputeWorkGroupCount[0]).
+    // Loop trip count depends only on WG id / count, so it is uniform across the workgroup.
+    for (uint n = gl_WorkGroupID.x; n < N; n += gl_NumWorkGroups.x) {
+        uint64_t row_b = uint64_t(n) * rb;
+        float acc = 0.0;
+        for (uint k = tid; k < K; k += 64u) {
+            acc += dequant_elem(w, w_type, row_b, k) * act[xbase + k];
         }
-    }
-    if (tid == 0u) {
-        float val = acc * scale;
-        if (bias_off != 0xFFFFFFFFu) val += w_f32[bias_off + n];
-        uint dst = y_off + t * ys + n;
-        if (mode == 2u) act[dst] += val;
-        else            act[dst] = val;
+        acc = subgroupAdd(acc);
+        if (n_sg > 1u) {
+            if (subgroupElect()) s_red[gl_SubgroupID] = acc;
+            barrier();
+            if (tid == 0u) {
+                float tot = 0.0;
+                for (uint s = 0u; s < n_sg; s++) tot += s_red[s];
+                acc = tot;
+            }
+        }
+        if (tid == 0u) {
+            float val = acc * scale;
+            if (bias_off != 0xFFFFFFFFu) val += w_f32[bias_off + n];
+            uint dst = y_off + t * ys + n;
+            if (mode == 2u) act[dst] += val;
+            else            act[dst] = val;
+        }
+        if (n_sg > 1u) barrier(); // s_red reuse across iterations
     }
 }

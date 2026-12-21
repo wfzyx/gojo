@@ -12,6 +12,14 @@ package gojo_models
 //   3. Exact Muse Glimmer 1.5 graph: weightless embd_norm, 3:1 SWA (interleaved RoPE) / Global
 //      (NoPE) with QK-norm, full-dim sigmoid attn_gate before wo, post-attn/post-FFN RMSNorm
 //      (eps=1e-8), logit_scale, final_logit_softcapping, and always-on freeweights projection.
+//
+// Future optimization opportunities (RX 7900 XT baseline: 133.6 t/s decode, 707 t/s pp128):
+//   - GPU-side DFlash 2 selector walk: eliminates the 12.1 MB draft logit readback + CPU top-K
+//     scan in muse_dflash2_inject_and_draft (~10.2 ms -> ~8.5 ms/cyc, ~140+ t/s decode).
+//   - ubatch=128 + BN=64 prefill tile in core/gemm: halves weight reads again for pp128+
+//     (~707 t/s -> ~1,000+ t/s pp128).
+//   - Further verify bandwidth closing (~38.8 ms/cyc vs ~21 ms GDDR6 theoretical floor):
+//     split-K / dual-warp prefetch or quantized weight repacking (optional opt-in).
 
 import "core:fmt"
 import "core:math"

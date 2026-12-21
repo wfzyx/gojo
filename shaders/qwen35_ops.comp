@@ -1,0 +1,83 @@
+#version 450
+// Qwen3.5/3.6 full-attention helpers. local_size_x = 64.
+//   op 0: split interleaved attn_q [M, n_head * 2 * hd] (per head [Q_h(hd), gate_h(hd)]) into q_out [M, n_head * hd] and
+//         gate_out [M, n_head * hd]; per-head RMSNorm (w_f32[norm_off ..], eps) + partial NeoX RoPE on q_out.
+//         a_off = attn_q, b_off = q_out, c_off = gate_out. Dispatch (n_head, M, 1).
+//   op 1: per-head RMSNorm + partial NeoX RoPE on K [M, n_kv * hd] (a_off), V [M, n_kv * hd] (b_off); both stored as f16
+//         into kv[k_off + slot * n_kv * hd + h * hd ..] / kv[v_off + ...], slot = (p_pos + t) % kv_cap.
+//         Dispatch (n_kv, M, 1).
+//   op 2: act[a_off + idx] *= sigmoid(act[b_off + idx]) for idx < n. Dispatch ((n + 63) / 64, 1, 1).
+// RoPE (NeoX, position p_pos + t): pairs (i, i + n_rot/2), i < n_rot/2, theta = pos * freq_base^(-2i / n_rot);
+// dims >= n_rot are only normalised.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+    uint op, n_head, n_kv, hd;
+    uint n_rot, a_off, b_off, c_off;
+    uint norm_off, k_off, v_off, kv_cap;
+    uint n;
+    float eps, freq_base;
+} pc;
+
+shared float s_red[8];
+
+// RMSNorm + partial NeoX RoPE of one head row `src` (hd floats at act[src]); returns via callback-free store function.
+float head_inv(uint src, uint tid) {
+    float ss = 0.0;
+    for (uint i = tid; i < pc.hd; i += 64u) { const float v = act[src + i]; ss += v * v; }
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) tot += s_red[i];
+    barrier();
+    return inversesqrt(tot / float(pc.hd) + pc.eps);
+}
+
+// normalised + roped value of element d of the head row at src
+float norm_rope(uint src, uint d, float inv, uint pos) {
+    const uint half_rot = pc.n_rot / 2u;
+    float x = act[src + d] * inv * w_f32[pc.norm_off + d];
+    if (d >= pc.n_rot) return x;
+    const uint i = (d < half_rot) ? d : d - half_rot;
+    const uint d0 = i, d1 = i + half_rot;
+    const float x0 = (d == d0) ? x : act[src + d0] * inv * w_f32[pc.norm_off + d0];
+    const float x1 = (d == d1) ? x : act[src + d1] * inv * w_f32[pc.norm_off + d1];
+    const float theta = float(pos) * pow(pc.freq_base, -2.0 * float(i) / float(pc.n_rot));
+    const float c = cos(theta), sn = sin(theta);
+    return (d == d0) ? (x0 * c - x1 * sn) : (x1 * c + x0 * sn);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (pc.op == 2u) {
+        const uint idx = gl_GlobalInvocationID.x;
+        if (idx < pc.n) act[pc.a_off + idx] *= sigmoid_f(act[pc.b_off + idx]);
+        return;
+    }
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint pos = p_pos + t;
+    const uint hd = pc.hd;
+    if (pc.op == 0u) {
+        const uint src = pc.a_off + (t * pc.n_head + h) * 2u * hd;
+        const uint qo = pc.b_off + (t * pc.n_head + h) * hd;
+        const uint go = pc.c_off + (t * pc.n_head + h) * hd;
+        const float inv = head_inv(src, tid);
+        for (uint d = tid; d < hd; d += 64u) {
+            act[qo + d] = norm_rope(src, d, inv, pos);
+            act[go + d] = act[src + hd + d];
+        }
+        return;
+    }
+    // op 1
+    const uint src = pc.a_off + (t * pc.n_kv + h) * hd;
+    const uint vsrc = pc.b_off + (t * pc.n_kv + h) * hd;
+    const uint slot = pos % pc.kv_cap;
+    const uint kdst = pc.k_off + slot * pc.n_kv * hd + h * hd;
+    const uint vdst = pc.v_off + slot * pc.n_kv * hd + h * hd;
+    const float inv = head_inv(src, tid);
+    for (uint d = tid; d < hd; d += 64u) {
+        kv[kdst + d] = float16_t(norm_rope(src, d, inv, pos));
+        kv[vdst + d] = float16_t(act[vsrc + d]);
+    }
+}

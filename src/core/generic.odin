@@ -27,6 +27,9 @@ foreign generic_cpu {
 SPV_GEN_MV   :: #load("../../build/shaders/generic_mv.spv")
 SPV_GEN_OPS  :: #load("../../build/shaders/generic_ops.spv")
 SPV_GEN_ATTN :: #load("../../build/shaders/generic_attn.spv")
+SPV_QWEN35_GDN      :: #load("../../build/shaders/qwen35_gdn.spv")
+SPV_QWEN35_GDN_CONV :: #load("../../build/shaders/qwen35_gdn_conv.spv")
+SPV_QWEN35_OPS      :: #load("../../build/shaders/qwen35_ops.spv")
 
 GenMat :: struct {
 	byte_off: u64,
@@ -746,7 +749,7 @@ gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u
 		u32(addr), u32(addr >> 32), u32(W.type), W.N, W.K,
 		x_off, y_off, mode, 0, 0, f32w(scale), W.bias_off,
 	}
-	gx := mode == 1 ? u32(1) : W.N
+	gx := mode == 1 ? u32(1) : min(W.N, 65535)
 	cmd_dispatch(cb, m.ctx, m.p_mv, gx, M, 1, push[:])
 	cmd_barrier(cb)
 }

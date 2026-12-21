@@ -1,0 +1,43 @@
+#version 450
+// Qwen3.5/3.6 Gated DeltaNet input conv: causal depthwise conv (kernel 4) + SiLU over qkv_dim channels.
+// Dispatch: ((qkv_dim + 255) / 256, 1, 1), local_size_x = 256. Per-channel state = last 3 inputs (oldest first) at
+// act[state_off + ch * 3 ..]. Conv weights: w_f32[conv_w + ch * 4 ..] (taps oldest -> newest), conv_w a multiple of 4.
+//
+//   n_commit == 0xFFFFFFFF : direct mode. Run ntok tokens from the committed state; write the final s0,s1,s2 back.
+//   otherwise              : speculative pending-commit mode. Replay tokens 0..n_commit-1 from the raw inputs saved in
+//                            pend (pend_off + p * qkv_dim + ch) onto the state, write the committed state back (if
+//                            n_commit > 0), then run ntok tokens on a register copy, saving each raw input x to
+//                            pend_off + t * qkv_dim + ch for the next step's commit.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint in_off, conv_w, state_off, out_off;
+    uint qkv_dim, in_stride, out_stride, ntok;
+    uint pend_off, n_commit;
+} pc;
+void main() {
+    const uint ch = gl_GlobalInvocationID.x;
+    if (ch >= pc.qkv_dim) return;
+    const uint so = pc.state_off + ch * 3u;
+    float s0 = act[so], s1 = act[so + 1u], s2 = act[so + 2u];
+    const vec4 w = w_f4[pc.conv_w / 4u + ch];
+    if (pc.n_commit == 0xFFFFFFFFu) {
+        for (uint t = 0u; t < pc.ntok; t++) {
+            const float x = act[pc.in_off + t * pc.in_stride + ch];
+            act[pc.out_off + t * pc.out_stride + ch] = silu(w.x * s0 + w.y * s1 + w.z * s2 + w.w * x);
+            s0 = s1; s1 = s2; s2 = x;
+        }
+        act[so] = s0; act[so + 1u] = s1; act[so + 2u] = s2;
+        return;
+    }
+    for (uint p = 0u; p < pc.n_commit; p++) {
+        s0 = s1; s1 = s2; s2 = act[pc.pend_off + p * pc.qkv_dim + ch];
+    }
+    if (pc.n_commit > 0u) { act[so] = s0; act[so + 1u] = s1; act[so + 2u] = s2; }
+    for (uint t = 0u; t < pc.ntok; t++) {
+        const float x = act[pc.in_off + t * pc.in_stride + ch];
+        act[pc.out_off + t * pc.out_stride + ch] = silu(w.x * s0 + w.y * s1 + w.z * s2 + w.w * x);
+        act[pc.pend_off + t * pc.qkv_dim + ch] = x;
+        s0 = s1; s1 = s2; s2 = x;
+    }
+}

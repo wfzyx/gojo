@@ -438,7 +438,7 @@ bd_mm_q :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, W: DraftMat, M, x_f32_o
 		cmd_dispatch(cb, bd.ctx, bd.p_q8mm[M], (W.gm.N + 3) / 4, 1, 1, pc[:])
 	} else {
 		pc := [12]u32{u32(W.gm.byte_off), u32(W.gm.byte_off >> 32), u32(W.gm.type), W.gm.N, W.gm.K, x_f32_off, y_off, mode == 1 ? 2 : 0, 0, 0, f32w(1.0), W.gm.bias_off}
-		cmd_dispatch(cb, bd.ctx, bd.p_mv, W.gm.N, M, 1, pc[:])
+		cmd_dispatch(cb, bd.ctx, bd.p_mv, min(W.gm.N, 65535), M, 1, pc[:])
 	}
 	if barrier do cmd_barrier(cb)
 }

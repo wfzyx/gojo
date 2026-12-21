@@ -7,6 +7,7 @@ package gojo_core
 
 import "core:fmt"
 import "core:math"
+import "core:os"
 import "core:slice"
 import vk "vendor:vulkan"
 
@@ -419,4 +420,310 @@ cmd_generic_test :: proc(ctx: ^VkCtx) {
 		assert(diff < 1e-3, fmt.tprintf("generic-test MLA latent failed: diff=%e", diff))
 		fmt.printfln("generic-test [mla compressed latent KV]: diff=%.2e OK", diff)
 	}
+
+	quant_gemm_selftest(ctx)
+	qwen35_selftest(ctx)
+}
+
+// ---------------------------------------------------------------- 4. Multi-quant GEMM self-test (gemm_mat)
+
+// Checks gemm_mat for Q5_K / Q6_K / IQ4_XS (cooperative-matrix path, M >= 4) against the generic_mv reference path, and
+// generic_mv for Q3_K / IQ3_S / Q5_K / Q6_K / IQ4_XS against ggml's dequantizers when GOJO_QUANT_REF=<dir> holds the
+// reference dump (x.bin, <name>_w.bin, <name>_y.bin: N=70, K=512, M=20).
+quant_gemm_selftest :: proc(ctx: ^VkCtx) {
+	N :: 70; K :: 512; M :: 20
+	Case :: struct {name: string, ty: GGML_Type, bytes, d0, d1: int, cm: bool, sub: int} // sub: byte stride of 8 f16 scales per superblock (Q8_0 / IQ4_NL)
+	cases := [?]Case{
+		{"q5k", .Q5_K, 176, 0, 2, true, 0},
+		{"q6k", .Q6_K, 210, 208, -1, true, 0},
+		{"iq4xs", .IQ4_XS, 136, 0, -1, true, 0},
+		{"q8_0", .Q8_0, 272, 0, -1, true, 34},
+		{"iq4nl", .IQ4_NL, 144, 0, -1, true, 18},
+		{"q3k", .Q3_K, 110, 108, -1, true, 0},
+		{"iq3s", .IQ3_S, 110, 0, -1, true, 0},
+	}
+	ref_dir := os.get_env("GOJO_QUANT_REF", context.temp_allocator)
+	rb_max := 0
+	for c in cases do rb_max = max(rb_max, (K / 256) * c.bytes * N)
+
+	wbuf := buffer_create(ctx, rb_max, .Host, bda = true)
+	abuf := buffer_create(ctx, (M * K + 2 * M * N) * 4, .Device)
+	kvbuf := buffer_create(ctx, 256, .Device)
+	pbuf := buffer_create(ctx, 256, .Device_Host)
+	iobuf := buffer_create(ctx, (M * K + 2 * M * N) * 4, .Host)
+	defer {
+		buffer_destroy(ctx, &wbuf); buffer_destroy(ctx, &abuf); buffer_destroy(ctx, &kvbuf)
+		buffer_destroy(ctx, &pbuf); buffer_destroy(ctx, &iobuf)
+	}
+	vk_bind_buffers(ctx, {&wbuf, &abuf, &kvbuf, &pbuf, &iobuf})
+	g: GemmCtx
+	gemm_init(&g, ctx, want_q4k = false, want_multi = true)
+	cb := cmd_alloc(ctx)
+	waddr := buffer_address(ctx, wbuf)
+
+	X := make([]f32, M * K, context.temp_allocator)
+	seed: u32 = 12345
+	rnd :: proc(s: ^u32) -> u32 {s^ = s^ * 1664525 + 1013904223; return s^ >> 8}
+	if ref_dir != "" {
+		raw, err := os.read_entire_file(fmt.tprintf("%s/x.bin", ref_dir), context.temp_allocator)
+		assert(err == nil && len(raw) == M * K * 4, "quant selftest: bad x.bin")
+		copy(X, slice.reinterpret([]f32, raw))
+	} else {
+		for i in 0 ..< M * K do X[i] = f32(int(rnd(&seed) % 2001) - 1000) / 1000.0
+	}
+	copy(slice.reinterpret([]f32, iobuf.mapped[:M * K * 4]), X)
+
+	for c in cases {
+		rb := (K / 256) * c.bytes
+		wbytes := wbuf.mapped[:rb * N]
+		yref: []f32
+		if ref_dir != "" && !os.exists(fmt.tprintf("%s/%s_w.bin", ref_dir, c.name)) do continue // no ggml reference for this type
+		if ref_dir != "" {
+			raw, err := os.read_entire_file(fmt.tprintf("%s/%s_w.bin", ref_dir, c.name), context.temp_allocator)
+			assert(err == nil && len(raw) == rb * N, "quant selftest: bad w.bin")
+			copy(wbytes, raw)
+			rawy, erry := os.read_entire_file(fmt.tprintf("%s/%s_y.bin", ref_dir, c.name), context.temp_allocator)
+			assert(erry == nil && len(rawy) == M * N * 4, "quant selftest: bad y.bin")
+			yref = slice.reinterpret([]f32, rawy)
+		} else {
+			if !c.cm do continue // (all cases now have a CM path)
+			for i in 0 ..< len(wbytes) do wbytes[i] = u8(rnd(&seed) & 255)
+			for r in 0 ..< N do for sb in 0 ..< K / 256 {
+				b := wbytes[r * rb + sb * c.bytes:]
+				for j in 0 ..< (c.sub > 0 ? 8 : 1) {
+					d := u16(0x2000 + (rnd(&seed) & 0x0fff))
+					o := c.d0 + j * c.sub
+					b[o] = u8(d); b[o + 1] = u8(d >> 8)
+				}
+				if c.d1 >= 0 {
+					d2 := u16(0x2000 + (rnd(&seed) & 0x0fff))
+					b[c.d1] = u8(d2); b[c.d1 + 1] = u8(d2 >> 8)
+				}
+			}
+		}
+		W := GenMat{byte_off = waddr, type = c.ty, N = N, K = K, bias_off = 0xFFFFFFFF}
+		y_cm := u32(M * K)
+		y_mv := u32(M * K + M * N)
+		cmd_begin(ctx, cb, true)
+		rq := vk.BufferCopy{size = vk.DeviceSize(M * K * 4)}
+		vk.CmdCopyBuffer(cb, iobuf.buf, abuf.buf, 1, &rq)
+		cmd_barrier(cb)
+		if c.cm {
+			gemm_mat(&g, cb, W, 0, 0, 0, 0, y_cm, M)
+			cmd_barrier(cb)
+		}
+		saved := g.has_quant_cm
+		g.has_quant_cm = false
+		gemm_mat(&g, cb, W, 0, 0, 0, 0, y_mv, M)
+		g.has_quant_cm = saved
+		cmd_barrier(cb)
+		ro := vk.BufferCopy{srcOffset = vk.DeviceSize(M * K * 4), dstOffset = vk.DeviceSize(M * K * 4), size = vk.DeviceSize(2 * M * N * 4)}
+		vk.CmdCopyBuffer(cb, abuf.buf, iobuf.buf, 1, &ro)
+		hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
+		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+		cmd_end(cb)
+		submit_wait(ctx, cb)
+
+		out := slice.reinterpret([]f32, iobuf.mapped[:(M * K + 2 * M * N) * 4])
+		gcm := out[y_cm:][:M * N]
+		gmv := out[y_mv:][:M * N]
+		ref := yref != nil ? yref : gmv
+		mx: f32 = 1e-6
+		for v in ref do mx = max(mx, abs(v))
+		d_cm, d_mv: f32
+		for i in 0 ..< M * N {
+			if c.cm do d_cm = max(d_cm, abs(gcm[i] - ref[i]))
+			if yref != nil do d_mv = max(d_mv, abs(gmv[i] - ref[i]))
+		}
+		d_cm /= mx; d_mv /= mx
+		if c.cm && g.has_quant_cm do assert(d_cm < 6e-3, fmt.tprintf("quant selftest %s: cm rel diff %e", c.name, d_cm))
+		if yref != nil do assert(d_mv < 2e-4, fmt.tprintf("quant selftest %s: mv rel diff %e", c.name, d_mv))
+		fmt.printfln("generic-test [gemm_mat %s%s]: cm_rel=%.2e mv_rel=%.2e (max|y|=%.2f) OK", c.name, yref != nil ? " vs ggml" : " vs mv", d_cm, d_mv, mx)
+	}
+}
+
+// ---------------------------------------------------------------- 5. qwen35 GDN / conv / ops self-test
+
+@(private = "file")
+qt_rand :: proc(s: ^u32) -> f32 {
+	s^ = s^ * 1664525 + 1013904223
+	return f32(int((s^ >> 8) % 20001) - 10000) / 10000.0
+}
+
+// GDN + conv: a direct 5-token run must equal a speculative 3 + (replay 3, run 2) + (replay 2) sequence (outputs and
+// committed state). qwen35_ops: GPU vs CPU reference for the q/gate split + QK-norm + partial NeoX RoPE, f16 KV store, gate.
+qwen35_selftest :: proc(ctx: ^VkCtx) {
+	NK :: 4; NV :: 12; T :: 5
+	QKV :: (2 * NK + NV) * 128
+	PS :: 2 * NV * 128 + 2 * NV
+	o_cv :: 0
+	o_z :: o_cv + T * QKV
+	o_al :: o_z + T * NV * 128
+	o_be :: o_al + T * NV
+	o_outA :: o_be + T * NV
+	o_outB :: o_outA + T * NV * 128
+	o_stA :: o_outB + T * NV * 128
+	o_stB :: o_stA + NV * 16384
+	o_pend :: o_stB + NV * 16384
+	o_cin :: o_pend + T * PS
+	o_coA :: o_cin + T * QKV
+	o_coB :: o_coA + T * QKV
+	o_csA :: o_coB + T * QKV
+	o_csB :: o_csA + QKV * 3
+	o_cpend :: o_csB + QKV * 3
+	TOTAL :: o_cpend + T * QKV
+	W_DT :: 0; W_A :: NV; W_NORM :: 2 * NV; W_CONV :: 2 * NV + 128
+	W_TOTAL :: W_CONV + QKV * 4
+
+	wbuf := buffer_create(ctx, W_TOTAL * 4, .Host)
+	abuf := buffer_create(ctx, TOTAL * 4, .Host)
+	kvbuf := buffer_create(ctx, 64 * 1024, .Host)
+	pbuf := buffer_create(ctx, 256, .Device_Host)
+	iobuf := buffer_create(ctx, 256, .Host)
+	defer {
+		buffer_destroy(ctx, &wbuf); buffer_destroy(ctx, &abuf); buffer_destroy(ctx, &kvbuf)
+		buffer_destroy(ctx, &pbuf); buffer_destroy(ctx, &iobuf)
+	}
+	vk_bind_buffers(ctx, {&wbuf, &abuf, &kvbuf, &pbuf, &iobuf})
+	w := slice.reinterpret([]f32, wbuf.mapped[:W_TOTAL * 4])
+	a := slice.reinterpret([]f32, abuf.mapped[:TOTAL * 4])
+	pw := ([^]u32)(pbuf.mapped)
+	pw[0] = 5; pw[1] = 3; pw[2] = 8; pw[3] = 0
+	seed: u32 = 777
+	for i in 0 ..< NV {w[W_DT + i] = 0.3 * qt_rand(&seed); w[W_A + i] = -(0.55 + 0.45 * qt_rand(&seed))}
+	for i in 0 ..< 128 do w[W_NORM + i] = 1.0 + 0.2 * qt_rand(&seed)
+	for i in 0 ..< QKV * 4 do w[W_CONV + i] = 0.5 * qt_rand(&seed)
+	for i in 0 ..< T * QKV {a[o_cv + i] = qt_rand(&seed); a[o_cin + i] = qt_rand(&seed)}
+	for i in 0 ..< T * NV * 128 do a[o_z + i] = 2 * qt_rand(&seed)
+	for i in 0 ..< T * NV {a[o_al + i] = qt_rand(&seed); a[o_be + i] = 2 * qt_rand(&seed)}
+	for i in 0 ..< NV * 16384 {v := 0.1 * qt_rand(&seed); a[o_stA + i] = v; a[o_stB + i] = v}
+	for i in 0 ..< QKV * 3 {v := qt_rand(&seed); a[o_csA + i] = v; a[o_csB + i] = v}
+
+	p_gdn := pipeline_create(ctx, "qwen35_gdn", SPV_QWEN35_GDN)
+	p_conv := pipeline_create(ctx, "qwen35_gdn_conv", SPV_QWEN35_GDN_CONV)
+	p_ops := pipeline_create(ctx, "qwen35_ops", SPV_QWEN35_OPS)
+	cb := cmd_alloc(ctx)
+	run :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer, p: Pipeline, gx: u32, pc: []u32) {
+		cmd_begin(ctx, cb, true)
+		cmd_dispatch(cb, ctx, p, gx, 1, 1, pc)
+		cmd_end(cb)
+		submit_wait(ctx, cb)
+	}
+	eps := f32w(1e-6)
+	gdn :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer, p: Pipeline, st, out, row0, ntok, nc: u32, eps: u32) {
+		pc := [18]u32{
+			o_cv + row0 * QKV, QKV, o_z + row0 * NV * 128, NV * 128, o_al + row0 * NV, o_be + row0 * NV, W_DT, W_A, W_NORM,
+			st, out + row0 * NV * 128, NV * 128, o_pend, NK, NV, ntok, nc, eps,
+		}
+		run(ctx, cb, p, NV, pc[:])
+	}
+	conv :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer, p: Pipeline, st, out, row0, ntok, nc: u32) {
+		pc := [10]u32{o_cin + row0 * QKV, W_CONV, st, out + row0 * QKV, QKV, QKV, QKV, ntok, o_cpend, nc}
+		run(ctx, cb, p, (QKV + 255) / 256, pc[:])
+	}
+	maxdiff :: proc(x, y: []f32) -> f32 {
+		d: f32
+		for i in 0 ..< len(x) do d = max(d, abs(x[i] - y[i]))
+		return d
+	}
+	// A: direct 5 tokens
+	gdn(ctx, cb, p_gdn, o_stA, o_outA, 0, T, 0xFFFFFFFF, eps)
+	conv(ctx, cb, p_conv, o_csA, o_coA, 0, T, 0xFFFFFFFF)
+	// B: speculative 3, then (replay 3, run 2), then final commit of 2
+	gdn(ctx, cb, p_gdn, o_stB, o_outB, 0, 3, 0, eps)
+	conv(ctx, cb, p_conv, o_csB, o_coB, 0, 3, 0)
+	gdn(ctx, cb, p_gdn, o_stB, o_outB, 3, 2, 3, eps)
+	conv(ctx, cb, p_conv, o_csB, o_coB, 3, 2, 3)
+	gdn(ctx, cb, p_gdn, o_stB, o_outB, 0, 0, 2, eps)
+	conv(ctx, cb, p_conv, o_csB, o_coB, 0, 0, 2)
+	d_out := maxdiff(a[o_outA:][:T * NV * 128], a[o_outB:][:T * NV * 128])
+	d_st := maxdiff(a[o_stA:][:NV * 16384], a[o_stB:][:NV * 16384])
+	d_co := maxdiff(a[o_coA:][:T * QKV], a[o_coB:][:T * QKV])
+	d_cs := maxdiff(a[o_csA:][:QKV * 3], a[o_csB:][:QKV * 3])
+	mo: f32
+	for v in a[o_outA:][:T * NV * 128] do mo = max(mo, abs(v))
+	assert(mo > 1e-3 && mo == mo, "qwen35 selftest: degenerate GDN output")
+	assert(d_out < 1e-4 && d_st < 1e-5 && d_co < 1e-6 && d_cs < 1e-6,
+		fmt.tprintf("qwen35 selftest: gdn out=%e state=%e conv out=%e state=%e", d_out, d_st, d_co, d_cs))
+	fmt.printfln("generic-test [qwen35 gdn+conv direct vs speculative]: out=%.2e state=%.2e conv_out=%.2e conv_state=%.2e (max|out|=%.2f) OK", d_out, d_st, d_co, d_cs, mo)
+
+	// ---- qwen35_ops vs CPU
+	HD :: 32; NR :: 16; NH :: 2; NKVH :: 2; M :: 3; CAP :: 4; POS :: 5
+	FB :: f32(10000.0)
+	nrm := make([]f32, HD, context.temp_allocator)
+	for i in 0 ..< HD {nrm[i] = 1.0 + 0.3 * qt_rand(&seed); w[W_NORM + i] = nrm[i]}
+	q_in := make([]f32, M * NH * 2 * HD, context.temp_allocator)
+	k_in := make([]f32, M * NKVH * HD, context.temp_allocator)
+	v_in := make([]f32, M * NKVH * HD, context.temp_allocator)
+	for &v in q_in do v = 2 * qt_rand(&seed)
+	for &v in k_in do v = 2 * qt_rand(&seed)
+	for &v in v_in do v = 2 * qt_rand(&seed)
+	i_q :: 0
+	i_qo :: i_q + M * NH * 2 * HD
+	i_go :: i_qo + M * NH * HD
+	i_k :: i_go + M * NH * HD
+	i_v :: i_k + M * NKVH * HD
+	i_g2 :: i_v + M * NKVH * HD
+	copy(a[i_q:], q_in); copy(a[i_k:], k_in); copy(a[i_v:], v_in)
+	for i in 0 ..< 64 do a[i_g2 + i] = qt_rand(&seed)
+	gate_ref := make([]f32, 64, context.temp_allocator)
+	for i in 0 ..< 64 {s := a[i_g2 + 32 + i % 32]; _ = s}
+	// op 2 operands: act[i_g2 .. +32) *= sigmoid(act[i_g2 + 32 .. +32))
+	orig := make([]f32, 32, context.temp_allocator)
+	copy(orig, a[i_g2:][:32])
+	ops :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer, p: Pipeline, gx, gy: u32, pc: []u32) {
+		cmd_begin(ctx, cb, true)
+		cmd_dispatch(cb, ctx, p, gx, gy, 1, pc)
+		cmd_end(cb)
+		submit_wait(ctx, cb)
+	}
+	V_OFF :: CAP * NKVH * HD
+	// PC: op, n_head, n_kv, hd, n_rot, a_off, b_off, c_off, norm_off, k_off, v_off, kv_cap, n, eps, freq_base
+	pc0 := [15]u32{0, NH, NKVH, HD, NR, i_q, i_qo, i_go, W_NORM, 0, V_OFF, CAP, 0, eps, f32w(FB)}
+	ops(ctx, cb, p_ops, NH, M, pc0[:])
+	pc1 := [15]u32{1, NH, NKVH, HD, NR, i_k, i_v, 0, W_NORM, 0, V_OFF, CAP, 0, eps, f32w(FB)}
+	ops(ctx, cb, p_ops, NKVH, M, pc1[:])
+	pc2 := [15]u32{2, 0, 0, 0, 0, i_g2, i_g2 + 32, 0, 0, 0, 0, 0, 32, 0, 0}
+	ops(ctx, cb, p_ops, 1, 1, pc2[:])
+
+	rope_head :: proc(x: []f32, nrm: []f32, pos: int) -> [HD]f32 {
+		ss: f64
+		for v in x do ss += f64(v) * f64(v)
+		inv := f32(1.0 / math.sqrt(ss / HD + 1e-6))
+		y: [HD]f32
+		for d in 0 ..< HD do y[d] = x[d] * inv * nrm[d]
+		out := y
+		for i in 0 ..< NR / 2 {
+			th := f64(pos) * math.pow(f64(FB), -2.0 * f64(i) / NR)
+			c, s := f32(math.cos(th)), f32(math.sin(th))
+			out[i] = y[i] * c - y[i + NR / 2] * s
+			out[i + NR / 2] = y[i + NR / 2] * c + y[i] * s
+		}
+		return out
+	}
+	d_q, d_g, d_k, d_v, d_sg: f32
+	for t in 0 ..< M do for h in 0 ..< NH {
+		src := q_in[(t * NH + h) * 2 * HD:][:2 * HD]
+		r := rope_head(src[:HD], nrm, POS + t)
+		for d in 0 ..< HD {
+			d_q = max(d_q, abs(a[i_qo + (t * NH + h) * HD + d] - r[d]))
+			d_g = max(d_g, abs(a[i_go + (t * NH + h) * HD + d] - src[HD + d]))
+		}
+	}
+	kvh := slice.reinterpret([]f16, kvbuf.mapped[:2 * V_OFF * 2])
+	for t in 0 ..< M do for h in 0 ..< NKVH {
+		r := rope_head(k_in[(t * NKVH + h) * HD:][:HD], nrm, POS + t)
+		slot := (POS + t) % CAP
+		for d in 0 ..< HD {
+			d_k = max(d_k, abs(f32(kvh[slot * NKVH * HD + h * HD + d]) - r[d]))
+			d_v = max(d_v, abs(f32(kvh[V_OFF + slot * NKVH * HD + h * HD + d]) - v_in[(t * NKVH + h) * HD + d]))
+		}
+	}
+	for i in 0 ..< 32 {
+		ref := orig[i] / (1.0 + math.exp(-a[i_g2 + 32 + i]))
+		d_sg = max(d_sg, abs(a[i_g2 + i] - ref))
+	}
+	assert(d_q < 1e-4 && d_g == 0 && d_k < 5e-3 && d_v < 5e-3 && d_sg < 1e-5,
+		fmt.tprintf("qwen35 ops selftest: q=%e gate=%e k=%e v=%e sig=%e", d_q, d_g, d_k, d_v, d_sg))
+	fmt.printfln("generic-test [qwen35 ops rmsnorm+rope+split+kv+sigmoid]: q=%.2e gate=%.2e k=%.2e v=%.2e sig=%.2e OK", d_q, d_g, d_k, d_v, d_sg)
 }

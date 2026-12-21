@@ -16,6 +16,7 @@ SPV_Q4K_CM_F16_N32   :: #load("../../build/shaders/q4k_cm_f16_n32.spv")
 SPV_Q4K_I8_RDNA3     :: #load("../../build/shaders/q4k_i8_rdna3.spv")
 SPV_Q4K_I8_RDNA3_N32 :: #load("../../build/shaders/q4k_i8_rdna3_n32.spv")
 SPV_Q8_I8_RDNA3      :: #load("../../build/shaders/q8_i8_rdna3.spv")
+SPV_QUANT_CM_F16     :: #load("../../build/shaders/quant_cm_f16.spv")
 
 GemmKernelDesc :: struct {
 	name:     string,
@@ -81,6 +82,19 @@ GemmCtx :: struct {
 	p_q8_batch:      Pipeline,
 	q8_batch:        GemmKernelDesc,
 	has_q8_batch:    bool,
+
+	// Multi-quant (want_multi): portable KHR_cooperative_matrix GEMMs for Q5_K / Q6_K / IQ4_XS (quant_cm_f16.comp,
+	// specialized on W_TYPE) plus the universal generic_mv fallback (any type, any M).
+	p_q5k_cm:        Pipeline,
+	p_q6k_cm:        Pipeline,
+	p_iq4xs_cm:      Pipeline,
+	p_q8_cm:         Pipeline,
+	p_iq4nl_cm:      Pipeline,
+	p_q3k_cm:        Pipeline,
+	p_iq3s_cm:       Pipeline,
+	has_quant_cm:    bool,
+	p_mv:            Pipeline,
+	has_mv:          bool,
 }
 
 @(private = "file")
@@ -103,7 +117,7 @@ gemm_select :: proc(ctx: ^VkCtx, table: []GemmKernelDesc, fallback_name: string)
 	return best, found
 }
 
-gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false) {
+gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, want_multi := false) {
 	g.ctx = ctx
 	if want_q4k {
 		for bm in ([4]u32{1, 2, 4, 8}) {
@@ -134,6 +148,27 @@ gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false) 
 			g.p_q8_batch = pipeline_create(ctx, k.name, k.spv, req_subgroup = k.req_sg)
 			g.has_q8_batch = true
 		}
+	}
+	if want_multi {
+		if .CoopMat_F16 in ctx.caps && ctx.gemm_mode != "q4k_dp4a" {
+			sp5 := [1]u32{u32(GGML_Type.Q5_K)}
+			sp6 := [1]u32{u32(GGML_Type.Q6_K)}
+			spx := [1]u32{u32(GGML_Type.IQ4_XS)}
+			g.p_q5k_cm = pipeline_create(ctx, "q5k_cm_f16", SPV_QUANT_CM_F16, sp5[:])
+			g.p_q6k_cm = pipeline_create(ctx, "q6k_cm_f16", SPV_QUANT_CM_F16, sp6[:])
+			g.p_iq4xs_cm = pipeline_create(ctx, "iq4xs_cm_f16", SPV_QUANT_CM_F16, spx[:])
+			sp8 := [1]u32{u32(GGML_Type.Q8_0)}
+			spn := [1]u32{u32(GGML_Type.IQ4_NL)}
+			sp3 := [1]u32{u32(GGML_Type.Q3_K)}
+			sps := [1]u32{u32(GGML_Type.IQ3_S)}
+			g.p_q8_cm = pipeline_create(ctx, "q8_cm_f16", SPV_QUANT_CM_F16, sp8[:])
+			g.p_iq4nl_cm = pipeline_create(ctx, "iq4nl_cm_f16", SPV_QUANT_CM_F16, spn[:])
+			g.p_q3k_cm = pipeline_create(ctx, "q3k_cm_f16", SPV_QUANT_CM_F16, sp3[:])
+			g.p_iq3s_cm = pipeline_create(ctx, "iq3s_cm_f16", SPV_QUANT_CM_F16, sps[:])
+			g.has_quant_cm = true
+		}
+		g.p_mv = pipeline_create(ctx, "generic_mv", SPV_GEN_MV)
+		g.has_mv = true
 	}
 }
 
@@ -232,4 +267,51 @@ gemm_q8 :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, qs_off, d_off, N, K, xq_off, 
 		cmd_dispatch(cb, g.ctx, g.p_q8_dp4a[bm], gx, 1, 1, pc[:])
 		t0 += bm
 	}
+}
+
+// Pre-quantize X[M, K] -> Q8_1 when the weight type's kernel needs it (Q4_K int8 kernels / dp4a fallback).
+// No-op for every other type (they read FP32 X directly). Repacked Q8_0 weights use gemm_q8_prep / gemm_q8 directly.
+gemm_mat_prep :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd_off, xs_off, M: u32) {
+	#partial switch W.type {
+	case .Q4_K: gemm_q4k_prep(g, cb, x_off, xq_off, xd_off, xs_off, W.K, M)
+	}
+}
+
+// Dispatch Y[M, N] = X[M, K] @ W^T for any supported GGUF weight type.
+//   W.byte_off is the absolute 64-bit GPU address of the raw tensor (same convention as gemm_q4k). Raw-GGUF Q8_0 / IQ4_NL / Q3_K / IQ3_S use the quant_cm_f16 pipelines (generic_mv fallback otherwise); repacked Q8_0 (DFlash 2) goes through gemm_q8 directly.
+//   Q4_K requires contiguous X / Y (x_stride, y_stride must be 0 or K / N) and a prior gemm_mat_prep.
+gemm_mat :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd_off, xs_off, y_off, M: u32, x_stride: u32 = 0, y_stride: u32 = 0) {
+	#partial switch W.type {
+	case .Q4_K:
+		assert((x_stride == 0 || x_stride == W.K) && (y_stride == 0 || y_stride == W.N), "gemm_mat: Q4_K needs contiguous X/Y")
+		gemm_q4k(g, cb, W, x_off, xq_off, xd_off, xs_off, y_off, M)
+		return
+	case .Q5_K, .Q6_K, .IQ4_XS, .Q8_0, .IQ4_NL, .Q3_K, .IQ3_S:
+		if g.has_quant_cm && M >= 1 && (W.K % 256) == 0 && W.bias_off == 0xFFFFFFFF {
+			p: Pipeline
+			#partial switch W.type {
+			case .Q5_K:   p = g.p_q5k_cm
+			case .Q6_K:   p = g.p_q6k_cm
+			case .IQ4_XS: p = g.p_iq4xs_cm
+			case .Q8_0:   p = g.p_q8_cm
+			case .IQ4_NL: p = g.p_iq4nl_cm
+			case .Q3_K:   p = g.p_q3k_cm
+			case .IQ3_S:  p = g.p_iq3s_cm
+			}
+			addr := W.byte_off
+			pc := [12]u32{
+				u32(addr), u32(addr >> 32), W.N, W.K, M,
+				x_off, y_off, x_stride, y_stride, 0, 0, 0,
+			}
+			cmd_dispatch(cb, g.ctx, p, (W.N + 63) / 64, (M + 15) / 16, 1, pc[:])
+			return
+		}
+	}
+	assert(g.has_mv, "gemm_mat: generic_mv fallback not created (gemm_init want_multi = true)")
+	addr := W.byte_off
+	pc := [12]u32{
+		u32(addr), u32(addr >> 32), u32(W.type), W.N, W.K,
+		x_off, y_off, 0, x_stride, y_stride, f32w(1.0), W.bias_off,
+	}
+	cmd_dispatch(cb, g.ctx, g.p_mv, min(W.N, 65535), M, 1, pc[:])
 }

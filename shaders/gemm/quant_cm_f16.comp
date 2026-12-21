@@ -1,0 +1,390 @@
+#version 460
+// Portable KHR_cooperative_matrix (WMMA) raw-GGUF GEMM for Q5_K / Q6_K / IQ4_XS / Q8_0 / IQ4_NL / Q3_K / IQ3_S via 64-bit BDA (no repacking).
+// Same tile (BM=64 x BN=16, BK=128), push constants, LDS layout and dispatch as q4k_cm_f16.comp:
+//   Dispatch: ((N + 63) / 64, (M + 15) / 16, 1), local_size_x = 256.
+// Type selected by specialization constant W_TYPE (GGML type id): 13 = Q5_K, 14 = Q6_K, 23 = IQ4_XS, 8 = Q8_0, 20 = IQ4_NL, 11 = Q3_K, 21 = IQ3_S.
+//
+// 256 threads = 64 rows x 4 threads/row. Per BK=128 half-superblock, thread wk (0..3) of a row dequantizes the 32
+// contiguous elements [wk*32, wk*32+32) of that half into sW (4 uvec4 of f16). Values are computed in FP32 with the same
+// expression order as generic_mv.comp::dequant_elem and rounded to FP16 once (RTE via packHalf2x16).
+// Q6_K superblocks are 210 B (only 2-byte aligned) so all weight loads go through align-2 buffer references.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : enable
+#include "common.glsl"
+
+// Superblocks are only guaranteed 2-byte aligned (Q6_K = 210 B): every load is a u16 (u32 words = two u16 loads).
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer WRefH { uint16_t v[]; };
+
+// Q5_K (176 B) and IQ4_XS (136 B) superblocks are 4-byte aligned -> u32 word loads.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRefU { uint v[]; };
+
+layout(constant_id = 0) const uint W_TYPE = 13u;
+
+const uint SB_BYTES = (W_TYPE == 13u) ? 176u : ((W_TYPE == 14u) ? 210u : ((W_TYPE == 8u) ? 272u :
+                      ((W_TYPE == 20u) ? 144u : ((W_TYPE == 11u || W_TYPE == 21u) ? 110u : 136u))));
+
+// iq3s_grid[512] from ggml-common.h (copied from generic_mv.comp)
+const uint IQ3S_GRID[512] = uint[512](
+    0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
+    0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
+    0x0101090bu, 0x0101090fu, 0x01010b03u, 0x01010b07u, 0x01010d01u, 0x01010d05u, 0x01010f03u, 0x01010f09u,
+    0x01010f0fu, 0x01030101u, 0x01030103u, 0x01030105u, 0x01030109u, 0x01030301u, 0x01030303u, 0x0103030bu,
+    0x01030501u, 0x01030507u, 0x0103050fu, 0x01030703u, 0x0103070bu, 0x01030909u, 0x01030d03u, 0x01030d0bu,
+    0x01030f05u, 0x01050101u, 0x01050103u, 0x0105010bu, 0x0105010fu, 0x01050301u, 0x01050307u, 0x0105030du,
+    0x01050503u, 0x0105050bu, 0x01050701u, 0x01050709u, 0x01050905u, 0x0105090bu, 0x0105090fu, 0x01050b03u,
+    0x01050b07u, 0x01050f01u, 0x01050f07u, 0x01070107u, 0x01070303u, 0x0107030bu, 0x01070501u, 0x01070505u,
+    0x01070703u, 0x01070707u, 0x0107070du, 0x01070909u, 0x01070b01u, 0x01070b05u, 0x01070d0fu, 0x01070f03u,
+    0x01070f0bu, 0x01090101u, 0x01090307u, 0x0109030fu, 0x01090503u, 0x01090509u, 0x01090705u, 0x01090901u,
+    0x01090907u, 0x01090b03u, 0x01090f01u, 0x010b0105u, 0x010b0109u, 0x010b0501u, 0x010b0505u, 0x010b050du,
+    0x010b0707u, 0x010b0903u, 0x010b090bu, 0x010b090fu, 0x010b0d0du, 0x010b0f07u, 0x010d010du, 0x010d0303u,
+    0x010d0307u, 0x010d0703u, 0x010d0b05u, 0x010d0f03u, 0x010f0101u, 0x010f0105u, 0x010f0109u, 0x010f0501u,
+    0x010f0505u, 0x010f050du, 0x010f0707u, 0x010f0b01u, 0x010f0b09u, 0x03010101u, 0x03010103u, 0x03010105u,
+    0x03010109u, 0x03010301u, 0x03010303u, 0x03010307u, 0x0301030bu, 0x0301030fu, 0x03010501u, 0x03010505u,
+    0x03010703u, 0x03010709u, 0x0301070du, 0x03010b09u, 0x03010b0du, 0x03010d03u, 0x03010f05u, 0x03030101u,
+    0x03030103u, 0x03030107u, 0x0303010du, 0x03030301u, 0x03030309u, 0x03030503u, 0x03030701u, 0x03030707u,
+    0x03030903u, 0x03030b01u, 0x03030b05u, 0x03030f01u, 0x03030f0du, 0x03050101u, 0x03050305u, 0x0305030bu,
+    0x0305030fu, 0x03050501u, 0x03050509u, 0x03050705u, 0x03050901u, 0x03050907u, 0x03050b0bu, 0x03050d01u,
+    0x03050f05u, 0x03070103u, 0x03070109u, 0x0307010fu, 0x03070301u, 0x03070307u, 0x03070503u, 0x0307050fu,
+    0x03070701u, 0x03070709u, 0x03070903u, 0x03070d05u, 0x03070f01u, 0x03090107u, 0x0309010bu, 0x03090305u,
+    0x03090309u, 0x03090703u, 0x03090707u, 0x03090905u, 0x0309090du, 0x03090b01u, 0x03090b09u, 0x030b0103u,
+    0x030b0301u, 0x030b0307u, 0x030b0503u, 0x030b0701u, 0x030b0705u, 0x030b0b03u, 0x030d0501u, 0x030d0509u,
+    0x030d050fu, 0x030d0909u, 0x030d090du, 0x030f0103u, 0x030f0107u, 0x030f0301u, 0x030f0305u, 0x030f0503u,
+    0x030f070bu, 0x030f0903u, 0x030f0d05u, 0x030f0f01u, 0x05010101u, 0x05010103u, 0x05010107u, 0x0501010bu,
+    0x0501010fu, 0x05010301u, 0x05010305u, 0x05010309u, 0x0501030du, 0x05010503u, 0x05010507u, 0x0501050fu,
+    0x05010701u, 0x05010705u, 0x05010903u, 0x05010907u, 0x0501090bu, 0x05010b01u, 0x05010b05u, 0x05010d0fu,
+    0x05010f01u, 0x05010f07u, 0x05010f0bu, 0x05030101u, 0x05030105u, 0x05030301u, 0x05030307u, 0x0503030fu,
+    0x05030505u, 0x0503050bu, 0x05030703u, 0x05030709u, 0x05030905u, 0x05030b03u, 0x05050103u, 0x05050109u,
+    0x0505010fu, 0x05050503u, 0x05050507u, 0x05050701u, 0x0505070fu, 0x05050903u, 0x05050b07u, 0x05050b0fu,
+    0x05050f03u, 0x05050f09u, 0x05070101u, 0x05070105u, 0x0507010bu, 0x05070303u, 0x05070505u, 0x05070509u,
+    0x05070703u, 0x05070707u, 0x05070905u, 0x05070b01u, 0x05070d0du, 0x05090103u, 0x0509010fu, 0x05090501u,
+    0x05090507u, 0x05090705u, 0x0509070bu, 0x05090903u, 0x05090f05u, 0x05090f0bu, 0x050b0109u, 0x050b0303u,
+    0x050b0505u, 0x050b070fu, 0x050b0901u, 0x050b0b07u, 0x050b0f01u, 0x050d0101u, 0x050d0105u, 0x050d010fu,
+    0x050d0503u, 0x050d0b0bu, 0x050d0d03u, 0x050f010bu, 0x050f0303u, 0x050f050du, 0x050f0701u, 0x050f0907u,
+    0x050f0b01u, 0x07010105u, 0x07010303u, 0x07010307u, 0x0701030bu, 0x0701030fu, 0x07010505u, 0x07010703u,
+    0x07010707u, 0x0701070bu, 0x07010905u, 0x07010909u, 0x0701090fu, 0x07010b03u, 0x07010d07u, 0x07010f03u,
+    0x07030103u, 0x07030107u, 0x0703010bu, 0x07030309u, 0x07030503u, 0x07030507u, 0x07030901u, 0x07030d01u,
+    0x07030f05u, 0x07030f0du, 0x07050101u, 0x07050305u, 0x07050501u, 0x07050705u, 0x07050709u, 0x07050b01u,
+    0x07070103u, 0x07070301u, 0x07070309u, 0x07070503u, 0x07070507u, 0x0707050fu, 0x07070701u, 0x07070903u,
+    0x07070907u, 0x0707090fu, 0x07070b0bu, 0x07070f07u, 0x07090107u, 0x07090303u, 0x0709030du, 0x07090505u,
+    0x07090703u, 0x07090b05u, 0x07090d01u, 0x07090d09u, 0x070b0103u, 0x070b0301u, 0x070b0305u, 0x070b050bu,
+    0x070b0705u, 0x070b0909u, 0x070b0b0du, 0x070b0f07u, 0x070d030du, 0x070d0903u, 0x070f0103u, 0x070f0107u,
+    0x070f0501u, 0x070f0505u, 0x070f070bu, 0x09010101u, 0x09010109u, 0x09010305u, 0x09010501u, 0x09010509u,
+    0x0901050fu, 0x09010705u, 0x09010903u, 0x09010b01u, 0x09010f01u, 0x09030105u, 0x0903010fu, 0x09030303u,
+    0x09030307u, 0x09030505u, 0x09030701u, 0x0903070bu, 0x09030907u, 0x09030b03u, 0x09030b0bu, 0x09050103u,
+    0x09050107u, 0x09050301u, 0x0905030bu, 0x09050503u, 0x09050707u, 0x09050901u, 0x09050b0fu, 0x09050d05u,
+    0x09050f01u, 0x09070109u, 0x09070303u, 0x09070307u, 0x09070501u, 0x09070505u, 0x09070703u, 0x0907070bu,
+    0x09090101u, 0x09090105u, 0x09090509u, 0x0909070fu, 0x09090901u, 0x09090f03u, 0x090b010bu, 0x090b010fu,
+    0x090b0503u, 0x090b0d05u, 0x090d0307u, 0x090d0709u, 0x090d0d01u, 0x090f0301u, 0x090f030bu, 0x090f0701u,
+    0x090f0907u, 0x090f0b03u, 0x0b010105u, 0x0b010301u, 0x0b010309u, 0x0b010505u, 0x0b010901u, 0x0b010909u,
+    0x0b01090fu, 0x0b010b05u, 0x0b010d0du, 0x0b010f09u, 0x0b030103u, 0x0b030107u, 0x0b03010bu, 0x0b030305u,
+    0x0b030503u, 0x0b030705u, 0x0b030f05u, 0x0b050101u, 0x0b050303u, 0x0b050507u, 0x0b050701u, 0x0b05070du,
+    0x0b050b07u, 0x0b070105u, 0x0b07010fu, 0x0b070301u, 0x0b07050fu, 0x0b070909u, 0x0b070b03u, 0x0b070d0bu,
+    0x0b070f07u, 0x0b090103u, 0x0b090109u, 0x0b090501u, 0x0b090705u, 0x0b09090du, 0x0b0b0305u, 0x0b0b050du,
+    0x0b0b0b03u, 0x0b0b0b07u, 0x0b0d0905u, 0x0b0f0105u, 0x0b0f0109u, 0x0b0f0505u, 0x0d010303u, 0x0d010307u,
+    0x0d01030bu, 0x0d010703u, 0x0d010707u, 0x0d010d01u, 0x0d030101u, 0x0d030501u, 0x0d03050fu, 0x0d030d09u,
+    0x0d050305u, 0x0d050709u, 0x0d050905u, 0x0d050b0bu, 0x0d050d05u, 0x0d050f01u, 0x0d070101u, 0x0d070309u,
+    0x0d070503u, 0x0d070901u, 0x0d09050bu, 0x0d090907u, 0x0d090d05u, 0x0d0b0101u, 0x0d0b0107u, 0x0d0b0709u,
+    0x0d0b0d01u, 0x0d0d010bu, 0x0d0d0901u, 0x0d0f0303u, 0x0d0f0307u, 0x0f010101u, 0x0f010109u, 0x0f01010fu,
+    0x0f010501u, 0x0f010505u, 0x0f01070du, 0x0f010901u, 0x0f010b09u, 0x0f010d05u, 0x0f030105u, 0x0f030303u,
+    0x0f030509u, 0x0f030907u, 0x0f03090bu, 0x0f050103u, 0x0f050109u, 0x0f050301u, 0x0f05030du, 0x0f050503u,
+    0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
+    0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u
+);
+
+const float KVALUES_IQ4NL[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint w_lo;     // 64-bit GPU BDA of raw GGUF tensor (W_TYPE) (low 32 bits)
+    uint w_hi;     // 64-bit GPU BDA of raw GGUF tensor (W_TYPE) (high 32 bits)
+    uint N;        // output rows
+    uint K;        // inner dim (multiple of 256)
+    uint M;        // batch size (tokens)
+    uint x_off;    // f32 offset of X[M, K] in act[]
+    uint y_off;    // f32 offset of Y[M, N] in act[]
+    uint x_stride; // f32 stride of X per token (0 => K)
+    uint y_stride; // f32 stride of Y per token (0 => N)
+    uint mode;     // unused (0)
+    uint aux;      // unused
+    uint xs_off;   // unused
+};
+
+// Shared memory: 1 uvec4 = 8 float16_t. Stride 17 uvec4s = 136 f16s (padded by 8 f16s -> no bank conflicts).
+// Sizes: sW = 17,408 B, sX = 4,352 B, sOut = 4,096 B -> total = 25,856 B (25.25 KiB < 32 KiB).
+shared uvec4 sW[64 * 17];
+shared uvec4 sX[16 * 17];
+shared float sOut[4 * 256];
+
+#define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+void store_tile(CM_C acc, uint r_base, uint tok0, uint N, uint M, uint y_off, uint ys, uint tid, uint sg_id, uint n_sg) {
+    const uint r = tid >> 4u;
+    const uint t = tid & 15u;
+    if (n_sg == 4u) {
+        coopMatStore(acc, sOut, sg_id * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        if (r_base + r < N && tok0 + t < M) {
+            float v = sOut[tid] + sOut[256u + tid] + sOut[512u + tid] + sOut[768u + tid];
+            act[y_off + (tok0 + t) * ys + (r_base + r)] = v;
+        }
+        barrier();
+    } else {
+        if (sg_id < 4u) coopMatStore(acc, sOut, sg_id * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        float v = sOut[tid] + sOut[256u + tid] + sOut[512u + tid] + sOut[768u + tid];
+        barrier();
+        if (sg_id >= 4u) coopMatStore(acc, sOut, (sg_id - 4u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        if (r_base + r < N && tok0 + t < M) {
+            v += sOut[tid] + sOut[256u + tid] + sOut[512u + tid] + sOut[768u + tid];
+            act[y_off + (tok0 + t) * ys + (r_base + r)] = v;
+        }
+        barrier();
+    }
+}
+
+uint rw(WRefH p, uint wi) { return uint(p.v[2u * wi]) | (uint(p.v[2u * wi + 1u]) << 16u); }
+
+uint pk(float a, float b) { return packHalf2x16(vec2(a, b)); }
+
+// Dequantize the 32 elements [h*128 + wk*32, +32) of the superblock at `sbp` into sW[wdst .. wdst+3] (uvec4 of 8 f16).
+void dequant_half(uint64_t sbp, uint h, uint wk, uint wdst) {
+    WRefH ph = WRefH(sbp);
+    float v[32];
+
+    if (W_TYPE == 13u) {
+        // Q5_K: f16 d (0), f16 dmin (2), scales[12] (4), qh[32] (16), qs[128] (48)
+        const uint w0 = rw(ph, 0);
+        const float d = unpackHalf2x16(w0).x;
+        const float dmin = unpackHalf2x16(w0).y;
+        const uint sb = h * 4u + wk;           // 32-elem sub-block
+        const uint s0 = rw(ph, 1), s1 = rw(ph, 2), s2 = rw(ph, 3);
+        uint sc, mn;
+        if (sb < 4u) {
+            sc = (s0 >> (sb * 8u)) & 63u;
+            mn = (s1 >> (sb * 8u)) & 63u;
+        } else {
+            const uint b = sb - 4u;
+            sc = ((s2 >> (b * 8u)) & 15u) | (((s0 >> (b * 8u)) >> 6u & 3u) << 4u);
+            mn = ((s2 >> (b * 8u)) >> 4u & 15u) | (((s1 >> (b * 8u)) >> 6u & 3u) << 4u);
+        }
+        const float ds = d * float(sc);
+        const float mm = dmin * float(mn);
+        const uint pair = sb >> 1u;
+        const uint qsw = 12u + pair * 8u;
+        const uint nsh = (wk & 1u) * 4u;
+        WRefU pu = WRefU(sbp);
+        [[unroll]] for (uint w = 0u; w < 8u; w++) {
+            const uint ql4 = pu.v[qsw + w];
+            const uint qh4 = pu.v[4u + w];
+            [[unroll]] for (uint b = 0u; b < 4u; b++) {
+                const uint ql = ((ql4 >> (b * 8u)) >> nsh) & 15u;
+                const uint qh = ((qh4 >> (b * 8u)) >> sb) & 1u;
+                v[w * 4u + b] = ds * float(ql | (qh << 4u)) - mm;
+            }
+        }
+    } else if (W_TYPE == 14u) {
+        // Q6_K: ql[128] (0), qh[64] (128), scales[16] i8 (192), f16 d (208)
+        const float d = unpackHalf2x16(uint(ph.v[104])).x;
+        const uint scp = uint(ph.v[96u + h * 4u + wk]);   // two consecutive i8 scales: elems 0..15, 16..31
+        const int sc0 = int(scp & 255u) - int((scp & 128u) << 1u);
+        const int sc1 = int((scp >> 8u) & 255u) - int(((scp >> 8u) & 128u) << 1u);
+        const uint qlw = h * 16u + (wk & 1u) * 8u;
+        const uint qhw = 32u + h * 8u;
+        const uint lsh = (wk >> 1u) * 4u;      // quad < 2 -> low nibble, else high
+        const uint hsh = wk * 2u;
+        [[unroll]] for (uint w = 0u; w < 8u; w++) {
+            const uint ql4 = rw(ph, qlw + w);
+            const uint qh4 = rw(ph, qhw + w);
+            [[unroll]] for (uint b = 0u; b < 4u; b++) {
+                const uint ql = ((ql4 >> (b * 8u)) >> lsh) & 15u;
+                const uint qh = ((qh4 >> (b * 8u)) >> hsh) & 3u;
+                const int q = int(ql | (qh << 4u)) - 32;
+                v[w * 4u + b] = d * float((w * 4u + b) < 16u ? sc0 : sc1) * float(q);
+            }
+        }
+    } else if (W_TYPE == 23u) {
+        // IQ4_XS: f16 d (0), u16 scales_h (2), scales_l[4] (4), qs[128] (8)
+        const uint w0 = rw(ph, 0);
+        const float d = unpackHalf2x16(w0).x;
+        const uint sb = h * 4u + wk;
+        const uint sl = (rw(ph, 1) >> ((sb >> 1u) * 8u)) & 255u;
+        const uint sl4 = ((sb & 1u) == 0u) ? (sl & 15u) : (sl >> 4u);
+        const uint sh2 = ((w0 >> 16u) >> (2u * sb)) & 3u;
+        const float dl = d * float(int(sl4 | (sh2 << 4u)) - 32);
+        const uint qw = 2u + sb * 4u;
+        WRefU pu = WRefU(sbp);
+        [[unroll]] for (uint w = 0u; w < 4u; w++) {
+            const uint q4 = pu.v[qw + w];
+            [[unroll]] for (uint b = 0u; b < 4u; b++) {
+                const uint qb = (q4 >> (b * 8u)) & 255u;
+                v[w * 4u + b]        = dl * KVALUES_IQ4NL[qb & 15u];
+                v[16u + w * 4u + b]  = dl * KVALUES_IQ4NL[qb >> 4u];
+            }
+        }
+    } else if (W_TYPE == 8u) {
+        // Q8_0: 8 blocks of 32 elems / 34 B per superblock: f16 d, 32 i8 qs
+        const uint blk = h * 4u + wk;
+        const uint o = blk * 17u;
+        const float d = unpackHalf2x16(uint(ph.v[o])).x;
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            const uint u = uint(ph.v[o + 1u + i]);
+            const int q0 = int(u & 255u) - int((u & 128u) << 1u);
+            const int q1 = int((u >> 8u) & 255u) - int(((u >> 8u) & 128u) << 1u);
+            v[2u * i]      = d * float(q0);
+            v[2u * i + 1u] = d * float(q1);
+        }
+    } else if (W_TYPE == 20u) {
+        // IQ4_NL: 8 blocks of 32 elems / 18 B per superblock: f16 d, 16 qs bytes (low nibbles -> 0..15, high -> 16..31)
+        const uint blk = h * 4u + wk;
+        const uint o = blk * 9u;
+        const float d = unpackHalf2x16(uint(ph.v[o])).x;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            const uint u = uint(ph.v[o + 1u + i]);
+            [[unroll]] for (uint b = 0u; b < 2u; b++) {
+                const uint qb = (u >> (b * 8u)) & 255u;
+                v[2u * i + b]       = d * KVALUES_IQ4NL[qb & 15u];
+                v[16u + 2u * i + b] = d * KVALUES_IQ4NL[qb >> 4u];
+            }
+        }
+    } else if (W_TYPE == 11u) {
+        // Q3_K: hmask[32] (0), qs[64] (32), scales[12] (96), f16 d (108)
+        const float d = unpackHalf2x16(uint(ph.v[54])).x;
+        const uint s0 = rw(ph, 24), s1 = rw(ph, 25), s2 = rw(ph, 26);
+        const uint grp = h * 2u + (wk >> 1u);
+        const uint i4a = (wk & 1u) * 2u;       // scale index is = h*8 + wk*2 + (l >> 4): i4 = i4a, i4a + 1
+        const uint lw = ((grp & 1u) != 0u) ? s1 : s0;
+        int sc[2];
+        [[unroll]] for (uint k = 0u; k < 2u; k++) {
+            const uint i4 = i4a + k;
+            const uint sb_lo = (lw >> (i4 * 8u)) & 255u;
+            const uint lo = (grp >= 2u) ? (sb_lo >> 4u) : (sb_lo & 15u);
+            const uint hi = ((s2 >> (i4 * 8u)) >> (2u * grp)) & 3u;
+            sc[k] = int(lo | (hi << 4u)) - 32;
+        }
+        const uint qw = 8u + h * 8u;
+        const uint qsh = wk * 2u;
+        const uint hsh = h * 4u + wk;
+        [[unroll]] for (uint w = 0u; w < 8u; w++) {
+            const uint qb4 = rw(ph, qw + w);
+            const uint hm4 = rw(ph, w);
+            [[unroll]] for (uint b = 0u; b < 4u; b++) {
+                const uint l = w * 4u + b;
+                const int q = int(((qb4 >> (b * 8u)) >> qsh) & 3u) - ((((hm4 >> (b * 8u)) >> hsh) & 1u) != 0u ? 0 : 4);
+                v[l] = d * float(sc[l >> 4u]) * float(q);
+            }
+        }
+    } else {
+        // IQ3_S (21): f16 d (0), qs[64] (2), qh[8] (66), signs[32] (74), scales[4] (106)
+        const uint ib32 = h * 4u + wk;
+        const float d = unpackHalf2x16(uint(ph.v[0])).x;
+        const uint scb = (uint(ph.v[53u + (ib32 >> 2u)]) >> (((ib32 >> 1u) & 1u) * 8u)) & 255u;
+        const uint sc = ((ib32 & 1u) == 0u) ? (scb & 15u) : (scb >> 4u);
+        const float db = d * float(1u + 2u * sc);
+        const uint qh = (uint(ph.v[33u + (ib32 >> 1u)]) >> ((ib32 & 1u) * 8u)) & 255u;
+        uint q16[4];
+        [[unroll]] for (uint i = 0u; i < 4u; i++) q16[i] = uint(ph.v[1u + ib32 * 4u + i]);
+        const uint sgw = uint(ph.v[37u + ib32 * 2u]) | (uint(ph.v[38u + ib32 * 2u]) << 16u);
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uint sg = (sgw >> (l * 8u)) & 255u;
+            [[unroll]] for (uint hf = 0u; hf < 2u; hf++) {
+                const uint kq = 2u * l + hf;
+                const uint qs = (q16[kq >> 1u] >> ((kq & 1u) * 8u)) & 255u;
+                const uint gi = qs | ((qh << (8u - 2u * l - hf)) & 256u);
+                const uint grid = IQ3S_GRID[gi];
+                [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    const uint e = hf * 4u + i;
+                    const float mag = db * float((grid >> (8u * i)) & 255u);
+                    v[l * 8u + e] = (((sg >> e) & 1u) != 0u) ? -mag : mag;
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        sW[wdst + g] = uvec4(pk(v[g * 8u + 0u], v[g * 8u + 1u]), pk(v[g * 8u + 2u], v[g * 8u + 3u]),
+                             pk(v[g * 8u + 4u], v[g * 8u + 5u]), pk(v[g * 8u + 6u], v[g * 8u + 7u]));
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg_id = gl_SubgroupID;
+    const uint n_sg = 256u / gl_SubgroupSize; // 4 on Wave64, 8 on Wave32
+
+    const uint row0 = gl_WorkGroupID.x * 64u;
+    const uint tok0 = gl_WorkGroupID.y * 16u;
+    const uint xs = (x_stride != 0u) ? x_stride : K;
+    const uint ys = (y_stride != 0u) ? y_stride : N;
+
+    const uint64_t wbase = (uint64_t(w_hi) << 32ul) | uint64_t(w_lo);
+    const uint n_sb = K >> 8u;
+
+    // 64 rows x 4 threads/row; thread wk dequantizes elements [wk*32, +32) of each 128-elem half superblock.
+    const uint wr   = tid >> 2u;
+    const uint wk   = tid & 3u;
+    const uint gn   = row0 + wr;
+    const uint64_t row_b = uint64_t(min(gn, N - 1u)) * uint64_t(n_sb) * uint64_t(SB_BYTES);
+    const uint wdst = wr * 17u + wk * 4u;
+
+    // X load: 16 toks x 128 floats -> 8 floats (1 uvec4 of f16) per thread
+    const uint xt   = tid >> 4u;
+    const uint xk8  = tid & 15u;
+    const uint gt   = tok0 + xt;
+    const bool xt_ok = gt < M;
+    const uint xdst = xt * 17u + xk8;
+
+    const uint ks_step = (n_sg == 4u) ? 2u : 1u;
+    const uint ks_beg  = sg_id * ks_step;
+
+    CM_C acc0 = CM_C(0.0);
+    CM_C acc1 = CM_C(0.0);
+    CM_C acc2 = CM_C(0.0);
+    CM_C acc3 = CM_C(0.0);
+
+    for (uint sb = 0u; sb < n_sb; sb++) {
+        const uint64_t sbp = wbase + row_b + uint64_t(sb) * uint64_t(SB_BYTES);
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            dequant_half(sbp, h, wk, wdst);
+
+            if (xt_ok) {
+                uint xidx4 = (x_off + gt * xs + (sb << 8u) + h * 128u + (xk8 << 3u)) >> 2u;
+                vec4 xv0 = act4[xidx4 + 0u];
+                vec4 xv1 = act4[xidx4 + 1u];
+                sX[xdst] = uvec4(packHalf2x16(xv0.xy), packHalf2x16(xv0.zw), packHalf2x16(xv1.xy), packHalf2x16(xv1.zw));
+            } else {
+                sX[xdst] = uvec4(0u);
+            }
+            barrier();
+
+            [[unroll]] for (uint s = 0u; s < 2u; s++) {
+                if (s < ks_step) {
+                    uint k_u4 = (ks_beg + s) * 2u;
+                    CM_B b;
+                    CM_A a;
+                    coopMatLoad(b, sX, k_u4, 17u, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(a, sW, k_u4,             17u, gl_CooperativeMatrixLayoutRowMajor); acc0 = coopMatMulAdd(a, b, acc0);
+                    coopMatLoad(a, sW, 16u * 17u + k_u4, 17u, gl_CooperativeMatrixLayoutRowMajor); acc1 = coopMatMulAdd(a, b, acc1);
+                    coopMatLoad(a, sW, 32u * 17u + k_u4, 17u, gl_CooperativeMatrixLayoutRowMajor); acc2 = coopMatMulAdd(a, b, acc2);
+                    coopMatLoad(a, sW, 48u * 17u + k_u4, 17u, gl_CooperativeMatrixLayoutRowMajor); acc3 = coopMatMulAdd(a, b, acc3);
+                }
+            }
+            barrier();
+        }
+    }
+
+    store_tile(acc0, row0 +  0u, tok0, N, M, y_off, ys, tid, sg_id, n_sg);
+    store_tile(acc1, row0 + 16u, tok0, N, M, y_off, ys, tid, sg_id, n_sg);
+    store_tile(acc2, row0 + 32u, tok0, N, M, y_off, ys, tid, sg_id, n_sg);
+    store_tile(acc3, row0 + 48u, tok0, N, M, y_off, ys, tid, sg_id, n_sg);
+}

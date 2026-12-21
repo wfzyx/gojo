@@ -24,6 +24,7 @@ GGML_Type :: enum u32 {
 	Q6_K = 14,
 	Q8_K = 15,
 	IQ4_NL = 20,
+	IQ3_S  = 21,
 	IQ4_XS = 23,
 	I8     = 24,
 	I16    = 25,
@@ -42,10 +43,12 @@ ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
 	case .Q5_0: return 32, 22
 	case .Q5_1: return 32, 24
 	case .Q8_0: return 32, 34
+	case .Q3_K: return 256, 110
 	case .Q4_K: return 256, 144
 	case .Q5_K: return 256, 176
 	case .Q6_K: return 256, 210
 	case .IQ4_NL: return 32, 18
+	case .IQ3_S: return 256, 110
 	case .IQ4_XS: return 256, 136
 	case .I8:     return 1, 1
 	case .I16:    return 1, 2
