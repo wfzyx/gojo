@@ -618,6 +618,38 @@ mt12_gpu_matvec :: proc(g: ^MT12_Gpu_Ctx, gt: ^MT12_Gpu_Tensor, x: []f32, y: []f
 	return f64(ts[1] - ts[0]) * vkc.timestamp_ns / 1e6 / f64(iters)
 }
 
+// Records y = W x for M tokens into an existing command buffer (one fused kernel dispatch per token + a barrier).
+// x_addr / y_addr are device addresses of contiguous f32 rows ([M, cols] / [M, rows]); x must be 16-byte aligned.
+mt12_gpu_record :: proc(g: ^MT12_Gpu_Ctx, cb: vk.CommandBuffer, gt: ^MT12_Gpu_Tensor, x_addr, y_addr: u64, M: u32) {
+	vkc := g.vkc
+	pc := Push {
+		meta   = core.buffer_address(vkc, gt.meta),
+		signs  = core.buffer_address(vkc, gt.signs),
+		stream = core.buffer_address(vkc, gt.stream),
+		offs   = core.buffer_address(vkc, gt.offs),
+		seg    = core.buffer_address(vkc, gt.seg),
+		lut    = core.buffer_address(vkc, gt.lut),
+		rows   = u32(gt.rows),
+		bpr    = u32(gt.bpr),
+	}
+	groups := u32((gt.rows + MT12_GPU_ROWS_PER_WG - 1) / MT12_GPU_ROWS_PER_WG)
+	vk.CmdBindPipeline(cb, .COMPUTE, g.pipe)
+	for t in 0 ..< M {
+		pc.x = x_addr + u64(t) * u64(gt.cols) * 4
+		pc.y = y_addr + u64(t) * u64(gt.rows) * 4
+		vk.CmdPushConstants(cb, g.layout, {.COMPUTE}, 0, size_of(Push), &pc)
+		vk.CmdDispatch(cb, groups, 1, 1)
+	}
+}
+
+// Packed-only upload for graph use (no host-visible x/y vectors).
+mt12_gpu_upload_graph :: proc(g: ^MT12_Gpu_Ctx, t: ^MT12_Tensor) -> MT12_Gpu_Tensor {
+	gt := mt12_gpu_upload(g, t)
+	core.buffer_destroy(g.vkc, &gt.x)
+	core.buffer_destroy(g.vkc, &gt.y)
+	return gt
+}
+
 mt12_gpu_free :: proc(g: ^MT12_Gpu_Ctx, gt: ^MT12_Gpu_Tensor) {
 	vkc := g.vkc
 	core.buffer_destroy(vkc, &gt.meta)

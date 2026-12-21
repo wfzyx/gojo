@@ -179,6 +179,11 @@ GenModel :: struct {
 	use_gemm:     bool,
 	ubatch_cap:   u32, // 0 => 64 (reference default); the gemm-backed path raises it for faster prefill
 	gemm:         GemmCtx,
+	// Optional weight-matmul override (set before generic_load). Called from gen_mv for every plain matmul; returns true
+	// if it recorded the matmul itself (e.g. lfm3 --pulsar: fused MT12 kernel). x_off / y_off are f32 offsets in `acts`.
+	mat_hook:      proc(data: rawptr, cb: vk.CommandBuffer, W: GenMat, x_addr, y_addr: u64, M: u32) -> bool,
+	mat_hook_data: rawptr,
+	acts_bda:      bool, // create `acts` with a device address (needed by mat_hook)
 	xq, xd, xs:   u32, // Q8_1 activation scratch (f32 units in acts) for the Q4_K int8 kernels
 }
 
@@ -718,7 +723,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 		m.xs = A(&o, M * kmax / 32)
 	}
 	a.total = o
-	m.acts = buffer_create(ctx, int(o) * 4, .Device)
+	m.acts = buffer_create(ctx, int(o) * 4, .Device, bda = m.acts_bda)
 	m.params = buffer_create(ctx, 16 + int(M) * 4 + 256, .Device_Host)
 	m.io = buffer_create(ctx, int(M * m.n_vocab) * 4, .Host)
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
@@ -758,6 +763,13 @@ generic_reset :: proc(m: ^GenModel) {
 @(private = "file")
 gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, mode: u32 = 0, scale: f32 = 1.0) {
 	addr := m.w_bda + W.byte_off
+	if m.mat_hook != nil && mode == 0 && scale == 1.0 && W.host_w == nil && W.bias_off == 0xFFFFFFFF {
+		a0 := buffer_address(m.ctx, m.acts)
+		if m.mat_hook(m.mat_hook_data, cb, W, a0 + u64(x_off) * 4, a0 + u64(y_off) * 4, M) {
+			cmd_barrier(cb)
+			return
+		}
+	}
 	if m.use_gemm && mode == 0 && scale == 1.0 && W.host_w == nil && W.bias_off == 0xFFFFFFFF {
 		Wa := W
 		Wa.byte_off = addr

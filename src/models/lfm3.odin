@@ -16,6 +16,7 @@ import "core:time"
 import vk "vendor:vulkan"
 import "core:strings"
 import core "../core"
+import pulsar "../pulsar"
 import "core:math/rand"
 import "core:slice"
 
@@ -142,6 +143,90 @@ load_weights :: proc(m: ^Model, p: ^core.Packer, dry: bool) {
 	core.freeweights_pack(&m.fw, p, dry)
 }
 
+// ---------------------------------------------------------------- --pulsar (MT12)
+
+g_pulsar: bool // set by the CLI commands from Args.pulsar before model_load
+
+@(private = "file")
+Pulsar_State :: struct {
+	gctx: pulsar.MT12_Gpu_Ctx,
+	offs: map[u64]int, // GenMat.byte_off -> index in tensors
+	tensors: [dynamic]pulsar.MT12_Gpu_Tensor,
+	n_dispatch: int,   // matmul records served by the fused kernel
+	n_fallback: int,   // Q4_K-typed or other matmuls that went through gemm_mat
+}
+
+@(private = "file")
+pulsar_hook :: proc(data: rawptr, cb: vk.CommandBuffer, W: core.GenMat, x_addr, y_addr: u64, M: u32) -> bool {
+	ps := cast(^Pulsar_State)data
+	idx, ok := ps.offs[W.byte_off]
+	if !ok {ps.n_fallback += 1; return false}
+	pulsar.mt12_gpu_record(&ps.gctx, cb, &ps.tensors[idx], x_addr, y_addr, M)
+	ps.n_dispatch += 1
+	return true
+}
+
+// Compress every Q4_K layer projection into MT12 (lossless), upload the packed form, and route those matmuls to the
+// fused pulsar_mt12_mv kernel. Must run before core.generic_load (acts need a device address).
+@(private = "file")
+pulsar_attach :: proc(gm: ^core.GenModel, ctx: ^core.VkCtx, path: string) {
+	gm.acts_bda = true
+	ps := new(Pulsar_State)
+	ps.gctx = pulsar.mt12_gpu_init(ctx)
+	gm.mat_hook = pulsar_hook
+	gm.mat_hook_data = ps
+	g_pulsar_state = ps
+	g_pulsar_path = path
+}
+
+g_pulsar_state: ^Pulsar_State
+g_pulsar_path: string
+
+// After generic_load: map each Q4_K projection (by weight-buffer offset) to its MT12 packed tensor.
+@(private = "file")
+pulsar_compress :: proc(gm: ^core.GenModel) {
+	ps := g_pulsar_state
+	g, ok := core.gguf_open(g_pulsar_path)
+	if !ok do return
+	defer core.gguf_close(&g)
+	t0 := time.now()
+	raw_total, packed_total, n_w: int
+	one :: proc(ps: ^Pulsar_State, g: ^core.GGUF_File, W: core.GenMat, name: string, raw_total, packed_total, n_w: ^int) {
+		if W.N == 0 || W.type != .Q4_K || W.K % 256 != 0 do return
+		t := core.gguf_tensor(g, name)
+		if t == nil do return
+		mt := pulsar.mt12_encode_q4k(t.data, int(W.N), int(W.K))
+		defer pulsar.mt12_destroy(&mt)
+		gt := pulsar.mt12_gpu_upload_graph(&ps.gctx, &mt)
+		raw_total^ += mt.raw_bytes
+		packed_total^ += mt.packed_bytes
+		n_w^ += int(W.N) * int(W.K)
+		ps.offs[W.byte_off] = len(ps.tensors)
+		append(&ps.tensors, gt)
+	}
+	for &L, il in gm.layers {
+		pre := fmt.tprintf("blk.%d.", il)
+		nm :: proc(pre, s: string) -> string {return fmt.tprintf("%s%s", pre, s)}
+		if L.is_attn {
+			one(ps, &g, L.wq, nm(pre, "attn_q.weight"), &raw_total, &packed_total, &n_w)
+			one(ps, &g, L.wk, nm(pre, "attn_k.weight"), &raw_total, &packed_total, &n_w)
+			one(ps, &g, L.wv, nm(pre, "attn_v.weight"), &raw_total, &packed_total, &n_w)
+			one(ps, &g, L.wo, nm(pre, "attn_output.weight"), &raw_total, &packed_total, &n_w)
+		} else {
+			one(ps, &g, L.in_proj, nm(pre, "shortconv.in_proj.weight"), &raw_total, &packed_total, &n_w)
+			one(ps, &g, L.out_proj, nm(pre, "shortconv.out_proj.weight"), &raw_total, &packed_total, &n_w)
+		}
+		one(ps, &g, L.ffn_gate, nm(pre, "ffn_gate.weight"), &raw_total, &packed_total, &n_w)
+		one(ps, &g, L.ffn_up, nm(pre, "ffn_up.weight"), &raw_total, &packed_total, &n_w)
+		one(ps, &g, L.ffn_down, nm(pre, "ffn_down.weight"), &raw_total, &packed_total, &n_w)
+	}
+	fmt.eprintfln("pulsar MT12: %d Q4_K projections lossless-compressed: %.1f MiB -> %.1f MiB (%.3f -> %.3f BPW, %.1f%% of raw) in %.1fs",
+		len(ps.tensors), f64(raw_total) / (1 << 20), f64(packed_total) / (1 << 20),
+		f64(raw_total) * 8 / f64(max(n_w, 1)), f64(packed_total) * 8 / f64(max(n_w, 1)),
+		100 * f64(packed_total) / f64(max(raw_total, 1)), time.duration_seconds(time.since(t0)))
+	// the generic graph is recorded per forward, so the hook is live from the next generic_forward on
+}
+
 model_load :: proc(m: ^Model, ctx: ^core.VkCtx, path: string, n_ctx: u32, ubatch: u32) -> bool {
 	m.ctx = ctx
 	ok: bool
@@ -176,9 +261,11 @@ model_load :: proc(m: ^Model, ctx: ^core.VkCtx, path: string, n_ctx: u32, ubatch
 		core.gguf_close(&m.gguf)
 		gm := new(core.GenModel)
 		gm.use_gemm = true
+		if g_pulsar do pulsar_attach(gm, ctx, path)
 		gm.ubatch_cap = 256
 		if !core.generic_load(gm, ctx, path, n_ctx, ubatch, 24) {free(gm); return false}
 		m.gen = gm
+		if g_pulsar do pulsar_compress(gm)
 		m.pos = 0
 		m.ubatch = gm.ubatch
 		return true
@@ -1074,6 +1161,7 @@ prefill :: proc(m: ^Model, toks: []i32, all_logits: bool, decode_prefill: bool) 
 }
 
 cmd_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
+	g_pulsar = a.pulsar
 	m: Model
 	n_ctx := a.n_ctx > 0 ? a.n_ctx : 4096
 	if !model_load(&m, ctx, a.model, u32(n_ctx), u32(a.ubatch)) do return
@@ -1090,6 +1178,7 @@ cmd_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 }
 
 cmd_bench :: proc(ctx: ^core.VkCtx, a: core.Args) {
+	g_pulsar = a.pulsar
 	m: Model
 	n_ctx := a.n_ctx > 0 ? a.n_ctx : a.n_prompt + a.n_gen
 	if !model_load(&m, ctx, a.model, u32(n_ctx), u32(a.ubatch)) do return
@@ -1152,6 +1241,7 @@ cmd_mem :: proc(ctx: ^core.VkCtx, a: core.Args) {
 }
 
 cmd_kld :: proc(ctx: ^core.VkCtx, a: core.Args) {
+	g_pulsar = a.pulsar
 	data, err := os.read_entire_file_from_path(a.file, context.allocator)
 	if err != nil {fmt.eprintln("cannot read", a.file); return}
 	if string(data[:8]) != "_logits_" {fmt.eprintln("not a logits file"); return}
@@ -1204,6 +1294,7 @@ cmd_kld :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	fmt.printfln("RMS Δp           : %.4f %%", 100 * rms_dp)
 	fmt.printfln("Max Δp           : %.4f %%", 100 * f64(st.max_p_diff))
 	fmt.printfln("Same top p       : %.3f %%", 100 * f64(st.n_same_top) / N)
+	if g_pulsar && g_pulsar_state != nil do fmt.printfln("pulsar MT12      : %d projections, %d fused-kernel matmul records, %d gemm_mat fallbacks (non-Q4_K)", len(g_pulsar_state.tensors), g_pulsar_state.n_dispatch, g_pulsar_state.n_fallback)
 }
 
 cmd_dbg :: proc(ctx: ^core.VkCtx, a: core.Args) {
@@ -1230,6 +1321,7 @@ cmd_dbg :: proc(ctx: ^core.VkCtx, a: core.Args) {
 
 // write raw f32 logits [T, vocab] for the given tokens to -f
 cmd_logits :: proc(ctx: ^core.VkCtx, a: core.Args) {
+	g_pulsar = a.pulsar
 	m: Model
 	m.all_logits = true
 	if !model_load(&m, ctx, a.model, 4096, u32(a.ubatch)) do return

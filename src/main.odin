@@ -15,7 +15,7 @@ usage:
   gojo serve       -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--generic] [--mmproj mm.gguf] [--disable-freehands] [-ngl N]
   gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [--disable-freehands] [--gemm auto|portable|name] [-ngl N]
   gojo verify-arch -m model.gguf [--tokens 1,2,3 | -f prompt.ids] [-n 32] [--max-kld 0.005] [--min-speedup 1.0]
-  gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [-ngl N]
+  gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [--pulsar] [-ngl N]
   gojo bench       -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
   gojo mem         -m model.gguf [-c ctx]
   gojo fw-test      (verify freeweights orthogonal subspace projection kernel on GPU)
@@ -81,6 +81,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--cache-mib": a.cache_mib = core.atoi(v); i += 1
 		case "--threads": a.threads = core.atoi(v); i += 1
 		case "--generic": a.generic = true
+		case "--pulsar": a.pulsar = true
 		case "--disable-freehands", "--disable-freeweights": a.disable_freehands = true
 		case "-ngl", "--gpu-layers": a.gpu_layers = core.atoi(v); i += 1
 		case "-md", "--draft-model": a.draft_model = v; i += 1
