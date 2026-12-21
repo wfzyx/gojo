@@ -21,7 +21,7 @@ usage:
   gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
 
 Architectures are auto-dispatched from GGUF general.architecture:
-  qwen4exp, lfm2moe, lfm3 -> specialized fast kernels (src/models/)
+  qwen4exp, lfm2moe, lfm3, muse-glimmer -> specialized fast kernels (src/models/)
   any other (or --generic) -> generic reference kernels (src/core/generic.odin)`)
 }
 
@@ -119,6 +119,8 @@ cmd_verify_arch :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		res = models.lfm2moe_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
 	case "qwen4exp":
 		res = models.qwen4exp_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
+	case "muse-glimmer":
+		res = models.muse_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
 	case:
 		fmt.eprintfln("verify-arch: no specialized backend registered for '%s'", arch)
 		os.exit(1)
@@ -149,8 +151,9 @@ main :: proc() {
 			core.cmd_generic_serve(&ctx, a)
 		} else {
 			switch arch {
-			case "qwen4exp": models.cmd_qx_serve(&ctx, a)
-			case "lfm2moe":  models.cmd_moe_serve(&ctx, a)
+			case "qwen4exp":     models.cmd_qx_serve(&ctx, a)
+			case "lfm2moe":      models.cmd_moe_serve(&ctx, a)
+			case "muse-glimmer": models.cmd_muse_serve(&ctx, a)
 			case "lfm3":
 				if is_q4_0 do models.cmd_lfm3_serve(&ctx, a)
 				else do core.cmd_generic_serve(&ctx, a)
@@ -163,8 +166,9 @@ main :: proc() {
 			core.cmd_generic_kld(&ctx, a)
 		} else {
 			switch arch {
-			case "qwen4exp": models.cmd_qx_kld(&ctx, a)
-			case "lfm2moe":  models.cmd_moe_kld(&ctx, a)
+			case "qwen4exp":     models.cmd_qx_kld(&ctx, a)
+			case "lfm2moe":      models.cmd_moe_kld(&ctx, a)
+			case "muse-glimmer": models.cmd_muse_kld(&ctx, a)
 			case "lfm3":
 				if is_q4_0 do models.cmd_kld(&ctx, a)
 				else do core.cmd_generic_kld(&ctx, a)
@@ -177,8 +181,9 @@ main :: proc() {
 			core.cmd_generic_gen(&ctx, a)
 		} else {
 			switch arch {
-			case "qwen4exp": models.cmd_qx_gen(&ctx, a)
-			case "lfm2moe":  models.cmd_moe_gen(&ctx, a)
+			case "qwen4exp":     models.cmd_qx_gen(&ctx, a)
+			case "lfm2moe":      models.cmd_moe_gen(&ctx, a)
+			case "muse-glimmer": models.cmd_muse_gen(&ctx, a)
 			case "lfm3":
 				if is_q4_0 do models.cmd_gen(&ctx, a)
 				else do core.cmd_generic_gen(&ctx, a)

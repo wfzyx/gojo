@@ -1,0 +1,187 @@
+#version 460
+// Fast hardware dp4a (raw GGUF Q4_K via 64-bit BDA x pre-quantized Q8_1) tiled matmul.
+// Zero weight repacking, no 4 GiB storage-buffer limit (64-bit BDA).
+//
+// Dispatch:
+//   mode == 0 (matmul, write):      ((N + 3) / 4, 1, 1), local_size_x = 128
+//   mode == 4 (quantize f32->Q8_1): ((K + 511) / 512, M, 1), local_size_x = 128
+//                                   writes packed i8x4 to act_u[y_off + t*(K/4)],
+//                                   f32 scales to act[aux + t*(K/32)],
+//                                   f32 sums   to act[aux + M*(K/32) + t*(K/32)].
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { uint u[]; };
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BM = 1;
+
+layout(push_constant) uniform PC {
+    uint w_lo;     // 64-bit GPU BDA of raw Q4_K tensor (low 32 bits)
+    uint w_hi;     // 64-bit GPU BDA of raw Q4_K tensor (high 32 bits)
+    uint N;        // output rows
+    uint K;        // inner dim (multiple of 256)
+    uint M;        // batch size
+    uint x_off;    // mode 0: u32 offset of xq in act_u[]; mode 4: f32 offset of X in act[]
+    uint y_off;    // mode 0: f32 offset of Y in act[]; mode 4: u32 offset of xq in act_u[]
+    uint x_stride; // f32 stride of X per token (0 => K)
+    uint y_stride; // f32 stride of Y per token (0 => N)
+    uint mode;     // 0=matmul, 4=quantize f32->Q8_1+sum
+    uint aux;      // f32 offset of xd[M, K/32] followed immediately by xs[M, K/32] in act[]
+    uint xs_off;   // f32 offset of xs[M, K/32] in act[]
+};
+
+shared uint  s_xq[BM][128]; // 512 int8s per token (128 packed i8x4 words)
+shared float s_xd[BM][16];  // 16 f32 block scales per token (1 per 32 elems)
+shared float s_xs[BM][16];  // 16 f32 block sums   per token (1 per 32 elems)
+shared float s_red[4][32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (mode == 4u) {
+        // Quantize f32 X[t, k_base..k_base+511] -> Q8_1 (xq, xd, xs)
+        uint t = gl_WorkGroupID.y;
+        uint k_base = gl_WorkGroupID.x * 512u;
+        uint k4 = (k_base >> 2u) + tid;
+        if (k4 >= (K >> 2u)) return;
+        uint xs4 = ((x_stride != 0u) ? x_stride : K) >> 2u;
+        vec4 v = act4[(x_off >> 2u) + t * xs4 + k4];
+        float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+        float vsum = (v.x + v.y) + (v.z + v.w);
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
+        amax = max(amax, subgroupShuffleXor(amax, 4u));
+        vsum += subgroupShuffleXor(vsum, 1u);
+        vsum += subgroupShuffleXor(vsum, 2u);
+        vsum += subgroupShuffleXor(vsum, 4u);
+        float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        ivec4 q4 = clamp(ivec4(roundEven(v * inv)), ivec4(-127), ivec4(127));
+        act_u[y_off + t * (K >> 2u) + k4] = (uint(q4.x) & 255u) | ((uint(q4.y) & 255u) << 8u)
+                                          | ((uint(q4.z) & 255u) << 16u) | ((uint(q4.w) & 255u) << 24u);
+        if ((tid & 7u) == 0u) {
+            uint blk = t * (K >> 5u) + (k4 >> 3u);
+            act[aux + blk]    = amax * (1.0 / 127.0);
+            act[xs_off + blk] = vsum;
+        }
+        return;
+    }
+
+    uint warp = tid >> 5u;   // 0..3 (4 output rows per WG)
+    uint lane = tid & 31u;   // 0..31 (32 lanes per row = 2 Q4_K superblocks = 512 elems per tile)
+    uint n = gl_WorkGroupID.x * 4u + warp;
+
+    WRef w = WRef((uint64_t(w_hi) << 32ul) | uint64_t(w_lo));
+    uint n_sb = K >> 8u;       // number of 256-elem Q4_K superblocks per row
+    uint row_u32 = n * n_sb * 36u;
+    uint xq_stride = K >> 2u;
+    uint xd_stride = K >> 5u;
+    uint ys = (y_stride != 0u) ? y_stride : N;
+
+    // Lane decomposition within a 512-elem (2-superblock) tile:
+    uint sb_loc = lane >> 4u;        // 0 or 1 (which of the 2 superblocks)
+    uint pair   = (lane >> 2u) & 3u; // 0..3 (64-elem pair sharing 32 bytes = 8 uint32s)
+    uint qsub   = (lane & 3u) << 1u; // 0, 2, 4, 6 (2 uint32s = 8 bytes = 8 lo + 8 hi nibbles)
+    uint sb_lo  = pair * 2u;         // 0, 2, 4, 6
+    uint sb_hi  = sb_lo + 1u;        // 1, 3, 5, 7
+    uint sblk_lo = sb_loc * 8u + sb_lo;
+    uint sblk_hi = sb_loc * 8u + sb_hi;
+    uint x_lo0   = sblk_lo * 8u + qsub;
+    uint x_hi0   = sblk_hi * 8u + qsub;
+    bool is_first_in_pair = (lane & 3u) == 0u;
+
+    float acc[BM];
+    [[unroll]] for (uint t = 0u; t < BM; t++) acc[t] = 0.0;
+
+    for (uint k_base = 0u; k_base < K; k_base += 512u) {
+        uint k4 = k_base >> 2u;
+        uint k_rem4 = min(128u, (K - k_base) >> 2u);
+        if (tid < k_rem4) {
+            [[unroll]] for (uint t = 0u; t < BM; t++) {
+                s_xq[t][tid] = act_u[x_off + t * xq_stride + k4 + tid];
+            }
+        }
+        if (tid < (k_rem4 >> 3u)) {
+            uint kb = (k_base >> 5u) + tid;
+            [[unroll]] for (uint t = 0u; t < BM; t++) {
+                s_xd[t][tid] = act[aux + t * xd_stride + kb];
+                s_xs[t][tid] = act[xs_off + t * xd_stride + kb];
+            }
+        }
+        barrier();
+
+        uint sb_idx = (k_base >> 8u) + sb_loc;
+        if (n < N && sb_idx < n_sb) {
+            uint ubase = row_u32 + sb_idx * 36u;
+            vec2 dd = unpackHalf2x16(w.u[ubase]);
+            float d = dd.x;
+            float dmin = dd.y;
+
+            // Decode sc_lo, mn_lo, sc_hi, mn_hi from u[1..3] (scales[12])
+            uint s0 = w.u[ubase + 1u]; // bytes 0..3
+            uint s1 = w.u[ubase + 2u]; // bytes 4..7
+            uint s2 = w.u[ubase + 3u]; // bytes 8..11
+            uint sc_lo, mn_lo, sc_hi, mn_hi;
+            if (pair < 2u) {
+                uint sh0 = sb_lo * 8u;
+                uint sh1 = sb_hi * 8u;
+                sc_lo = (s0 >> sh0) & 63u;
+                mn_lo = (s1 >> sh0) & 63u;
+                sc_hi = (s0 >> sh1) & 63u;
+                mn_hi = (s1 >> sh1) & 63u;
+            } else {
+                uint sh0 = (sb_lo - 4u) * 8u;
+                uint sh1 = (sb_hi - 4u) * 8u;
+                sc_lo = ((s2 >> sh0) & 15u) | (((s0 >> (sh0 + 6u)) & 3u) << 4u);
+                mn_lo = ((s2 >> (sh0 + 4u)) & 15u) | (((s1 >> (sh0 + 6u)) & 3u) << 4u);
+                sc_hi = ((s2 >> sh1) & 15u) | (((s0 >> (sh1 + 6u)) & 3u) << 4u);
+                mn_hi = ((s2 >> (sh1 + 4u)) & 15u) | (((s1 >> (sh1 + 6u)) & 3u) << 4u);
+            }
+            float d_lo = d * float(sc_lo);
+            float d_hi = d * float(sc_hi);
+            float m_lo = dmin * float(mn_lo);
+            float m_hi = dmin * float(mn_hi);
+
+            uint q0 = w.u[ubase + 4u + pair * 8u + qsub];
+            uint q1 = w.u[ubase + 4u + pair * 8u + qsub + 1u];
+            uint q0_lo = q0 & 0x0F0F0F0Fu;
+            uint q1_lo = q1 & 0x0F0F0F0Fu;
+            uint q0_hi = (q0 >> 4u) & 0x0F0F0F0Fu;
+            uint q1_hi = (q1 >> 4u) & 0x0F0F0F0Fu;
+
+            [[unroll]] for (uint t = 0u; t < BM; t++) {
+                int dot_lo = dotPacked4x8EXT(int(q0_lo), int(s_xq[t][x_lo0]))
+                           + dotPacked4x8EXT(int(q1_lo), int(s_xq[t][x_lo0 + 1u]));
+                int dot_hi = dotPacked4x8EXT(int(q0_hi), int(s_xq[t][x_hi0]))
+                           + dotPacked4x8EXT(int(q1_hi), int(s_xq[t][x_hi0 + 1u]));
+                acc[t] += float(dot_lo) * (d_lo * s_xd[t][sblk_lo])
+                        + float(dot_hi) * (d_hi * s_xd[t][sblk_hi]);
+                if (is_first_in_pair) {
+                    acc[t] -= m_lo * s_xs[t][sblk_lo] + m_hi * s_xs[t][sblk_hi];
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (n >= N) return;
+
+    if (gl_SubgroupSize == 32u) {
+        [[unroll]] for (uint t = 0u; t < BM; t++) {
+            float tot = subgroupAdd(acc[t]);
+            if (lane == 0u) act[y_off + t * ys + n] = tot;
+        }
+    } else {
+        [[unroll]] for (uint t = 0u; t < BM; t++) {
+            s_red[warp][lane] = acc[t];
+            barrier();
+            if (lane == 0u) {
+                float tot = 0.0;
+                for (uint i = 0u; i < 32u; i++) tot += s_red[warp][i];
+                act[y_off + t * ys + n] = tot;
+            }
+            barrier();
+        }
+    }
+}

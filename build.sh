@@ -34,5 +34,10 @@ if [[ ! -f build/libgeneric_cpu.a || cpu/generic_cpu.c -nt build/libgeneric_cpu.
   ar rcs build/libgeneric_cpu.a build/generic_cpu.o
   echo "$march" > build/libgeneric_cpu.march
 fi
+if [[ ! -f build/libmuse_cpu.a || cpu/muse_cpu.c -nt build/libmuse_cpu.a || "$(cat build/libmuse_cpu.march 2>/dev/null)" != "$march" ]]; then
+  cc -O3 -fPIE -march=$march -mf16c -fno-math-errno -c -o build/muse_cpu.o cpu/muse_cpu.c
+  ar rcs build/libmuse_cpu.a build/muse_cpu.o
+  echo "$march" > build/libmuse_cpu.march
+fi
 odin build src -out:$out -o:speed $oflags -extra-linker-flags:"-lm -lpthread" ${ODIN_FLAGS:-}
 echo "built $out"
