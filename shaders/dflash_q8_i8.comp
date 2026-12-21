@@ -1,0 +1,154 @@
+#version 460
+// Ultra-fast RDNA 3 Wave32 INT8 WMMA (V_WMMA_I32_16X16X16_IU8) Q8_0 x Q8_1 GEMM for DFlash 2.
+// Reads repacked Q8_0 weights (w_u4[qs_off], w_f16[d_off]) ONCE for all B=16 tokens (2x less weight traffic vs dp4a BM=8).
+// Zero sOut LDS, zero K-split reduction, 12.5 KiB LDS (4 WGs/CU = 16 Wave32s/CU).
+//
+// Tile: BM=64 output rows x BN=16 tokens, BK=128 (4 Q8_0 blocks of 32 = 8 K=16 INT8 WMMAs).
+// Dispatch: ((N + 63) / 64, (M + 15) / 16, 1), local_size_x = 128, requiredSubgroupSize = 32.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_control_flow_attributes : enable
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint qs_off;   // uvec4 offset of repacked int8 qs in w_u4[]
+    uint d_off;    // f16 offset of repacked f16 scales in w_f16[]
+    uint N;        // output rows
+    uint K;        // inner dim (multiple of 128)
+    uint M;        // batch size (tokens)
+    uint x_off;    // u32 offset of Q8_1 xq in act_u[]
+    uint y_off;    // f32 offset of Y[M, N] in act[]
+    uint x_stride; // unused
+    uint y_stride; // f32 stride of Y per token (0 => N)
+    uint mode;     // 0=write, 1=add
+    uint aux;      // f32 offset of Q8_1 scales xd[M, K/32] in act[]
+};
+
+// Shared memory: 1 uvec4 = 16 int8_t. Stride 9 uvec4s = 144 B (padded by 16 B -> no bank conflicts).
+// Sizes: sW = 9,216 B, sX = 2,304 B, sD = 1,024 B, sXD = 256 B -> total = 12,800 B (12.5 KiB -> 4 WGs/CU).
+shared uvec4 sW[64 * 9];
+shared uvec4 sX[16 * 9];
+shared float sD[64 * 4];
+shared float sXD[16 * 4];
+
+#define CM_A coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ACC_BIAS_BITS 0x4B400000
+#define ACC_BIAS_F    12582912.0
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint sg_id = tid >> 5u; // 0..3 (4 Wave32s)
+    const uint lane  = tid & 31u; // 0..31
+
+    const uint row0 = gl_WorkGroupID.x * 64u;
+    const uint tok0 = gl_WorkGroupID.y * 16u;
+    const uint ys   = (y_stride != 0u) ? y_stride : N;
+
+    const uint nb        = K >> 5u; // 32-elem Q8_0 blocks per row
+    const uint n_half    = nb << 1u; // uvec4s per row
+    const uint n_tiles   = K >> 7u; // 128-elem tiles per row
+    const uint xq_stride = K >> 2u;
+    const uint xd_stride = nb;
+
+    // 64 rows x 2 threads/row: each thread loads 4 uvec4s (64B) of qs + 2 f16 scales per 128-elem tile
+    const uint wr   = tid >> 1u; // 0..63 row
+    const uint wk   = tid & 1u;  // 0 or 1 (which 64-elem half of BK=128)
+    const uint gn   = row0 + wr;
+    const bool r_ok = gn < N;
+    const uint qrow = qs_off + min(gn, N - 1u) * n_half;
+    const uint drow = d_off  + min(gn, N - 1u) * nb;
+    const uint wdst = wr * 9u + wk * 4u;
+
+    // X load: 16 toks x 8 uvec4s = 128 uvec4s -> 1 uvec4 per thread (128-bit load via act4!)
+    const uint xt    = tid >> 3u; // 0..15 token
+    const uint xk    = tid & 7u;  // 0..7 uvec4
+    const uint gt    = tok0 + xt;
+    const bool xt_ok = gt < M;
+
+    const uint r_tile   = sg_id * 16u;
+    const uint col      = lane & 15u;
+    const uint row_half = lane >> 4u;
+
+    float facc[8];
+    [[unroll]] for (uint e = 0u; e < 8u; e++) facc[e] = 0.0;
+
+    // Prefetch tile 0
+    uint qb = qrow + wk * 4u;
+    uvec4 w0 = w_u4[qb + 0u];
+    uvec4 w1 = w_u4[qb + 1u];
+    uvec4 w2 = w_u4[qb + 2u];
+    uvec4 w3 = w_u4[qb + 3u];
+    uint db = drow + wk * 2u;
+    float d0 = r_ok ? float(w_f16[db + 0u]) : 0.0;
+    float d1 = r_ok ? float(w_f16[db + 1u]) : 0.0;
+
+    for (uint t = 0u; t < n_tiles; t++) {
+        sW[wdst + 0u] = w0;
+        sW[wdst + 1u] = w1;
+        sW[wdst + 2u] = w2;
+        sW[wdst + 3u] = w3;
+        sD[wr * 4u + wk * 2u + 0u] = d0;
+        sD[wr * 4u + wk * 2u + 1u] = d1;
+
+        if (xt_ok) {
+            uint xq_u4 = (x_off + gt * xq_stride + (t << 5u) + (xk << 2u)) >> 2u;
+            sX[xt * 9u + xk] = floatBitsToUint(act4[xq_u4]);
+            if ((xk & 1u) == 0u) {
+                uint sb4 = xk >> 1u;
+                sXD[xt * 4u + sb4] = act[aux + gt * xd_stride + (t << 2u) + sb4];
+            }
+        } else {
+            sX[xt * 9u + xk] = uvec4(0u);
+            if ((xk & 1u) == 0u) sXD[xt * 4u + (xk >> 1u)] = 0.0;
+        }
+        barrier();
+
+        // Prefetch next tile while INT8 WMMAs run
+        if (t + 1u < n_tiles) {
+            uint nqb = qrow + (t + 1u) * 8u + wk * 4u;
+            w0 = w_u4[nqb + 0u];
+            w1 = w_u4[nqb + 1u];
+            w2 = w_u4[nqb + 2u];
+            w3 = w_u4[nqb + 3u];
+            uint ndb = drow + (t + 1u) * 4u + wk * 2u;
+            d0 = r_ok ? float(w_f16[ndb + 0u]) : 0.0;
+            d1 = r_ok ? float(w_f16[ndb + 1u]) : 0.0;
+        }
+
+        [[unroll]] for (uint ks = 0u; ks < 4u; ks++) {
+            CM_A a0, a1;
+            CM_B b0, b1;
+            coopMatLoad(a0, sW, r_tile * 9u + ks * 2u,      9u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, sW, r_tile * 9u + ks * 2u + 1u, 9u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, sX, ks * 2u,                    9u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, sX, ks * 2u + 1u,               9u, gl_CooperativeMatrixLayoutColumnMajor);
+            CM_C iacc = CM_C(ACC_BIAS_BITS);
+            iacc = coopMatMulAdd(a0, b0, iacc);
+            iacc = coopMatMulAdd(a1, b1, iacc);
+            float xb = sXD[col * 4u + ks];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                float da = sD[(r_tile + row_half + 2u * e) * 4u + ks];
+                float v  = fma(intBitsToFloat(iacc[e]), da, -ACC_BIAS_F * da);
+                facc[e]  = fma(v, xb, facc[e]);
+            }
+        }
+        barrier();
+    }
+
+    if (tok0 + col < M) {
+        uint ybase = y_off + (tok0 + col) * ys;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            uint gr = row0 + r_tile + row_half + 2u * e;
+            if (gr < N) {
+                if (mode == 1u) act[ybase + gr] += facc[e];
+                else            act[ybase + gr]  = facc[e];
+            }
+        }
+    }
+}

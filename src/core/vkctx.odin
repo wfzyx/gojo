@@ -60,6 +60,8 @@ VkCtx :: struct {
 	subgroup_size:  u32,
 	coopmat:        bool,
 	coopmat_f16acc: bool,
+	coopmat_i8:     bool,
+	is_rdna3:       bool,
 	coopmat2:       bool,
 	coopmat2_dv:    bool,
 	amd_coherent:   bool, // VK_AMD_device_coherent_memory enabled
@@ -187,8 +189,14 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 				if c.CType == .FLOAT16 do ctx.coopmat_f16acc = true
 				if c.CType == .FLOAT32 do ctx.coopmat_f32acc = true
 			}
+			if c.AType == .SINT8 && c.BType == .SINT8 && c.CType == .SINT32 && c.MSize == 16 && c.NSize == 16 && c.KSize == 16 {
+				ctx.coopmat_i8 = true
+			}
 			if ODIN_DEBUG || #config(GOJO_LIST_CM, false) do fmt.eprintfln("coopmat %dx%dx%d A=%v B=%v C=%v R=%v", c.MSize, c.NSize, c.KSize, c.AType, c.BType, c.CType, c.ResultType)
 		}
+	}
+	if ctx.props.vendorID == 0x1002 && strings.contains(ctx.device_name, "NAVI3") {
+		ctx.is_rdna3 = true
 	}
 
 	cm_feat := vk.PhysicalDeviceCooperativeMatrixFeaturesKHR{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, cooperativeMatrix = true}

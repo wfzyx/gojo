@@ -30,6 +30,8 @@ foreign muse_cpu {
 
 SPV_MUSE_Q4K_MM :: #load("../../build/shaders/muse_q4k_mm.spv")
 SPV_MUSE_Q4K_CM :: #load("../../build/shaders/muse_q4k_cm.spv")
+SPV_MUSE_Q4K_I8 :: #load("../../build/shaders/muse_q4k_i8.spv")
+SPV_DFLASH_Q8_I8 :: #load("../../build/shaders/dflash_q8_i8.spv")
 
 MuseLayer :: struct {
 	on_gpu:         bool,
@@ -96,7 +98,8 @@ MuseModel :: struct {
 	p_ops:         core.Pipeline, // norms, RoPE, KV store, SwiGLU, sigmoid gate (generic_ops)
 	p_attn:        core.Pipeline, // GQA SWA/global attention (generic_attn)
 	p_q4k:         [17]core.Pipeline, // BM = 1, 2, 4, 8, 16
-	p_q4k_cm:      core.Pipeline,     // KHR_cooperative_matrix (WMMA) for M >= 4
+	p_q4k_cm:      core.Pipeline,     // KHR_cooperative_matrix (FP16 WMMA) for M >= 4
+	p_q4k_i8:      core.Pipeline,     // RDNA 3 Wave32 INT8 WMMA (Q4_K x Q8_1) for M >= 4
 	fw:            core.FreeWeights,
 	work_cb:       vk.CommandBuffer,
 	pos:           u32,
@@ -385,6 +388,9 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 	if ctx.coopmat {
 		m.p_q4k_cm = core.pipeline_create(ctx, "muse_q4k_cm", SPV_MUSE_Q4K_CM)
 	}
+	if ctx.coopmat_i8 && ctx.is_rdna3 {
+		m.p_q4k_i8 = core.pipeline_create(ctx, "muse_q4k_i8", SPV_MUSE_Q4K_I8, req_subgroup = 32)
+	}
 	core.freeweights_pipeline(&m.fw, ctx)
 	m.work_cb = core.cmd_alloc(ctx)
 	muse_reset(m)
@@ -436,13 +442,18 @@ muse_tap_index :: proc(m: ^MuseModel, il: int) -> int {
 }
 
 @(private = "file")
+muse_use_i8 :: proc(m: ^MuseModel, M: u32) -> bool {
+	return m.p_q4k_i8.pipe != 0 && M >= 4
+}
+
+@(private = "file")
 muse_use_cm :: proc(m: ^MuseModel, M: u32) -> bool {
 	return m.ctx.coopmat && M >= 4
 }
 
 @(private = "file")
 muse_quant_x :: proc(m: ^MuseModel, cb: vk.CommandBuffer, x_off, K, M: u32) {
-	if muse_use_cm(m, M) do return
+	if muse_use_cm(m, M) && !muse_use_i8(m, M) do return
 	a := &m.act
 	pc := [12]u32{0, 0, 0, K, M, x_off, a.xq, 0, 0, 4, a.xd, a.xs}
 	core.cmd_dispatch(cb, m.ctx, m.p_q4k[1], (K + 511) / 512, M, 1, pc[:])
@@ -453,6 +464,14 @@ muse_quant_x :: proc(m: ^MuseModel, cb: vk.CommandBuffer, x_off, K, M: u32) {
 muse_q4k_mm :: proc(m: ^MuseModel, cb: vk.CommandBuffer, W: core.GenMat, x_off, y_off, M: u32) {
 	a := &m.act
 	addr := W.byte_off
+	if muse_use_i8(m, M) {
+		pc := [12]u32{
+			u32(addr), u32(addr >> 32), W.N, W.K, M,
+			a.xq, y_off, 0, 0, 0, a.xd, a.xs,
+		}
+		core.cmd_dispatch(cb, m.ctx, m.p_q4k_i8, (W.N + 63) / 64, (M + 15) / 16, 1, pc[:])
+		return
+	}
 	if muse_use_cm(m, M) {
 		pc := [12]u32{
 			u32(addr), u32(addr >> 32), W.N, W.K, M,
@@ -988,6 +1007,7 @@ MuseDFlash2 :: struct {
 	p_dattn:         core.Pipeline,
 	p_dops:          core.Pipeline,
 	p_q8mm:          [17]core.Pipeline,
+	p_q8_i8:         core.Pipeline, // RDNA 3 Wave32 INT8 WMMA (Q8_0 x Q8_1) for M >= 4
 	work_cb:         vk.CommandBuffer,
 	ctx_pos:         u32,
 	kv_cap:          u32,
@@ -1163,6 +1183,9 @@ muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ct
 		sp := [1]u32{bm}
 		df.p_q8mm[bm] = core.pipeline_create(ctx, "df2_q8mm", core.SPV_DFLASH_Q8_MM, sp[:])
 	}
+	if ctx.coopmat_i8 && ctx.is_rdna3 {
+		df.p_q8_i8 = core.pipeline_create(ctx, "df2_q8_i8", SPV_DFLASH_Q8_I8, req_subgroup = 32)
+	}
 	df.work_cb = core.cmd_alloc(ctx)
 	df.ctx_pos = 0
 	return true
@@ -1188,6 +1211,14 @@ df2_quant_x :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, x_off, K, M: u32) {
 
 @(private = "file")
 df2_q8_mm :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, W: DF2_Q8Mat, y_off, M: u32) {
+	if df.p_q8_i8.pipe != 0 && M >= 4 && (W.K & 127) == 0 {
+		pc := [11]u32{
+			W.qs_off, W.d_off, W.N, W.K, M,
+			df.a_xq, y_off, 0, 0, 0, df.a_xd,
+		}
+		core.cmd_dispatch(cb, df.ctx, df.p_q8_i8, (W.N + 63) / 64, (M + 15) / 16, 1, pc[:])
+		return
+	}
 	gx := (W.N + 3) / 4
 	t0: u32 = 0
 	for t0 < M {
@@ -1375,10 +1406,19 @@ muse_dflash2_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, anchor_tok: i32, out
 	df2_q8_mm(df, cb, df.sel_hidden, df.a_gate, B)
 	core.cmd_barrier(cb)
 
-	// Run shared target m.output via BDA (WMMA coopmat when available, else dp4a Q4_K)
+	// Run shared target m.output via BDA (INT8 WMMA -> FP16 WMMA -> dp4a Q4_K)
 	M_lm := B - 1
 	out_addr := m.output.byte_off
-	if muse_use_cm(m, M_lm) {
+	if muse_use_i8(m, M_lm) {
+		pq4 := [12]u32{0, 0, 0, df.n_embd, M_lm, df.a_xn + df.n_embd, df.a_xq, 0, 0, 4, df.a_xd, df.a_xs}
+		core.cmd_dispatch(cb, c, m.p_q4k[1], (df.n_embd + 511) / 512, M_lm, 1, pq4[:])
+		core.cmd_barrier(cb)
+		plm := [12]u32{
+			u32(out_addr), u32(out_addr >> 32), m.output.N, m.output.K, M_lm,
+			df.a_xq, df.a_logits, 0, 0, 0, df.a_xd, df.a_xs,
+		}
+		core.cmd_dispatch(cb, c, m.p_q4k_i8, (m.output.N + 63) / 64, (M_lm + 15) / 16, 1, plm[:])
+	} else if muse_use_cm(m, M_lm) {
 		plm := [12]u32{
 			u32(out_addr), u32(out_addr >> 32), m.output.N, m.output.K, M_lm,
 			df.a_xn + df.n_embd, df.a_logits, 0, 0, 0, 0, 0,
@@ -1418,7 +1458,10 @@ muse_dflash2_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, anchor_tok: i32, out
 	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
 	vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
 	core.cmd_end(cb)
+	td0 := time.tick_now()
 	core.submit_wait(c, cb)
+	td_gpu := time.duration_milliseconds(time.tick_since(td0))
+	td1 := time.tick_now()
 
 	// 4. CPU DFlash 2 selector walk (top-K=16, rank=256, ~1 ms total)
 	R := int(df.selector_rank)
@@ -1489,6 +1532,9 @@ muse_dflash2_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, anchor_tok: i32, out
 		out_draft[n_out] = win
 		n_out += 1
 		prev_tok = win
+	}
+	if os.get_env("GOJO_MUSE_PROF", context.temp_allocator) != "" {
+		fmt.eprintfln("  [draft B=%d] gpu=%.2f ms cpu_sel=%.2f ms", B, td_gpu, time.duration_milliseconds(time.tick_since(td1)))
 	}
 	return n_out
 }
