@@ -131,9 +131,9 @@ gojo/
 │   ├── generic.odin                  # Universal raw-GGUF reference driver (--generic)
 │   ├── freeweights.odin              # Always-on orthogonal subspace projection loader & hook
 │   ├── drafter.odin                  # N-gram lookup + DFlash / DFlash 2 / DSpark drafter
-│   ├── qwen4exp.odin / qwen4exp_prefill.odin  # qwen4exp specialized MoE offload + MTP backend
-│   ├── lfm2moe.odin / lfm2moe_prefill.odin    # lfm2moe specialized MoE offload backend
-│   └── lfm3.odin / lfm3_prefill.odin / lfm3_spec.odin # lfm3 specialized dense + DSpark/DFlash backend
+│   ├── qwen4exp.odin                 # qwen4exp specialized MoE offload + MTP backend
+│   ├── lfm2moe.odin                  # lfm2moe specialized MoE offload backend
+│   └── lfm3.odin                     # lfm3 specialized dense + DSpark/DFlash backend
 ├── cpu/                                       # AVX2/F16C C worker pools (qwen4exp_cpu.c, lfm2moe_cpu.c)
 ├── shaders/                                   # GLSL 4.60 compute shaders (generic_*, ortho_proj, dflash_*, qwen4exp_*, lfm2moe_*, lfm3)
 └── skills/gojo-kernel-authoring/     # Agent & contributor skill for authoring fast arch kernels
