@@ -40,7 +40,8 @@ usage:
   gojo kld     -m model.gguf -f base.kld [--chunks N] [--generic]
   gojo bench   -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
   gojo mem     -m model.gguf [-c ctx]
-  gojo fw-test (verify freeweights orthogonal subspace projection kernel on GPU)
+  gojo fw-test    (verify freeweights orthogonal subspace projection kernel on GPU)
+  gojo draft-test (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
 
 Architectures are auto-dispatched from GGUF general.architecture:
   lfm3, lfm2moe, qwen4exp -> specialized fast kernels
@@ -84,7 +85,7 @@ parse_args :: proc() -> (a: Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "pcieprobe" || a.cmd == "mbprobe"
+	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "pcieprobe" || a.cmd == "mbprobe"
 	return
 }
 
@@ -137,7 +138,8 @@ main :: proc() {
 			case: cmd_generic_gen(&ctx, a)
 			}
 		}
-	case "fw-test": cmd_fw_test(&ctx)
+	case "fw-test":    cmd_fw_test(&ctx)
+	case "draft-test": cmd_draft_test(&ctx)
 	case "mem":   cmd_mem(&ctx, a)
 	case "dbg":   cmd_dbg(&ctx, a)
 	case "logits": cmd_logits(&ctx, a)

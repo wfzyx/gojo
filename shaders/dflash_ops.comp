@@ -1,0 +1,76 @@
+#version 460
+// Auxiliary kernels for DFlash 2 (in-block 2-tap depthwise conv) and DSpark (low-rank Markov head + confidence head).
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint  op;      // 0 = in-block 2-tap conv (DFlash 2), 1 = DSpark Markov bias add, 2 = DSpark confidence head
+    uint  x_off;   // f32 offset in act[]
+    uint  y_off;   // f32 offset in act[]
+    uint  w_off;   // f32 offset in w_f32[] (conv w [2, D] or markov_w2 [V, rank] or conf_proj [D])
+    uint  w2_off;  // f32 offset in w_f32[] (markov_w1 [V, rank] or conf_bias [1], 0xFFFFFFFF = none)
+    uint  D;       // hidden dim (op=0,2) or vocab size V (op=1)
+    uint  B;       // block size (op=0,2) or markov rank R (op=1)
+    uint  aux;     // prev_tok id (op=1)
+    float scale;   // multiplier (default 1.0)
+};
+
+shared float s_red[16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (op == 0u) {
+        // DFlash 2 two-tap in-block depthwise conv:
+        //   y[b, d] = w0[d] * x[b, d] + (b > 0 ? w1[d] * x[b - 1, d] : 0)
+        // Dispatch: ((D + 255) / 256, B, 1)
+        uint d = gl_WorkGroupID.x * 256u + tid;
+        uint b = gl_WorkGroupID.y;
+        if (d >= D) return;
+        float v = w_f32[w_off + d] * act[x_off + b * D + d];
+        if (b > 0u) {
+            v += w_f32[w_off + D + d] * act[x_off + (b - 1u) * D + d];
+        }
+        act[y_off + b * D + d] = v;
+        return;
+    }
+
+    if (op == 1u) {
+        // DSpark low-rank Markov logit bias:
+        //   y[v] = x[v] + scale * dot(markov_w2[v, 0..R-1], markov_w1[prev_tok, 0..R-1])
+        // Dispatch: ((V + 255) / 256, 1, 1); D = V, B = R, aux = prev_tok
+        uint v = gl_WorkGroupID.x * 256u + tid;
+        if (v >= D) return;
+        uint w1_row = w2_off + aux * B;
+        uint w2_row = w_off + v * B;
+        float bias = 0.0;
+        for (uint r = 0u; r < B; r++) {
+            bias += w_f32[w2_row + r] * w_f32[w1_row + r];
+        }
+        act[y_off + v] = act[x_off + v] + scale * bias;
+        return;
+    }
+
+    if (op == 2u) {
+        // DSpark confidence head:
+        //   y[b] = sigmoid(dot(conf_proj[0..D-1], x[b, 0..D-1]) + conf_bias)
+        // Dispatch: (1, B, 1)
+        uint b = gl_WorkGroupID.y;
+        uint n_sg = 256u / gl_SubgroupSize;
+        float acc = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            acc += act[x_off + b * D + i] * w_f32[w_off + i];
+        }
+        acc = subgroupAdd(acc);
+        if (subgroupElect()) s_red[gl_SubgroupID] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint s = 0u; s < n_sg; s++) tot += s_red[s];
+            if (w2_off != 0xFFFFFFFFu) tot += w_f32[w2_off];
+            act[y_off + b] = sigmoid_f(tot);
+        }
+        return;
+    }
+}

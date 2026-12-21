@@ -1,0 +1,109 @@
+#version 460
+// Block-parallel non-causal GQA attention for DFlash / DFlash 2 / DSpark drafters.
+// Each block query b in [0..B-1] attends over:
+//   1. Context KV cache [0 .. n_ctx_kv - 1] (projected target-model hidden states)
+//   2. Block KV [0 .. B - 1] (full non-causal / bidirectional attention across the draft block)
+//
+// Dispatch: (n_head, B, 1), local_size_x = 64.
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint  q_off;      // f32 offset of block Q in act[] [B, n_head * hd]
+    uint  bk_off;     // f32 offset of block K in act[] [B, n_kv * hd]
+    uint  bv_off;     // f32 offset of block V in act[] [B, n_kv * hd]
+    uint  ck_off;     // f16 offset of context K cache in kv[] [kv_cap, n_kv * hd]
+    uint  cv_off;     // f16 offset of context V cache in kv[] [kv_cap, n_kv * hd]
+    uint  out_off;    // f32 offset of output in act[] [B, n_head * hd]
+    uint  n_head;
+    uint  n_kv;
+    uint  hd;
+    uint  n_ctx_kv;   // number of valid context KV positions
+    uint  B;          // draft block size
+    uint  kv_cap;     // context KV ring capacity
+    float scale;      // 1 / sqrt(hd)
+};
+
+shared float s_red[4];
+shared float s_q[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint kvh = h * n_kv / n_head;
+    uint n_sg = 64u / gl_SubgroupSize;
+
+    uint qbase = q_off + b * (n_head * hd) + h * hd;
+    for (uint i = tid; i < hd; i += 64u) s_q[i] = act[qbase + i];
+    barrier();
+
+    uint kv_row_stride = n_kv * hd;
+    float m = -1e30;
+    float l = 0.0;
+    float acc[8];
+    for (uint r = 0u; r < 8u; r++) acc[r] = 0.0;
+
+    // 1. Attend over conditioning context KV [0 .. n_ctx_kv - 1]
+    for (uint s = 0u; s < n_ctx_kv; s++) {
+        uint slot = s % kv_cap;
+        uint kbase = ck_off + slot * kv_row_stride + kvh * hd;
+        float dot = 0.0;
+        for (uint i = tid; i < hd; i += 64u) dot += s_q[i] * float(kv[kbase + i]);
+        dot = subgroupAdd(dot);
+        if (n_sg > 1u) {
+            if (subgroupElect()) s_red[gl_SubgroupID] = dot;
+            barrier();
+            dot = 0.0;
+            for (uint g = 0u; g < n_sg; g++) dot += s_red[g];
+            barrier();
+        }
+        float score = dot * scale;
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+
+        uint vbase = cv_off + slot * kv_row_stride + kvh * hd;
+        for (uint r = 0u; r < 8u; r++) {
+            uint i = tid + r * 64u;
+            if (i < hd) acc[r] = acc[r] * alpha + p * float(kv[vbase + i]);
+        }
+    }
+
+    // 2. Non-causal (bidirectional) attention over all B block tokens [0 .. B - 1]
+    for (uint s = 0u; s < B; s++) {
+        uint kbase = bk_off + s * kv_row_stride + kvh * hd;
+        float dot = 0.0;
+        for (uint i = tid; i < hd; i += 64u) dot += s_q[i] * act[kbase + i];
+        dot = subgroupAdd(dot);
+        if (n_sg > 1u) {
+            if (subgroupElect()) s_red[gl_SubgroupID] = dot;
+            barrier();
+            dot = 0.0;
+            for (uint g = 0u; g < n_sg; g++) dot += s_red[g];
+            barrier();
+        }
+        float score = dot * scale;
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+
+        uint vbase = bv_off + s * kv_row_stride + kvh * hd;
+        for (uint r = 0u; r < 8u; r++) {
+            uint i = tid + r * 64u;
+            if (i < hd) acc[r] = acc[r] * alpha + p * act[vbase + i];
+        }
+    }
+
+    float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+    uint obase = out_off + b * (n_head * hd) + h * hd;
+    for (uint r = 0u; r < 8u; r++) {
+        uint i = tid + r * 64u;
+        if (i < hd) act[obase + i] = acc[r] * inv_l;
+    }
+}
