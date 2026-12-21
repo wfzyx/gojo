@@ -38,7 +38,10 @@ void main() {
     barrier();
 
     uint cur_pos = p_pos + t;
-    uint start = (swa_win != 0u && cur_pos >= swa_win) ? (cur_pos - swa_win + 1u) : 0u;
+    bool bidir = (swa_win & 0x80000000u) != 0u;
+    uint swa = swa_win & 0x7FFFFFFFu;
+    uint end_pos = bidir ? (p_pos + gl_NumWorkGroups.y - 1u) : cur_pos;
+    uint start = (swa != 0u && end_pos >= swa) ? (end_pos - swa + 1u) : 0u;
     uint kv_row_stride = n_kv * hd;
 
     float m = -1e30;
@@ -47,7 +50,7 @@ void main() {
     float acc[8];
     for (uint r = 0u; r < 8u; r++) acc[r] = 0.0;
 
-    for (uint s = start; s <= cur_pos; s++) {
+    for (uint s = start; s <= end_pos; s++) {
         uint slot = s % kv_cap;
         uint kbase = k_off + slot * kv_row_stride + kvh * hd;
         float dot = 0.0;

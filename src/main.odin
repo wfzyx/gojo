@@ -16,8 +16,9 @@ usage:
   gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [-ngl N]
   gojo bench       -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
   gojo mem         -m model.gguf [-c ctx]
-  gojo fw-test     (verify freeweights orthogonal subspace projection kernel on GPU)
-  gojo draft-test  (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
+  gojo fw-test      (verify freeweights orthogonal subspace projection kernel on GPU)
+  gojo draft-test   (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
+  gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
 
 Architectures are auto-dispatched from GGUF general.architecture:
   qwen4exp, lfm2moe, lfm3 -> specialized fast kernels (src/models/)
@@ -79,7 +80,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "pcieprobe"
+	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pcieprobe"
 	return
 }
 
@@ -184,8 +185,9 @@ main :: proc() {
 			case: core.cmd_generic_gen(&ctx, a)
 			}
 		}
-	case "fw-test":    core.cmd_fw_test(&ctx)
-	case "draft-test": core.cmd_draft_test(&ctx)
+	case "fw-test":      core.cmd_fw_test(&ctx)
+	case "draft-test":   core.cmd_draft_test(&ctx)
+	case "generic-test": core.cmd_generic_test(&ctx)
 	case "pcieprobe":  core.cmd_pcieprobe(&ctx)
 	case "mem":        models.cmd_mem(&ctx, a)
 	case "dbg":        models.cmd_dbg(&ctx, a)
