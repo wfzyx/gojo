@@ -74,7 +74,8 @@ static inline int32_t hsum_epi32_avx2(__m256i v) {
     return _mm_cvtsi128_si32(s);
 }
 
-// Compute dot(W_q4k_row, X_q8k[t0..t0+nt-1]) for 1..4 tokens simultaneously in AVX2 registers.
+// Compute dot(W_q4k_row, X_q8k[t0..t0+nt-1]) for 1..16 tokens simultaneously in AVX2.
+// Reads each 144-byte Q4_K superblock ONCE across all nt tokens (huge win for DFlash 2 M=16 verify).
 static inline void q4k_q8k_row_batch(
     const uint8_t *row,
     const Q8K_Block *xq_base,
@@ -84,9 +85,11 @@ static inline void q4k_q8k_row_batch(
 ) {
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[16];
+    for (uint32_t t = 0; t < nt; t++) acc[t] = 0.0f;
 
     for (uint32_t b = 0; b < nb; b++) {
+        if (b + 2 < nb) _mm_prefetch((const char *)(row + (size_t)(b + 2) * 144), _MM_HINT_T0);
         const uint8_t *p = row + (size_t)b * 144;
         uint16_t dh, dmh;
         memcpy(&dh, p, 2);
@@ -107,41 +110,48 @@ static inline void q4k_q8k_row_batch(
             mn[sb] = (scb[sb + 4] >> 4) | ((scb[sb] >> 6) << 4);
         }
 
-        // Unpack all 4 pairs of 32-byte nibbles once
-        __m256i qlo[4], qhi[4];
+        // Unpack all 4 pairs of 32-byte nibbles and 16-bit scale vectors once
+        __m256i qlo[4], qhi[4], vsc_lo[4], vsc_hi[4];
         for (int j = 0; j < 4; j++) {
             __m256i qb = _mm256_loadu_si256((const __m256i *)(qs + j * 32));
             qlo[j] = _mm256_and_si256(qb, m4);
             qhi[j] = _mm256_and_si256(_mm256_srli_epi16(qb, 4), m4);
+            vsc_lo[j] = _mm256_set1_epi16((int16_t)sc[j * 2]);
+            vsc_hi[j] = _mm256_set1_epi16((int16_t)sc[j * 2 + 1]);
         }
+
+        // Pack 8 mins into __m128i for fast bsum dot product
+        const int32_t m0 = mn[0], m1 = mn[1], m2 = mn[2], m3 = mn[3];
+        const int32_t m4_ = mn[4], m5 = mn[5], m6 = mn[6], m7 = mn[7];
 
         for (uint32_t t = 0; t < nt; t++) {
             const Q8K_Block *xb = xq_base + (size_t)t * nb + b;
             const int8_t *xqs = xb->qs;
             const int16_t *bs = xb->bsums;
-            __m256i sumi = _mm256_setzero_si256();
-            int32_t sum_min = 0;
+            __m256i sumi0 = _mm256_setzero_si256();
+            __m256i sumi1 = _mm256_setzero_si256();
 
             for (int j = 0; j < 4; j++) {
-                int sb0 = j * 2;
-                int sb1 = sb0 + 1;
                 __m256i x0 = _mm256_loadu_si256((const __m256i *)(xqs + j * 64));
                 __m256i x1 = _mm256_loadu_si256((const __m256i *)(xqs + j * 64 + 32));
 
+                // p0, p1 in [-3810, 3810]; vsc in [0, 63]; madd_epi16 sums pairs -> exact i32 in 1 instruction!
                 __m256i p0 = _mm256_maddubs_epi16(qlo[j], x0);
                 __m256i p1 = _mm256_maddubs_epi16(qhi[j], x1);
-
-                __m256i d0 = _mm256_madd_epi16(p0, ones16);
-                __m256i d1 = _mm256_madd_epi16(p1, ones16);
-
-                sumi = _mm256_add_epi32(sumi, _mm256_mullo_epi32(d0, _mm256_set1_epi32(sc[sb0])));
-                sumi = _mm256_add_epi32(sumi, _mm256_mullo_epi32(d1, _mm256_set1_epi32(sc[sb1])));
-
-                sum_min += mn[sb0] * ((int32_t)bs[sb0 * 2] + (int32_t)bs[sb0 * 2 + 1]);
-                sum_min += mn[sb1] * ((int32_t)bs[sb1 * 2] + (int32_t)bs[sb1 * 2 + 1]);
+                sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(p0, vsc_lo[j]));
+                sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(p1, vsc_hi[j]));
             }
+            int32_t sum_min =
+                m0  * ((int32_t)bs[0]  + (int32_t)bs[1])  +
+                m1  * ((int32_t)bs[2]  + (int32_t)bs[3])  +
+                m2  * ((int32_t)bs[4]  + (int32_t)bs[5])  +
+                m3  * ((int32_t)bs[6]  + (int32_t)bs[7])  +
+                m4_ * ((int32_t)bs[8]  + (int32_t)bs[9])  +
+                m5  * ((int32_t)bs[10] + (int32_t)bs[11]) +
+                m6  * ((int32_t)bs[12] + (int32_t)bs[13]) +
+                m7  * ((int32_t)bs[14] + (int32_t)bs[15]);
             float dx = xb->d;
-            acc[t] += (d * (float)hsum_epi32_avx2(sumi) - dmin * (float)sum_min) * dx;
+            acc[t] += (d * (float)hsum_epi32_avx2(_mm256_add_epi32(sumi0, sumi1)) - dmin * (float)sum_min) * dx;
         }
     }
     for (uint32_t t = 0; t < nt; t++) out[t] = acc[t];
@@ -178,11 +188,11 @@ static void muse_run_slice(int tid, const MuseJob *j) {
     uint32_t n1 = n0 + chunk;
     if (n1 > j->N) n1 = j->N;
 
-    float tmp[4];
+    float tmp[16];
     for (uint32_t n = n0; n < n1; n++) {
         const uint8_t *row = j->W + (size_t)n * j->rb;
-        for (uint32_t t0 = 0; t0 < j->M; t0 += 4) {
-            uint32_t nt = (j->M - t0 < 4) ? (j->M - t0) : 4;
+        for (uint32_t t0 = 0; t0 < j->M; t0 += 16) {
+            uint32_t nt = (j->M - t0 < 16) ? (j->M - t0) : 16;
             q4k_q8k_row_batch(row, j->XQ + (size_t)t0 * j->nb, j->nb, nt, tmp);
             for (uint32_t k = 0; k < nt; k++) {
                 j->Y[(size_t)(t0 + k) * j->N + n] = tmp[k];
@@ -227,7 +237,8 @@ void muse_cpu_q4k_mm(
 ) {
     if (n_threads <= 0) {
         long nc = sysconf(_SC_NPROCESSORS_ONLN);
-        n_threads = (nc > 2) ? (int)(nc / 2) : 1;
+        // M==1 is RAM-bandwidth bound (physical cores); M>=2 is compute-bound (use all logical CPUs!)
+        n_threads = (M >= 2) ? (int)nc : ((nc > 2) ? (int)(nc / 2) : 1);
     }
     if (n_threads > MAX_POOL_THREADS) n_threads = MAX_POOL_THREADS;
     if ((uint32_t)n_threads > N) n_threads = (int)N;

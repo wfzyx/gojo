@@ -86,7 +86,8 @@ MuseModel :: struct {
 	hx, hxn, hq, hk, hv, hagate, hmid, hop, hfg, hfu, hfh: []f32,
 	// Optional DFlash 2 hidden-state taps (pre-layer residual for target_layer_ids)
 	tap_layers:    []int,
-	tap_buf:       []f32, // [len(tap_layers), ubatch, n_embd] when active
+	tap_buf:       []f32, // [ubatch * len(tap_layers) * n_embd] interleaved per token
+	tap_gpu_buf:   core.Buffer, // host-visible staging for GPU-resident tapped layers
 	weights, acts, kvbuf, params, io: core.Buffer,
 	w_bda:         u64,
 	act:           MuseAct,
@@ -200,7 +201,7 @@ muse_pack_weights :: proc(m: ^MuseModel, p: ^core.Packer, dry: bool) {
 	}
 }
 
-muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, ubatch: u32, gpu_layers: int = -1, threads: int = 0) -> bool {
+muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, ubatch: u32, gpu_layers: int = -1, threads: int = 0, extra_vram_reserve: int = 0) -> bool {
 	m.ctx = ctx
 	ok: bool
 	m.gguf, ok = core.gguf_open(path)
@@ -248,7 +249,7 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 			h := ctx.mem_props.memoryHeaps[i]
 			if .DEVICE_LOCAL in h.flags do vram = max(vram, int(h.size))
 		}
-		budget := max(vram - (1536 << 20), 0)
+		budget := max(vram - (1536 << 20) - extra_vram_reserve, 0)
 		used := len(core.gguf_tensor(g, "token_embd.weight").data) + len(core.gguf_tensor(g, "output.weight").data)
 		ng: u32 = 0
 		for il in 0 ..< int(m.n_layer) {
@@ -370,7 +371,24 @@ muse_destroy :: proc(m: ^MuseModel) {
 	core.buffer_destroy(m.ctx, &m.kvbuf)
 	core.buffer_destroy(m.ctx, &m.params)
 	core.buffer_destroy(m.ctx, &m.io)
+	core.buffer_destroy(m.ctx, &m.tap_gpu_buf)
 	if m.n_gpu < m.n_layer do core.gguf_close(&m.gguf)
+}
+
+muse_enable_taps :: proc(m: ^MuseModel, tap_layers: []int) {
+	m.tap_layers = tap_layers
+	n_taps := len(tap_layers)
+	if n_taps == 0 do return
+	m.tap_buf = make([]f32, int(m.ubatch) * n_taps * int(m.n_embd))
+	m.tap_gpu_buf = core.buffer_create(m.ctx, int(m.ubatch) * n_taps * int(m.n_embd) * 4, .Host)
+}
+
+@(private = "file")
+muse_tap_index :: proc(m: ^MuseModel, il: int) -> int {
+	for tl, i in m.tap_layers {
+		if tl == il do return i
+	}
+	return -1
 }
 
 @(private = "file")
@@ -513,6 +531,9 @@ muse_forward :: proc(m: ^MuseModel, toks: []i32, all_logits: bool) -> []f32 {
 
 	c := m.ctx
 	a := &m.act
+	if len(m.tap_layers) > 0 {
+		core.vk_bind_buffers(c, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
+	}
 	cb := m.work_cb
 	core.cmd_begin(c, cb, true)
 
@@ -524,8 +545,19 @@ muse_forward :: proc(m: ^MuseModel, toks: []i32, all_logits: bool) -> []f32 {
 	muse_rmsnorm(m, cb, a.x, a.x, 0xFFFFFFFF, m.n_embd, M)
 
 	// 2a. GPU layers [0 .. n_gpu - 1]
+	has_gpu_tap := false
 	for il in 0 ..< int(m.n_gpu) {
 		L := &m.layers[il]
+		if ti := muse_tap_index(m, il); ti >= 0 {
+			has_gpu_tap = true
+			tbytes := vk.DeviceSize(M * m.n_embd * 4)
+			rc := vk.BufferCopy{
+				srcOffset = vk.DeviceSize(a.x * 4),
+				dstOffset = vk.DeviceSize(u32(ti) * M * m.n_embd * 4),
+				size      = tbytes,
+			}
+			vk.CmdCopyBuffer(cb, m.acts.buf, m.tap_gpu_buf.buf, 1, &rc)
+		}
 		muse_rmsnorm(m, cb, a.x, a.xn, L.attn_norm, m.n_embd, M)
 		// Single Q8_1 pre-quantize shared by Q, K, V, and attn_gate!
 		muse_quant_x(m, cb, a.xn, m.n_embd, M)
@@ -595,7 +627,15 @@ muse_forward :: proc(m: ^MuseModel, toks: []i32, all_logits: bool) -> []f32 {
 
 		n_x := int(M * m.n_embd)
 		copy(m.hx[:n_x], slice.reinterpret([]f32, m.io.mapped[:n_x * 4]))
+		n_taps := len(m.tap_layers)
+		D := int(m.n_embd)
 		for il in int(m.n_gpu) ..< int(m.n_layer) {
+			if ti := muse_tap_index(m, il); ti >= 0 {
+				for t in 0 ..< int(M) {
+					dst := m.tap_buf[(t * n_taps + ti) * D:(t * n_taps + ti + 1) * D]
+					copy(dst, m.hx[t * D:(t + 1) * D])
+				}
+			}
 			muse_cpu_layer(m, il, int(M))
 		}
 		copy(slice.reinterpret([]f32, m.io.mapped[:n_x * 4]), m.hx[:n_x])
@@ -629,6 +669,21 @@ muse_forward :: proc(m: ^MuseModel, toks: []i32, all_logits: bool) -> []f32 {
 	core.cmd_end(cb)
 	core.submit_wait(c, cb)
 	m.pos += M
+
+	if has_gpu_tap {
+		n_taps := len(m.tap_layers)
+		D := int(m.n_embd)
+		src_all := slice.reinterpret([]f32, m.tap_gpu_buf.mapped[:int(M) * n_taps * D * 4])
+		for il in 0 ..< int(m.n_gpu) {
+			if ti := muse_tap_index(m, il); ti >= 0 {
+				base := ti * int(M) * D
+				for t in 0 ..< int(M) {
+					dst := m.tap_buf[(t * n_taps + ti) * D:(t * n_taps + ti + 1) * D]
+					copy(dst, src_all[base + t * D:base + (t + 1) * D])
+				}
+			}
+		}
+	}
 
 	n_out := int(all_logits ? M * m.n_vocab : m.n_vocab)
 	out := slice.reinterpret([]f32, m.io.mapped[:n_out * 4])
@@ -693,10 +748,16 @@ muse_verify_eval :: proc(ctx: ^core.VkCtx, a: core.Args, prompt, ref_toks: []i32
 cmd_muse_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	prompt := core.generic_parse_prompt(a)
 	defer delete(prompt)
-	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : max(len(prompt) + a.n_gen + 16, 512))
+	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : max(len(prompt) + a.n_gen + 32, 512))
+	extra_vram := a.draft_model != "" ? (3200 << 20) : 0
 	m: MuseModel
-	if !muse_load(&m, ctx, a.model, n_ctx, u32(a.ubatch), a.gpu_layers, a.threads) do return
+	if !muse_load(&m, ctx, a.model, n_ctx, u32(a.ubatch), a.gpu_layers, a.threads, extra_vram) do return
 	defer muse_destroy(&m)
+
+	if a.draft_model != "" {
+		muse_dflash2_generate(&m, a, prompt[:])
+		return
+	}
 
 	t0 := time.tick_now()
 	logits: []f32
@@ -805,4 +866,653 @@ cmd_muse_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port)
+}
+
+// ---------------------------------------------------------------- DFlash 2 Drafter for Muse Glimmer 1.5
+
+DF2_Q8Mat :: struct {
+	qs_off: u32, // uvec4 units in df.weights
+	d_off:  u32, // f16 units in df.weights
+	N, K:   u32,
+}
+
+DF2_Layer :: struct {
+	attn_norm, ffn_norm: u32,
+	q_norm, k_norm:      u32,
+	attn_conv_base:      u32, // f32 [2, 2, D]
+	ffn_conv_base:       u32, // f32 [2, 2, D]
+	attn_conv_proj:      DF2_Q8Mat,
+	ffn_conv_proj:       DF2_Q8Mat,
+	wq, wk, wv, wo:      DF2_Q8Mat,
+	ffn_gate, ffn_up, ffn_down: DF2_Q8Mat,
+	ck_off, cv_off:      u32, // f16 offsets in df.kvbuf
+}
+
+MuseDFlash2 :: struct {
+	ctx:             ^core.VkCtx,
+	gguf:            core.GGUF_File,
+	n_layer:         u32,
+	n_embd:          u32,
+	n_head:          u32,
+	n_kv:            u32,
+	hd:              u32,
+	n_ff:            u32,
+	block_size:      u32,
+	conv_group_size: u32,
+	selector_rank:   u32,
+	selector_top_k:  u32,
+	swa_win:         u32,
+	mask_token_id:   i32,
+	eps:             f32,
+	rope_base:       f32,
+	logit_scale:     f32,
+	final_softcap:   f32,
+	p_min:           f32,
+	target_layers:   [dynamic]int,
+	enc_norm:        u32,
+	output_norm:     u32,
+	fc:              DF2_Q8Mat,
+	sel_hidden:      DF2_Q8Mat,
+	// Zero-copy mmap pointers for selector_prev / selector_next [rank, n_vocab] Q8_0 (saves 110 MiB VRAM)
+	h_sel_prev:      [^]u8,
+	h_sel_next:      [^]u8,
+	layers:          []DF2_Layer,
+	weights, acts, kvbuf, params, io: core.Buffer,
+	p_gops:          core.Pipeline,
+	p_dattn:         core.Pipeline,
+	p_dops:          core.Pipeline,
+	p_q8mm:          [9]core.Pipeline,
+	work_cb:         vk.CommandBuffer,
+	ctx_pos:         u32,
+	kv_cap:          u32,
+	// Activation offsets in df.acts (f32)
+	a_tap, a_ctx, a_x, a_xn, a_dyn, a_op, a_q, a_bk, a_bv, a_mid: u32,
+	a_fg, a_fu, a_fh, a_gate, a_logits: u32,
+	a_xq, a_xd, a_xs: u32,
+}
+
+@(private = "file")
+df2_pk_q8 :: proc(p: ^core.Packer, t: ^core.GGUF_Tensor, dry: bool) -> DF2_Q8Mat {
+	N := int(t.dims[1] > 0 ? t.dims[1] : 1)
+	K := int(t.dims[0])
+	assert(t.type == .Q8_0 && K % 32 == 0)
+	nb := K / 32
+	qs_o := core.pk_alloc(p, N * nb * 32)
+	d_o := core.pk_alloc(p, N * nb * 2)
+	if !dry {
+		CH :: 1024
+		for r0 := 0; r0 < N; r0 += CH {
+			nr := min(CH, N - r0)
+			core.uploader_reserve(p.ctx, &p.up, p.dst, nr * nb * 34 + 64)
+			qs := core.uploader_alloc(p.ctx, &p.up, p.dst, qs_o + r0 * nb * 32, nr * nb * 32)
+			ds := core.uploader_alloc(p.ctx, &p.up, p.dst, d_o + r0 * nb * 2, nr * nb * 2)
+			for r in 0 ..< nr {
+				for b in 0 ..< nb {
+					src := t.data[((r0 + r) * nb + b) * 34:]
+					copy(ds[(r * nb + b) * 2:][:2], src[0:2])
+					copy(qs[(r * nb + b) * 32:][:32], src[2:34])
+				}
+			}
+		}
+	}
+	return DF2_Q8Mat{qs_off = u32(qs_o / 16), d_off = u32(d_o / 2), N = u32(N), K = u32(K)}
+}
+
+@(private = "file")
+df2_pack_weights :: proc(df: ^MuseDFlash2, p: ^core.Packer, dry: bool) {
+	g := &df.gguf
+	tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
+
+	// Phase 1: Pack all small F32 norms and conv_base tensors first
+	df.enc_norm = muse_pk_f32(p, core.gguf_tensor(g, "enc.output_norm.weight"), dry)
+	df.output_norm = muse_pk_f32(p, core.gguf_tensor(g, "output_norm.weight"), dry)
+	for il in 0 ..< int(df.n_layer) {
+		L := &df.layers[il]
+		L.attn_norm = muse_pk_f32(p, core.gguf_tensor(g, tn(il, "attn_norm.weight")), dry)
+		L.ffn_norm = muse_pk_f32(p, core.gguf_tensor(g, tn(il, "ffn_norm.weight")), dry)
+		L.q_norm = muse_pk_f32(p, core.gguf_tensor(g, tn(il, "attn_q_norm.weight")), dry)
+		L.k_norm = muse_pk_f32(p, core.gguf_tensor(g, tn(il, "attn_k_norm.weight")), dry)
+		// attn_conv_base / ffn_conv_base are 3D [D, 2, 2]: pack all D*4 floats
+		acb := core.gguf_tensor(g, tn(il, "attn_conv_base"))
+		off_a := core.pk_alloc(p, len(acb.data))
+		if !dry do copy(core.uploader_alloc(p.ctx, &p.up, p.dst, off_a, len(acb.data)), acb.data)
+		L.attn_conv_base = u32(off_a / 4)
+		fcb := core.gguf_tensor(g, tn(il, "ffn_conv_base"))
+		off_f := core.pk_alloc(p, len(fcb.data))
+		if !dry do copy(core.uploader_alloc(p.ctx, &p.up, p.dst, off_f, len(fcb.data)), fcb.data)
+		L.ffn_conv_base = u32(off_f / 4)
+	}
+	if !dry do core.uploader_flush(df.ctx, &p.up)
+
+	// Phase 2: Repack Q8_0 matrices for hardware dp4a
+	df.fc = df2_pk_q8(p, core.gguf_tensor(g, "fc.weight"), dry)
+	df.sel_hidden = df2_pk_q8(p, core.gguf_tensor(g, "selector_hidden.weight"), dry)
+	for il in 0 ..< int(df.n_layer) {
+		L := &df.layers[il]
+		L.attn_conv_proj = df2_pk_q8(p, core.gguf_tensor(g, tn(il, "attn_conv_proj.weight")), dry)
+		L.wq = df2_pk_q8(p, core.gguf_tensor(g, tn(il, "attn_q.weight")), dry)
+		L.wk = df2_pk_q8(p, core.gguf_tensor(g, tn(il, "attn_k.weight")), dry)
+		L.wv = df2_pk_q8(p, core.gguf_tensor(g, tn(il, "attn_v.weight")), dry)
+		L.wo = df2_pk_q8(p, core.gguf_tensor(g, tn(il, "attn_output.weight")), dry)
+		L.ffn_conv_proj = df2_pk_q8(p, core.gguf_tensor(g, tn(il, "ffn_conv_proj.weight")), dry)
+		L.ffn_gate = df2_pk_q8(p, core.gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
+		L.ffn_up = df2_pk_q8(p, core.gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
+		L.ffn_down = df2_pk_q8(p, core.gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
+		if !dry do core.uploader_flush(df.ctx, &p.up)
+	}
+}
+
+muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ctx: u32, n_vocab: u32, p_min: f32) -> bool {
+	df.ctx = ctx
+	ok: bool
+	df.gguf, ok = core.gguf_open(path)
+	if !ok do return false
+	g := &df.gguf
+
+	df.n_layer = u32(core.gguf_u(g, "dflash.block_count"))
+	df.n_embd = u32(core.gguf_u(g, "dflash.embedding_length"))
+	df.n_head = u32(core.gguf_u(g, "dflash.attention.head_count"))
+	df.n_kv = u32(core.gguf_u(g, "dflash.attention.head_count_kv"))
+	df.hd = u32(core.gguf_u_opt(g, "dflash.attention.key_length", 128))
+	df.n_ff = u32(core.gguf_u(g, "dflash.feed_forward_length"))
+	df.block_size = u32(core.gguf_u_opt(g, "dflash.block_size", 16))
+	df.conv_group_size = u32(core.gguf_u_opt(g, "dflash.conv_group_size", 16))
+	df.selector_rank = u32(core.gguf_u_opt(g, "dflash.selector_rank", 256))
+	df.selector_top_k = u32(core.gguf_u_opt(g, "dflash.selector_top_k", 16))
+	df.swa_win = u32(core.gguf_u_opt(g, "dflash.attention.sliding_window", 2048))
+	df.mask_token_id = i32(core.gguf_u_opt(g, "tokenizer.ggml.mask_token_id", 201818))
+	df.eps = f32(muse_f_opt(g, "dflash.attention.layer_norm_rms_epsilon", 1e-5))
+	df.rope_base = f32(muse_f_opt(g, "dflash.rope.freq_base", 500000.0))
+	df.logit_scale = f32(muse_f_opt(g, "dflash.logit_scale", 1.0))
+	df.final_softcap = f32(muse_f_opt(g, "dflash.final_logit_softcapping", 0.0))
+	df.p_min = p_min
+
+	if tv, has := g.kv["dflash.target_layers"]; has {
+		if arr, is_arr := tv.([]core.GGUF_Value); is_arr {
+			for v in arr do append(&df.target_layers, int(core.gv_int(v)))
+		}
+	}
+
+	df.h_sel_prev = raw_data(core.gguf_tensor(g, "selector_predecessor.weight").data)
+	df.h_sel_next = raw_data(core.gguf_tensor(g, "selector_successor.weight").data)
+	df.layers = make([]DF2_Layer, df.n_layer)
+
+	p := core.Packer{ctx = ctx, dst = &df.weights}
+	df2_pack_weights(df, &p, true)
+	wsize := core.align_up(p.off, 256)
+	df.weights = core.buffer_create(ctx, max(wsize, 256), .Device)
+	t0 := time.now()
+	p.off = 0
+	core.uploader_init(ctx, &p.up, 64 << 20)
+	df2_pack_weights(df, &p, false)
+	core.uploader_destroy(ctx, &p.up)
+	fmt.eprintfln("dflash2 [muse-glimmer]: %dL B=%d taps=%v rank=%d topk=%d | %.1f MiB VRAM in %.2fs",
+		df.n_layer, df.block_size, df.target_layers[:], df.selector_rank, df.selector_top_k,
+		f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
+
+	// Context KV cache (f16)
+	df.kv_cap = df.swa_win > 0 ? min(df.swa_win + df.block_size, n_ctx) : n_ctx
+	kvo: u32 = 0
+	for &L in df.layers {
+		L.ck_off = kvo; kvo += df.kv_cap * df.n_kv * df.hd
+		L.cv_off = kvo; kvo += df.kv_cap * df.n_kv * df.hd
+	}
+	df.kvbuf = core.buffer_create(ctx, max(int(kvo) * 2, 256), .Device)
+
+	// Activations (f32)
+	B := df.block_size
+	n_taps := u32(len(df.target_layers))
+	n_groups := df.n_embd / df.conv_group_size
+	o: u32 = 0
+	A :: proc(o: ^u32, n: u32) -> u32 {r := o^; o^ += (n + 63) &~ 63; return r}
+	df.a_tap = A(&o, 8 * n_taps * df.n_embd)
+	df.a_ctx = A(&o, 8 * df.n_embd)
+	df.a_x = A(&o, B * df.n_embd)
+	df.a_xn = A(&o, B * df.n_embd)
+	df.a_dyn = A(&o, B * 4 * n_groups)
+	df.a_op = A(&o, B * df.n_embd)
+	df.a_q = A(&o, B * df.n_head * df.hd)
+	df.a_bk = A(&o, B * df.n_kv * df.hd)
+	df.a_bv = A(&o, B * df.n_kv * df.hd)
+	df.a_mid = A(&o, B * df.n_head * df.hd)
+	df.a_fg = A(&o, B * df.n_ff)
+	df.a_fu = A(&o, B * df.n_ff)
+	df.a_fh = A(&o, B * df.n_ff)
+	df.a_gate = A(&o, B * df.selector_rank)
+	df.a_logits = A(&o, (B - 1) * n_vocab)
+	max_k := max(n_taps * df.n_embd, max(df.n_ff, df.n_embd))
+	df.a_xq = A(&o, B * (max_k / 4))
+	df.a_xd = A(&o, B * (max_k / 32))
+	df.a_xs = A(&o, B * (max_k / 32))
+
+	df.acts = core.buffer_create(ctx, int(o) * 4, .Device)
+	df.params = core.buffer_create(ctx, 16 + int(B) * 4 + 256, .Device_Host)
+	io_floats := max(int(B - 1) * int(n_vocab) + int(B) * int(df.selector_rank), 8 * int(n_taps * df.n_embd))
+	df.io = core.buffer_create(ctx, io_floats * 4, .Host)
+
+	df.p_gops = core.pipeline_create(ctx, "df2_gops", core.SPV_GEN_OPS)
+	df.p_dattn = core.pipeline_create(ctx, "df2_attn", core.SPV_DFLASH_ATTN)
+	df.p_dops = core.pipeline_create(ctx, "df2_dops", core.SPV_DFLASH_OPS)
+	for bm in ([4]u32{1, 2, 4, 8}) {
+		sp := [1]u32{bm}
+		df.p_q8mm[bm] = core.pipeline_create(ctx, "df2_q8mm", core.SPV_DFLASH_Q8_MM, sp[:])
+	}
+	df.work_cb = core.cmd_alloc(ctx)
+	df.ctx_pos = 0
+	return true
+}
+
+muse_dflash2_destroy :: proc(df: ^MuseDFlash2) {
+	core.buffer_destroy(df.ctx, &df.weights)
+	core.buffer_destroy(df.ctx, &df.acts)
+	core.buffer_destroy(df.ctx, &df.kvbuf)
+	core.buffer_destroy(df.ctx, &df.params)
+	core.buffer_destroy(df.ctx, &df.io)
+	delete(df.target_layers)
+	delete(df.layers)
+	core.gguf_close(&df.gguf)
+}
+
+@(private = "file")
+df2_quant_x :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, x_off, K, M: u32) {
+	pc := [11]u32{0, 0, 0, K, M, x_off, df.a_xq, 0, 0, 4, df.a_xd}
+	core.cmd_dispatch(cb, df.ctx, df.p_q8mm[1], (K + 511) / 512, M, 1, pc[:])
+	core.cmd_barrier(cb)
+}
+
+@(private = "file")
+df2_q8_mm :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, W: DF2_Q8Mat, y_off, M: u32) {
+	gx := (W.N + 3) / 4
+	t0: u32 = 0
+	for t0 < M {
+		rem := M - t0
+		bm: u32 = 1
+		if rem >= 8 do bm = 8
+		else if rem >= 4 do bm = 4
+		else if rem >= 2 do bm = 2
+		pc := [11]u32{
+			W.qs_off, W.d_off, W.N, W.K, bm,
+			df.a_xq + t0 * (W.K / 4), y_off + t0 * W.N, 0, 0, 0,
+			df.a_xd + t0 * (W.K / 32),
+		}
+		core.cmd_dispatch(cb, df.ctx, df.p_q8mm[bm], gx, 1, 1, pc[:])
+		t0 += bm
+	}
+}
+
+@(private = "file")
+df2_rmsnorm :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, x_off, y_off, w_off, D, M: u32) {
+	pc := [12]u32{0, x_off, 0, y_off, w_off, 0xFFFFFFFF, D, 0, 0, 0, core.f32w(df.eps), 0}
+	core.cmd_dispatch(cb, df.ctx, df.p_gops, 1, M, 1, pc[:])
+	core.cmd_barrier(cb)
+}
+
+@(private = "file")
+df2_dyn_conv :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, x_off, y_off, base_off, dyn_off, B, side: u32) {
+	aux := (df.conv_group_size << 1) | (side & 1)
+	pc := [9]u32{7, x_off, y_off, base_off, dyn_off, df.n_embd, B, aux, core.f32w(1.0)}
+	core.cmd_dispatch(cb, df.ctx, df.p_dops, (df.n_embd + 255) / 256, B, 1, pc[:])
+	core.cmd_barrier(cb)
+}
+
+muse_dflash2_inject :: proc(df: ^MuseDFlash2, taps: []f32, n_tok: int) {
+	if n_tok <= 0 do return
+	c := df.ctx
+	core.vk_bind_buffers(c, {&df.weights, &df.acts, &df.kvbuf, &df.params, &df.io})
+	tap_w := int(df.fc.K) // n_taps * n_embd
+
+	for off := 0; off < n_tok; off += 8 {
+		M := u32(min(8, n_tok - off))
+		pw := ([^]u32)(df.params.mapped)
+		pw[0] = df.ctx_pos
+		pw[1] = M
+		pw[2] = df.ctx_pos + M
+		pw[3] = 0
+
+		n_f := int(M) * tap_w
+		copy(slice.reinterpret([]f32, df.io.mapped[:n_f * 4]), taps[off * tap_w:off * tap_w + n_f])
+
+		cb := df.work_cb
+		core.cmd_begin(c, cb, true)
+		up := vk.BufferCopy{srcOffset = 0, dstOffset = vk.DeviceSize(df.a_tap * 4), size = vk.DeviceSize(n_f * 4)}
+		vk.CmdCopyBuffer(cb, df.io.buf, df.acts.buf, 1, &up)
+		ub := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.SHADER_READ}}
+		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &ub, 0, nil, 0, nil)
+
+		df2_quant_x(df, cb, df.a_tap, df.fc.K, M)
+		df2_q8_mm(df, cb, df.fc, df.a_ctx, M)
+		core.cmd_barrier(cb)
+		df2_rmsnorm(df, cb, df.a_ctx, df.a_ctx, df.enc_norm, df.n_embd, M)
+
+		// Pre-quantize a_ctx once for all 5 layers' wk/wv!
+		df2_quant_x(df, cb, df.a_ctx, df.n_embd, M)
+		for il in 0 ..< int(df.n_layer) {
+			L := &df.layers[il]
+			df2_q8_mm(df, cb, L.wk, df.a_bk, M)
+			df2_q8_mm(df, cb, L.wv, df.a_bv, M)
+			core.cmd_barrier(cb)
+			pk := [12]u32{4, df.a_bk, 0, 0, L.k_norm, 0xFFFFFFFF, df.n_kv, 0, df.hd, 1, core.f32w(df.rope_base), core.f32w(df.eps)}
+			core.cmd_dispatch(cb, c, df.p_gops, df.n_kv, M, 1, pk[:])
+			core.cmd_barrier(cb)
+			pkv := [12]u32{5, df.a_bk, df.a_bv, L.ck_off, L.cv_off, 0xFFFFFFFF, df.n_kv * df.hd, 0, df.kv_cap, 0, 0, 0}
+			core.cmd_dispatch(cb, c, df.p_gops, (df.n_kv * df.hd + 255) / 256, M, 1, pkv[:])
+			core.cmd_barrier(cb)
+		}
+		core.cmd_end(cb)
+		core.submit_wait(c, cb)
+		df.ctx_pos += M
+	}
+}
+
+@(private = "file")
+dequant_q8_0_row :: proc(base: [^]u8, row: int, K: int, dst: []f32) {
+	nb := K / 32
+	p := base[row * nb * 34:]
+	for b in 0 ..< nb {
+		bp := p[b * 34:]
+		d := f32((cast(^f16)&bp[0])^)
+		q := ([^]i8)(&bp[2])
+		o := dst[b * 32:]
+		for j in 0 ..< 32 do o[j] = d * f32(q[j])
+	}
+}
+
+muse_dflash2_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, anchor_tok: i32, out_draft: []i32) -> (n_out: int) {
+	c := df.ctx
+	core.vk_bind_buffers(c, {&df.weights, &df.acts, &df.kvbuf, &df.params, &df.io})
+	B := df.block_size
+	n_draft := int(B) - 1
+	V := int(m.n_vocab)
+
+	pw := ([^]u32)(df.params.mapped)
+	pw[0] = df.ctx_pos
+	pw[1] = B
+	pw[2] = df.ctx_pos + B
+	pw[3] = 0
+	pt := ([^]i32)(&pw[4])
+	pt[0] = anchor_tok
+	for i in 1 ..< int(B) do pt[i] = df.mask_token_id
+
+	cb := df.work_cb
+	core.cmd_begin(c, cb, true)
+
+	// 1. Shared target tok_embd lookup via 64-bit BDA (no embd_norm for DFlash 2)
+	emb_addr := m.w_bda + m.tok_embd.byte_off
+	pe := [12]u32{u32(emb_addr), u32(emb_addr >> 32), u32(m.tok_embd.type), m.tok_embd.N, m.tok_embd.K, 0, df.a_x, 1, 0, 0, core.f32w(1.0), 0xFFFFFFFF}
+	core.cmd_dispatch(cb, c, m.p_mv, 1, B, 1, pe[:])
+	core.cmd_barrier(cb)
+
+	// 2. 5 DFlash 2 transformer layers with dynamic grouped conv + non-causal block attention
+	s_start: u32 = (df.swa_win > 0 && df.ctx_pos > df.swa_win) ? (df.ctx_pos - df.swa_win) : 0
+	for il in 0 ..< int(df.n_layer) {
+		L := &df.layers[il]
+		df2_rmsnorm(df, cb, df.a_x, df.a_xn, L.attn_norm, df.n_embd, B)
+		df2_quant_x(df, cb, df.a_xn, df.n_embd, B)
+		df2_q8_mm(df, cb, L.attn_conv_proj, df.a_dyn, B)
+		core.cmd_barrier(cb)
+		df2_dyn_conv(df, cb, df.a_xn, df.a_op, L.attn_conv_base, df.a_dyn, B, 0)
+
+		df2_quant_x(df, cb, df.a_op, df.n_embd, B)
+		df2_q8_mm(df, cb, L.wq, df.a_q, B)
+		df2_q8_mm(df, cb, L.wk, df.a_bk, B)
+		df2_q8_mm(df, cb, L.wv, df.a_bv, B)
+		core.cmd_barrier(cb)
+
+		pq := [12]u32{4, df.a_q, 0, 0, L.q_norm, 0xFFFFFFFF, df.n_head, 0, df.hd, 1, core.f32w(df.rope_base), core.f32w(df.eps)}
+		core.cmd_dispatch(cb, c, df.p_gops, df.n_head, B, 1, pq[:])
+		pk := [12]u32{4, df.a_bk, 0, 0, L.k_norm, 0xFFFFFFFF, df.n_kv, 0, df.hd, 1, core.f32w(df.rope_base), core.f32w(df.eps)}
+		core.cmd_dispatch(cb, c, df.p_gops, df.n_kv, B, 1, pk[:])
+		core.cmd_barrier(cb)
+
+		pa := [14]u32{
+			df.a_q, df.a_bk, df.a_bv, L.ck_off, L.cv_off, df.a_mid,
+			df.n_head, df.n_kv, df.hd, df.ctx_pos, B, df.kv_cap,
+			core.f32w(1.0 / math.sqrt(f32(df.hd))), s_start,
+		}
+		core.cmd_dispatch(cb, c, df.p_dattn, df.n_head, (B + 3) / 4, 1, pa[:])
+		core.cmd_barrier(cb)
+
+		df2_quant_x(df, cb, df.a_mid, df.n_head * df.hd, B)
+		df2_q8_mm(df, cb, L.wo, df.a_op, B)
+		core.cmd_barrier(cb)
+		df2_dyn_conv(df, cb, df.a_op, df.a_xn, L.attn_conv_base, df.a_dyn, B, 1)
+		padd := [12]u32{1, df.a_x, df.a_xn, df.a_x, 0xFFFFFFFF, 0xFFFFFFFF, B * df.n_embd, 0, 0, 0, core.f32w(1.0), 0}
+		core.cmd_dispatch(cb, c, df.p_gops, (B * df.n_embd + 255) / 256, 1, 1, padd[:])
+		core.cmd_barrier(cb)
+
+		// FFN
+		df2_rmsnorm(df, cb, df.a_x, df.a_xn, L.ffn_norm, df.n_embd, B)
+		df2_quant_x(df, cb, df.a_xn, df.n_embd, B)
+		df2_q8_mm(df, cb, L.ffn_conv_proj, df.a_dyn, B)
+		core.cmd_barrier(cb)
+		df2_dyn_conv(df, cb, df.a_xn, df.a_op, L.ffn_conv_base, df.a_dyn, B, 0)
+
+		df2_quant_x(df, cb, df.a_op, df.n_embd, B)
+		df2_q8_mm(df, cb, L.ffn_gate, df.a_fg, B)
+		df2_q8_mm(df, cb, L.ffn_up, df.a_fu, B)
+		core.cmd_barrier(cb)
+		pact := [12]u32{2, df.a_fg, df.a_fu, df.a_fh, 0xFFFFFFFF, 0xFFFFFFFF, df.n_ff, 0, 0, 0, 0, 0}
+		core.cmd_dispatch(cb, c, df.p_gops, (df.n_ff + 255) / 256, B, 1, pact[:])
+		core.cmd_barrier(cb)
+
+		df2_quant_x(df, cb, df.a_fh, df.n_ff, B)
+		df2_q8_mm(df, cb, L.ffn_down, df.a_op, B)
+		core.cmd_barrier(cb)
+		df2_dyn_conv(df, cb, df.a_op, df.a_xn, L.ffn_conv_base, df.a_dyn, B, 1)
+		core.cmd_dispatch(cb, c, df.p_gops, (B * df.n_embd + 255) / 256, 1, 1, padd[:])
+		core.cmd_barrier(cb)
+	}
+
+	// 3. Final norm + selector_hidden + shared target Q4_K LM head for positions 1..B-1
+	df2_rmsnorm(df, cb, df.a_x, df.a_xn, df.output_norm, df.n_embd, B)
+	df2_quant_x(df, cb, df.a_xn, df.n_embd, B)
+	df2_q8_mm(df, cb, df.sel_hidden, df.a_gate, B)
+	core.cmd_barrier(cb)
+
+	// Quantize a_xn[1..B-1] for muse_q4k_mm (needs Q8_1 + sum xs) and run shared target m.output via BDA!
+	M_lm := B - 1
+	pq4 := [12]u32{0, 0, 0, df.n_embd, M_lm, df.a_xn + df.n_embd, df.a_xq, 0, 0, 4, df.a_xd, df.a_xs}
+	core.cmd_dispatch(cb, c, m.p_q4k[1], (df.n_embd + 511) / 512, M_lm, 1, pq4[:])
+	core.cmd_barrier(cb)
+
+	out_addr := m.w_bda + m.output.byte_off
+	gx := (m.output.N + 3) / 4
+	t0: u32 = 0
+	for t0 < M_lm {
+		rem := M_lm - t0
+		bm: u32 = 1
+		if rem >= 8 do bm = 8
+		else if rem >= 4 do bm = 4
+		else if rem >= 2 do bm = 2
+		plm := [12]u32{
+			u32(out_addr), u32(out_addr >> 32), m.output.N, m.output.K, bm,
+			df.a_xq + t0 * (m.output.K / 4), df.a_logits + t0 * m.output.N, 0, 0, 0,
+			df.a_xd + t0 * (m.output.K / 32), df.a_xs + t0 * (m.output.K / 32),
+		}
+		core.cmd_dispatch(cb, c, m.p_q4k[bm], gx, 1, 1, plm[:])
+		t0 += bm
+	}
+	core.cmd_barrier(cb)
+
+	// Readback gate [B, rank] + logits [B-1, V] in one submit
+	gate_bytes := vk.DeviceSize(B * df.selector_rank * 4)
+	logit_bytes := vk.DeviceSize(M_lm * m.n_vocab * 4)
+	cg := vk.BufferCopy{srcOffset = vk.DeviceSize(df.a_gate * 4), dstOffset = 0, size = gate_bytes}
+	cl := vk.BufferCopy{srcOffset = vk.DeviceSize(df.a_logits * 4), dstOffset = gate_bytes, size = logit_bytes}
+	vk.CmdCopyBuffer(cb, df.acts.buf, df.io.buf, 1, &cg)
+	vk.CmdCopyBuffer(cb, df.acts.buf, df.io.buf, 1, &cl)
+	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
+	vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+	core.cmd_end(cb)
+	core.submit_wait(c, cb)
+
+	// 4. CPU DFlash 2 selector walk (top-K=16, rank=256, ~1 ms total)
+	R := int(df.selector_rank)
+	K := int(df.selector_top_k)
+	gates := slice.reinterpret([]f32, df.io.mapped[:int(B) * R * 4])
+	logits_all := slice.reinterpret([]f32, df.io.mapped[int(gate_bytes):int(gate_bytes) + n_draft * V * 4])
+
+	prev_vec := make([]f32, R, context.temp_allocator)
+	next_vec := make([]f32, R, context.temp_allocator)
+	cond := make([]f32, R, context.temp_allocator)
+	cand_ids := make([]i32, K, context.temp_allocator)
+	cand_vals := make([]f32, K, context.temp_allocator)
+	scores := make([]f32, K, context.temp_allocator)
+
+	prev_tok := anchor_tok
+	n_out = 0
+	for pos in 1 ..< int(B) {
+		lrow := logits_all[(pos - 1) * V:pos * V]
+		// Extract top-K candidates in a single pass
+		for k in 0 ..< K {cand_ids[k] = 0; cand_vals[k] = -1e30}
+		min_k := 0
+		min_v: f32 = -1e30
+		for v in 0 ..< V {
+			val := lrow[v]
+			if val > min_v {
+				cand_ids[min_k] = i32(v)
+				cand_vals[min_k] = val
+				min_v = cand_vals[0]; min_k = 0
+				for k in 1 ..< K {
+					if cand_vals[k] < min_v {min_v = cand_vals[k]; min_k = k}
+				}
+			}
+		}
+
+		// Optional target output transforms (only if set in DFlash GGUF)
+		if df.logit_scale != 1.0 {
+			for k in 0 ..< K do cand_vals[k] *= df.logit_scale
+		}
+		if df.final_softcap > 0 {
+			cap := df.final_softcap
+			for k in 0 ..< K do cand_vals[k] = cap * f32(math.tanh(f64(cand_vals[k] / cap)))
+		}
+
+		// Compute conditioned predecessor vector: prev[prev_tok] * gate[pos]
+		dequant_q8_0_row(df.h_sel_prev, int(prev_tok), R, prev_vec)
+		grow := gates[pos * R:(pos + 1) * R]
+		for j in 0 ..< R do cond[j] = prev_vec[j] * grow[j]
+
+		// Score all K successor candidates
+		best_k := 0
+		best_s: f32 = -1e30
+		for k in 0 ..< K {
+			dequant_q8_0_row(df.h_sel_next, int(cand_ids[k]), R, next_vec)
+			dot: f32 = 0
+			for j in 0 ..< R do dot += next_vec[j] * cond[j]
+			sc := cand_vals[k] + dot
+			scores[k] = sc
+			if sc > best_s {best_s = sc; best_k = k}
+		}
+
+		if df.p_min > 0 {
+			se: f64 = 0
+			for k in 0 ..< K do se += math.exp(f64(scores[k] - best_s))
+			if 1.0 / se < f64(df.p_min) do break
+		}
+
+		win := cand_ids[best_k]
+		out_draft[n_out] = win
+		n_out += 1
+		prev_tok = win
+	}
+	return n_out
+}
+
+muse_dflash2_generate :: proc(m: ^MuseModel, a: core.Args, prompt: []i32) {
+	df: MuseDFlash2
+	if !muse_dflash2_load(&df, m.ctx, a.draft_model, m.n_ctx, m.n_vocab, a.draft_p_min) do return
+	defer muse_dflash2_destroy(&df)
+	muse_enable_taps(m, df.target_layers[:])
+
+	t0 := time.tick_now()
+	logits: []f32
+	tap_w := len(df.target_layers) * int(m.n_embd)
+	for off := 0; off < len(prompt); off += int(m.ubatch) {
+		end := min(off + int(m.ubatch), len(prompt))
+		cnt := end - off
+		logits = muse_forward(m, prompt[off:end], false)
+		muse_dflash2_inject(&df, m.tap_buf[:cnt * tap_w], cnt)
+	}
+	pf_ms := time.duration_milliseconds(time.tick_since(t0))
+
+	out_toks: [dynamic]i32
+	defer delete(out_toks)
+	tok := i32(muse_argmax(logits[:m.n_vocab]))
+	append(&out_toks, tok)
+
+	draft_buf := make([]i32, df.block_size)
+	verify_buf := make([]i32, df.block_size)
+	defer delete(draft_buf)
+	defer delete(verify_buf)
+
+	t1 := time.tick_now()
+	n_cycles := 0
+	tot_prop := 0
+	tot_acc := 0
+	draft_ms_tot: f64 = 0
+	verify_ms_tot: f64 = 0
+
+	for len(out_toks) < a.n_gen {
+		free_all(context.temp_allocator)
+		td0 := time.tick_now()
+		k := muse_dflash2_draft(&df, m, tok, draft_buf[:])
+		draft_ms_tot += time.duration_milliseconds(time.tick_since(td0))
+
+		rem := a.n_gen - len(out_toks)
+		if a.draft > 0 && k > a.draft do k = a.draft
+		if k > rem - 1 do k = max(rem - 1, 0)
+
+		verify_buf[0] = tok
+		for i in 0 ..< k do verify_buf[1 + i] = draft_buf[i]
+
+		pos_before := m.pos
+		tv0 := time.tick_now()
+		vlogits := muse_forward(m, verify_buf[:1 + k], true)
+		verify_ms_tot += time.duration_milliseconds(time.tick_since(tv0))
+
+		V := int(m.n_vocab)
+		acc := 0
+		next_tok: i32 = 0
+		for i in 0 ..< k {
+			pred := i32(muse_argmax(vlogits[i * V:(i + 1) * V]))
+			if pred == draft_buf[i] {
+				acc += 1
+			} else {
+				next_tok = pred
+				break
+			}
+		}
+		if acc == k {
+			next_tok = i32(muse_argmax(vlogits[k * V:(k + 1) * V]))
+		}
+
+		// Exact KV rollback (zero compute!)
+		m.pos = pos_before + u32(1 + acc)
+		// Inject accepted positions' target hidden states into DFlash 2
+		td1 := time.tick_now()
+		muse_dflash2_inject(&df, m.tap_buf[:(1 + acc) * tap_w], 1 + acc)
+		draft_ms_tot += time.duration_milliseconds(time.tick_since(td1))
+
+		for i in 0 ..< acc do append(&out_toks, draft_buf[i])
+		if len(out_toks) < a.n_gen {
+			tok = next_tok
+			append(&out_toks, tok)
+		}
+		n_cycles += 1
+		tot_prop += k
+		tot_acc += acc
+	}
+	gen_ms := time.duration_milliseconds(time.tick_since(t1))
+	n_gen_toks := max(len(out_toks) - 1, 1)
+	fmt.eprintfln("muse-glimmer+dflash2: prefill %d tok in %.1f ms (%.1f t/s) | gen %d tok in %.1f ms (%.2f t/s) | %.2f tok/cyc (%d/%d acc) | draft=%.1f ms/cyc verify=%.1f ms/cyc",
+		len(prompt), pf_ms, f64(len(prompt)) * 1000.0 / max(pf_ms, 0.001),
+		len(out_toks), gen_ms, f64(n_gen_toks) * 1000.0 / max(gen_ms, 0.001),
+		f64(n_gen_toks) / f64(max(n_cycles, 1)), tot_acc, tot_prop,
+		draft_ms_tot / f64(max(n_cycles, 1)), verify_ms_tot / f64(max(n_cycles, 1)))
+	for tid, i in out_toks {
+		if i > 0 do fmt.print(",")
+		fmt.print(tid)
+	}
+	fmt.println()
 }

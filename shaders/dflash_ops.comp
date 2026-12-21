@@ -177,4 +177,26 @@ void main() {
         }
         return;
     }
+
+    if (op == 7u) {
+        // DFlash 2 dynamic grouped 2-tap in-block conv:
+        //   x_off = hidden [B, D] in act[], y_off = out [B, D] in act[],
+        //   w_off = base [2, 2, D] in w_f32[], w2_off = dynamic [B, 4*n_groups] in act[],
+        //   aux = (group_size << 1) | side. Dispatch: ((D + 255) / 256, B, 1).
+        uint d = gl_WorkGroupID.x * 256u + tid;
+        uint b = gl_WorkGroupID.y;
+        if (d >= D) return;
+        uint side = aux & 1u;
+        uint gsz = aux >> 1u;
+        uint ng = D / gsz;
+        uint g = d / gsz;
+        uint dbase = w2_off + b * (4u * ng) + (side * 2u) * ng + g;
+        uint wbase = w_off + (side * 2u) * D + d;
+        float v = (w_f32[wbase] + act[dbase]) * act[x_off + b * D + d];
+        if (b > 0u) {
+            v += (w_f32[wbase + D] + act[dbase + ng]) * act[x_off + (b - 1u) * D + d];
+        }
+        act[y_off + b * D + d] = v;
+        return;
+    }
 }
