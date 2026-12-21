@@ -11,7 +11,7 @@ usage :: proc() {
 	fmt.eprintln(`gojo - Vulkan LLM & MoE inference engine (Odin + Vulkan)
 usage:
   gojo serve       -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--generic] [-ngl N]
-  gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [-ngl N]
+  gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [--gemm auto|portable|name] [-ngl N]
   gojo verify-arch -m model.gguf [--tokens 1,2,3 | -f prompt.ids] [-n 32] [--max-kld 0.005] [--min-speedup 1.0]
   gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [-ngl N]
   gojo bench       -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
@@ -77,6 +77,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 			i += 1
 		case "--port": a.port = core.atoi(v); i += 1
 		case "--host": a.host = v; i += 1
+		case "--gemm": a.gemm = v; i += 1
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
@@ -141,6 +142,7 @@ main :: proc() {
 	if !ok {usage(); os.exit(1)}
 	ctx: core.VkCtx
 	core.vk_init(&ctx, a.device)
+	if a.gemm != "" do ctx.gemm_mode = a.gemm
 	fmt.eprintfln("device: %s (subgroup %d, coopmat %v)", ctx.device_name, ctx.subgroup_size, ctx.coopmat)
 	switch a.cmd {
 	case "bench": models.cmd_bench(&ctx, a)

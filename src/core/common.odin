@@ -32,6 +32,7 @@ Args :: struct {
 	min_speedup:    f64,    // verify-arch: min allowed speedup vs --generic (default 1.0)
 	port:           int,    // serve: HTTP port (default 8080)
 	host:           string, // serve: bind address (default 127.0.0.1)
+	gemm:           string, // GEMM backend override: auto (default), portable, or explicit kernel name
 }
 
 atoi :: proc(s: string) -> int {

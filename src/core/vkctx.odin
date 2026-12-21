@@ -37,6 +37,18 @@ Pipeline :: struct {
 	name: string,
 }
 
+GpuCap :: enum {
+	DP4A,
+	CoopMat_F16,
+	CoopMat_I8,
+	SubgroupSizeControl,
+	AMD_RDNA3,
+	AMD_RDNA4,
+	NV_CoopMat2,
+}
+GpuCaps :: bit_set[GpuCap]
+VENDOR_CAPS :: GpuCaps{.AMD_RDNA3, .AMD_RDNA4, .NV_CoopMat2}
+
 VkCtx :: struct {
 	lib:            dynlib.Library,
 	instance:       vk.Instance,
@@ -66,6 +78,8 @@ VkCtx :: struct {
 	coopmat2_dv:    bool,
 	amd_coherent:   bool, // VK_AMD_device_coherent_memory enabled
 	coopmat_f32acc: bool,
+	caps:           GpuCaps,
+	gemm_mode:      string, // "", "auto", "portable", or explicit kernel name (via --gemm / GOJO_GEMM)
 	device_name:    string,
 	allocated:      int, // bytes of device memory we allocated
 }
@@ -197,6 +211,15 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 	}
 	if ctx.props.vendorID == 0x1002 && strings.contains(ctx.device_name, "NAVI3") {
 		ctx.is_rdna3 = true
+	}
+	ctx.caps = {.DP4A, .SubgroupSizeControl}
+	if ctx.coopmat_f32acc do ctx.caps += {.CoopMat_F16}
+	if ctx.coopmat_i8 do ctx.caps += {.CoopMat_I8}
+	if ctx.is_rdna3 do ctx.caps += {.AMD_RDNA3}
+	if ctx.props.vendorID == 0x1002 && strings.contains(ctx.device_name, "NAVI4") do ctx.caps += {.AMD_RDNA4}
+	if ctx.coopmat2 do ctx.caps += {.NV_CoopMat2}
+	if env := os.get_env("GOJO_GEMM", context.temp_allocator); env != "" {
+		ctx.gemm_mode = strings.clone(env)
 	}
 
 	cm_feat := vk.PhysicalDeviceCooperativeMatrixFeaturesKHR{sType = .PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, cooperativeMatrix = true}

@@ -3,7 +3,7 @@ package gojo_models
 // Specialized Muse Glimmer 1.5 30B backend (dense GPU+CPU layer split + DFlash 2 ready).
 //
 // Key optimizations over --generic:
-//   1. GPU layers + 202k LM head: hardware INT8 dp4a (muse_q4k_mm.comp) reading raw GGUF Q4_K
+//   1. GPU layers + 202k LM head: hardware-agnostic core.gemm_q4k() (auto-selects fastest verified kernel).
 //      via 64-bit BDA (zero weight repacking, no 4 GiB VRAM cap, shared Q8_1 pre-quantization
 //      and fused barriers across Q/K/V/gate and FFN gate/up).
 //   2. CPU-offloaded layers: fused AVX2/F16C Q4_K x Q8_K batched matmul (cpu/muse_cpu.c)
@@ -27,11 +27,6 @@ foreign import muse_cpu "../../build/libmuse_cpu.a"
 foreign muse_cpu {
 	muse_cpu_q4k_mm :: proc(M, N, K: u32, W: [^]u8, X: [^]f32, Y: [^]f32, n_threads: i32) ---
 }
-
-SPV_MUSE_Q4K_MM :: #load("../../build/shaders/muse_q4k_mm.spv")
-SPV_MUSE_Q4K_CM :: #load("../../build/shaders/muse_q4k_cm.spv")
-SPV_MUSE_Q4K_I8 :: #load("../../build/shaders/muse_q4k_i8.spv")
-SPV_DFLASH_Q8_I8 :: #load("../../build/shaders/dflash_q8_i8.spv")
 
 MuseLayer :: struct {
 	on_gpu:         bool,
@@ -97,9 +92,7 @@ MuseModel :: struct {
 	p_mv:          core.Pipeline, // embed lookup fallback (generic_mv)
 	p_ops:         core.Pipeline, // norms, RoPE, KV store, SwiGLU, sigmoid gate (generic_ops)
 	p_attn:        core.Pipeline, // GQA SWA/global attention (generic_attn)
-	p_q4k:         [17]core.Pipeline, // BM = 1, 2, 4, 8, 16
-	p_q4k_cm:      core.Pipeline,     // KHR_cooperative_matrix (FP16 WMMA) for M >= 4
-	p_q4k_i8:      core.Pipeline,     // RDNA 3 Wave32 INT8 WMMA (Q4_K x Q8_1) for M >= 4
+	gemm:          core.GemmCtx,  // capability-driven Q4_K GEMM dispatch (zero vendor checks in model)
 	fw:            core.FreeWeights,
 	work_cb:       vk.CommandBuffer,
 	pos:           u32,
@@ -381,19 +374,11 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 	m.p_mv = core.pipeline_create(ctx, "muse_mv", core.SPV_GEN_MV)
 	m.p_ops = core.pipeline_create(ctx, "muse_ops", core.SPV_GEN_OPS)
 	m.p_attn = core.pipeline_create(ctx, "muse_attn", core.SPV_GEN_ATTN)
-	for bm in ([5]u32{1, 2, 4, 8, 16}) {
-		sp := [1]u32{bm}
-		m.p_q4k[bm] = core.pipeline_create(ctx, "muse_q4k_mm", SPV_MUSE_Q4K_MM, sp[:])
-	}
-	if ctx.coopmat {
-		m.p_q4k_cm = core.pipeline_create(ctx, "muse_q4k_cm", SPV_MUSE_Q4K_CM)
-	}
-	if ctx.coopmat_i8 && ctx.is_rdna3 {
-		m.p_q4k_i8 = core.pipeline_create(ctx, "muse_q4k_i8", SPV_MUSE_Q4K_I8, req_subgroup = 32)
-	}
+	core.gemm_init(&m.gemm, ctx, want_q4k = true)
 	core.freeweights_pipeline(&m.fw, ctx)
 	m.work_cb = core.cmd_alloc(ctx)
 	muse_reset(m)
+	fmt.eprintfln("muse-glimmer: gemm=%s", core.gemm_q4k_name(&m.gemm))
 	return true
 }
 
@@ -442,60 +427,15 @@ muse_tap_index :: proc(m: ^MuseModel, il: int) -> int {
 }
 
 @(private = "file")
-muse_use_i8 :: proc(m: ^MuseModel, M: u32) -> bool {
-	return m.p_q4k_i8.pipe != 0 && M >= 4
-}
-
-@(private = "file")
-muse_use_cm :: proc(m: ^MuseModel, M: u32) -> bool {
-	return m.ctx.coopmat && M >= 4
-}
-
-@(private = "file")
 muse_quant_x :: proc(m: ^MuseModel, cb: vk.CommandBuffer, x_off, K, M: u32) {
-	if muse_use_cm(m, M) && !muse_use_i8(m, M) do return
 	a := &m.act
-	pc := [12]u32{0, 0, 0, K, M, x_off, a.xq, 0, 0, 4, a.xd, a.xs}
-	core.cmd_dispatch(cb, m.ctx, m.p_q4k[1], (K + 511) / 512, M, 1, pc[:])
-	core.cmd_barrier(cb)
+	core.gemm_q4k_prep(&m.gemm, cb, x_off, a.xq, a.xd, a.xs, K, M)
 }
 
 @(private = "file")
 muse_q4k_mm :: proc(m: ^MuseModel, cb: vk.CommandBuffer, W: core.GenMat, x_off, y_off, M: u32) {
 	a := &m.act
-	addr := W.byte_off
-	if muse_use_i8(m, M) {
-		pc := [12]u32{
-			u32(addr), u32(addr >> 32), W.N, W.K, M,
-			a.xq, y_off, 0, 0, 0, a.xd, a.xs,
-		}
-		core.cmd_dispatch(cb, m.ctx, m.p_q4k_i8, (W.N + 63) / 64, (M + 15) / 16, 1, pc[:])
-		return
-	}
-	if muse_use_cm(m, M) {
-		pc := [12]u32{
-			u32(addr), u32(addr >> 32), W.N, W.K, M,
-			x_off, y_off, 0, 0, 0, 0, 0,
-		}
-		core.cmd_dispatch(cb, m.ctx, m.p_q4k_cm, (W.N + 63) / 64, (M + 15) / 16, 1, pc[:])
-		return
-	}
-	gx := (W.N + 3) / 4
-	t0: u32 = 0
-	for t0 < M {
-		rem := M - t0
-		bm: u32 = 1
-		if rem >= 8 do bm = 8
-		else if rem >= 4 do bm = 4
-		else if rem >= 2 do bm = 2
-		pc := [12]u32{
-			u32(addr), u32(addr >> 32), W.N, W.K, bm,
-			a.xq + t0 * (W.K / 4), y_off + t0 * W.N, 0, 0, 0,
-			a.xd + t0 * (W.K / 32), a.xs + t0 * (W.K / 32),
-		}
-		core.cmd_dispatch(cb, m.ctx, m.p_q4k[bm], gx, 1, 1, pc[:])
-		t0 += bm
-	}
+	core.gemm_q4k(&m.gemm, cb, W, x_off, a.xq, a.xd, a.xs, y_off, M)
 }
 
 @(private = "file")
@@ -1006,8 +946,7 @@ MuseDFlash2 :: struct {
 	p_gops:          core.Pipeline,
 	p_dattn:         core.Pipeline,
 	p_dops:          core.Pipeline,
-	p_q8mm:          [17]core.Pipeline,
-	p_q8_i8:         core.Pipeline, // RDNA 3 Wave32 INT8 WMMA (Q8_0 x Q8_1) for M >= 4
+	gemm:            core.GemmCtx, // capability-driven Q8_0 GEMM dispatch
 	work_cb:         vk.CommandBuffer,
 	ctx_pos:         u32,
 	kv_cap:          u32,
@@ -1179,13 +1118,7 @@ muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ct
 	df.p_gops = core.pipeline_create(ctx, "df2_gops", core.SPV_GEN_OPS)
 	df.p_dattn = core.pipeline_create(ctx, "df2_attn", core.SPV_DFLASH_ATTN)
 	df.p_dops = core.pipeline_create(ctx, "df2_dops", core.SPV_DFLASH_OPS)
-	for bm in ([5]u32{1, 2, 4, 8, 16}) {
-		sp := [1]u32{bm}
-		df.p_q8mm[bm] = core.pipeline_create(ctx, "df2_q8mm", core.SPV_DFLASH_Q8_MM, sp[:])
-	}
-	if ctx.coopmat_i8 && ctx.is_rdna3 {
-		df.p_q8_i8 = core.pipeline_create(ctx, "df2_q8_i8", SPV_DFLASH_Q8_I8, req_subgroup = 32)
-	}
+	core.gemm_init(&df.gemm, ctx, want_q4k = false, want_q8 = true)
 	df.work_cb = core.cmd_alloc(ctx)
 	df.ctx_pos = 0
 	return true
@@ -1204,37 +1137,12 @@ muse_dflash2_destroy :: proc(df: ^MuseDFlash2) {
 
 @(private = "file")
 df2_quant_x :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, x_off, K, M: u32) {
-	pc := [11]u32{0, 0, 0, K, M, x_off, df.a_xq, 0, 0, 4, df.a_xd}
-	core.cmd_dispatch(cb, df.ctx, df.p_q8mm[1], (K + 511) / 512, M, 1, pc[:])
-	core.cmd_barrier(cb)
+	core.gemm_q8_prep(&df.gemm, cb, x_off, df.a_xq, df.a_xd, K, M)
 }
 
 @(private = "file")
 df2_q8_mm :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, W: DF2_Q8Mat, y_off, M: u32) {
-	if df.p_q8_i8.pipe != 0 && M >= 4 && (W.K & 127) == 0 {
-		pc := [11]u32{
-			W.qs_off, W.d_off, W.N, W.K, M,
-			df.a_xq, y_off, 0, 0, 0, df.a_xd,
-		}
-		core.cmd_dispatch(cb, df.ctx, df.p_q8_i8, (W.N + 63) / 64, (M + 15) / 16, 1, pc[:])
-		return
-	}
-	gx := (W.N + 3) / 4
-	t0: u32 = 0
-	for t0 < M {
-		rem := M - t0
-		bm: u32 = 1
-		if rem >= 8 do bm = 8
-		else if rem >= 4 do bm = 4
-		else if rem >= 2 do bm = 2
-		pc := [11]u32{
-			W.qs_off, W.d_off, W.N, W.K, bm,
-			df.a_xq + t0 * (W.K / 4), y_off + t0 * W.N, 0, 0, 0,
-			df.a_xd + t0 * (W.K / 32),
-		}
-		core.cmd_dispatch(cb, df.ctx, df.p_q8mm[bm], gx, 1, 1, pc[:])
-		t0 += bm
-	}
+	core.gemm_q8(&df.gemm, cb, W.qs_off, W.d_off, W.N, W.K, df.a_xq, df.a_xd, y_off, M)
 }
 
 @(private = "file")
@@ -1406,46 +1314,10 @@ muse_dflash2_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, anchor_tok: i32, out
 	df2_q8_mm(df, cb, df.sel_hidden, df.a_gate, B)
 	core.cmd_barrier(cb)
 
-	// Run shared target m.output via BDA (INT8 WMMA -> FP16 WMMA -> dp4a Q4_K)
+	// Run shared target m.output via BDA (hardware-agnostic core.gemm_q4k)
 	M_lm := B - 1
-	out_addr := m.output.byte_off
-	if muse_use_i8(m, M_lm) {
-		pq4 := [12]u32{0, 0, 0, df.n_embd, M_lm, df.a_xn + df.n_embd, df.a_xq, 0, 0, 4, df.a_xd, df.a_xs}
-		core.cmd_dispatch(cb, c, m.p_q4k[1], (df.n_embd + 511) / 512, M_lm, 1, pq4[:])
-		core.cmd_barrier(cb)
-		plm := [12]u32{
-			u32(out_addr), u32(out_addr >> 32), m.output.N, m.output.K, M_lm,
-			df.a_xq, df.a_logits, 0, 0, 0, df.a_xd, df.a_xs,
-		}
-		core.cmd_dispatch(cb, c, m.p_q4k_i8, (m.output.N + 63) / 64, (M_lm + 15) / 16, 1, plm[:])
-	} else if muse_use_cm(m, M_lm) {
-		plm := [12]u32{
-			u32(out_addr), u32(out_addr >> 32), m.output.N, m.output.K, M_lm,
-			df.a_xn + df.n_embd, df.a_logits, 0, 0, 0, 0, 0,
-		}
-		core.cmd_dispatch(cb, c, m.p_q4k_cm, (m.output.N + 63) / 64, (M_lm + 15) / 16, 1, plm[:])
-	} else {
-		pq4 := [12]u32{0, 0, 0, df.n_embd, M_lm, df.a_xn + df.n_embd, df.a_xq, 0, 0, 4, df.a_xd, df.a_xs}
-		core.cmd_dispatch(cb, c, m.p_q4k[1], (df.n_embd + 511) / 512, M_lm, 1, pq4[:])
-		core.cmd_barrier(cb)
-
-		gx := (m.output.N + 3) / 4
-		t0: u32 = 0
-		for t0 < M_lm {
-			rem := M_lm - t0
-			bm: u32 = 1
-			if rem >= 8 do bm = 8
-			else if rem >= 4 do bm = 4
-			else if rem >= 2 do bm = 2
-			plm := [12]u32{
-				u32(out_addr), u32(out_addr >> 32), m.output.N, m.output.K, bm,
-				df.a_xq + t0 * (m.output.K / 4), df.a_logits + t0 * m.output.N, 0, 0, 0,
-				df.a_xd + t0 * (m.output.K / 32), df.a_xs + t0 * (m.output.K / 32),
-			}
-			core.cmd_dispatch(cb, c, m.p_q4k[bm], gx, 1, 1, plm[:])
-			t0 += bm
-		}
-	}
+	core.gemm_q4k_prep(&m.gemm, cb, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, df.n_embd, M_lm)
+	core.gemm_q4k(&m.gemm, cb, m.output, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, df.a_logits, M_lm)
 	core.cmd_barrier(cb)
 
 	// Readback gate [B, rank] + logits [B-1, V] in one submit
