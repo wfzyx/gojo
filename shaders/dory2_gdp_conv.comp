@@ -1,0 +1,59 @@
+#version 460
+// Dory2 gated delta product (GDP) causal depthwise conv1d (kernel=4) + SiLU.
+// Reads directly from separate gv/gk/gq buffers (no extra [v|k|q] copy).
+// Dispatch: ((cd + 255) / 256, 1, 1), local_size_x = 256.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint gv_off;     // act[] f32 [M][hh*vd]
+    uint gk_off;     // act[] f32 [M][hh*kd]
+    uint gq_off;     // act[] f32 [M][kd]
+    uint cvo_off;    // act[] f32 [M][cd]
+    uint state_off;  // act[] f32 [cd][3], oldest first
+    uint conv_w_off; // w_f32[] [cd][4], oldest tap first
+    uint hh;
+    uint kd;
+    uint vd;
+    uint cd;
+    uint M;
+};
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= cd) return;
+
+    uint hh_vd = hh * vd;
+    uint hh_kd = hh * kd;
+    uint wb = conv_w_off + ch * 4u;
+    float w0 = w_f32[wb + 0u];
+    float w1 = w_f32[wb + 1u];
+    float w2 = w_f32[wb + 2u];
+    float w3 = w_f32[wb + 3u];
+
+    uint sb = state_off + ch * 3u;
+    float s0 = act[sb + 0u];
+    float s1 = act[sb + 1u];
+    float s2 = act[sb + 2u];
+
+    for (uint t = 0u; t < M; t++) {
+        float val;
+        if (ch < hh_vd) {
+            val = act[gv_off + t * hh_vd + ch];
+        } else if (ch < hh_vd + hh_kd) {
+            val = act[gk_off + t * hh_kd + (ch - hh_vd)];
+        } else {
+            val = act[gq_off + t * kd + (ch - hh_vd - hh_kd)];
+        }
+        float y = s0 * w0 + s1 * w1 + s2 * w2 + val * w3;
+        act[cvo_off + t * cd + ch] = silu(y);
+        s0 = s1;
+        s1 = s2;
+        s2 = val;
+    }
+
+    act[sb + 0u] = s0;
+    act[sb + 1u] = s1;
+    act[sb + 2u] = s2;
+}

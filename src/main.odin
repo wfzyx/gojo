@@ -250,6 +250,7 @@ main :: proc() {
 			case "muse-glimmer": models.cmd_muse_serve(&ctx, a)
 			case "qwen35":       models.cmd_qwen35_serve(&ctx, a)
 			case "lfm3":          models.cmd_lfm3_serve(&ctx, a)
+			case "dory2":         models.cmd_dory2_serve(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}
@@ -264,6 +265,7 @@ main :: proc() {
 			case "muse-glimmer": models.cmd_muse_kld(&ctx, a)
 			case "qwen35":       models.cmd_qwen35_kld(&ctx, a)
 			case "lfm3":          models.cmd_kld(&ctx, a)
+			case "dory2":         models.cmd_dory2_kld(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}
@@ -278,6 +280,7 @@ main :: proc() {
 			case "muse-glimmer": models.cmd_muse_gen(&ctx, a)
 			case "qwen35":       models.cmd_qwen35_gen(&ctx, a)
 			case "lfm3":          models.cmd_gen(&ctx, a)
+			case "dory2":         models.cmd_dory2_gen(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}

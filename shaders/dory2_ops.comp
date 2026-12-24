@@ -1,0 +1,116 @@
+#version 460
+// Elementwise and fused conditioning/state ops for Dory2 (Nemotron-Labs Dory2.0).
+// Selected via push constant `op`.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint  op;
+    uint  a_off;   // act[] f32 offset
+    uint  b_off;   // act[] f32 offset
+    uint  c_off;   // act[] f32 offset (or out)
+    uint  w0_off;  // w_f32[] offset
+    uint  w1_off;  // w_f32[] offset
+    uint  w2_off;  // w_f32[] offset
+    uint  w3_off;  // w_f32[] offset
+    uint  D;       // row width / total N for 1D ops
+    uint  M;       // batch tokens / aux
+    uint  kv_off0; // kv[] f16 K offset
+    uint  kv_off1; // kv[] f16 V offset
+    float eps;
+    uint  flag;    // e.g. input_mixing
+};
+
+shared float s_red[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (op == 0u) {
+        // cond_scale_shift: y[t*D + i] = x[t*D + i] * w0[i] + w1[i]
+        uint t = gl_WorkGroupID.y;
+        if (gid >= D) return;
+        uint idx = t * D + gid;
+        act[c_off + idx] = act[a_off + idx] * w_f32[w0_off + gid] + w_f32[w1_off + gid];
+    } else if (op == 1u) {
+        // relu2: y[i] = max(x[i], 0)^2
+        if (gid >= D) return;
+        float v = max(act[a_off + gid], 0.0);
+        act[c_off + gid] = v * v;
+    } else if (op == 2u) {
+        // mul_gate_add: x[t*D + i] += op_out[t*D + i] * w0[i]
+        uint t = gl_WorkGroupID.y;
+        if (gid >= D) return;
+        uint idx = t * D + gid;
+        act[c_off + idx] = act[a_off + idx] + act[b_off + idx] * w_f32[w0_off + gid];
+    } else if (op == 3u) {
+        // entry_mix: x[t*D + i] = x[t*D + i] * e_scale[i] + e_beta[i] + (flag ? input_h[t*D + i] * e_mix[i] : 0)
+        uint t = gl_WorkGroupID.y;
+        if (gid >= D) return;
+        uint idx = t * D + gid;
+        float v = act[a_off + idx] * w_f32[w0_off + gid] + w_f32[w1_off + gid];
+        if (flag != 0u) v += act[b_off + idx] * w_f32[w2_off + gid];
+        act[c_off + idx] = v;
+    } else if (op == 4u) {
+        // state_update:
+        //   a = tmp (state_update matmul), b = x (recurrent out), c = state (in/out)
+        //   w0 = state_alpha (already softplus'd), w1 = e_gate[k]
+        uint t = gl_WorkGroupID.y;
+        if (gid >= D) return;
+        uint idx = t * D + gid;
+        float beta = sigmoid_f(act[a_off + idx]) * w_f32[w0_off + gid];
+        float s = act[c_off + idx];
+        float ns = s + beta * (act[b_off + idx] - s);
+        act[c_off + idx] = s + (ns - s) * w_f32[w1_off + gid];
+    } else if (op == 5u) {
+        // pack_kv: copy ak (a_off) and av (b_off) [M][D] -> kv f16 cache at (p_pos + t) * D
+        uint t = gl_WorkGroupID.y;
+        if (gid >= D) return;
+        uint dst = (p_pos + t) * D + gid;
+        uint src = t * D + gid;
+        kv[kv_off0 + dst] = float16_t(act[a_off + src]);
+        kv[kv_off1 + dst] = float16_t(act[b_off + src]);
+    } else if (op == 6u) {
+        // gdp_silu_gnorm: dispatch (hk, M, 1), local_size_x = 256
+        //   a = gout [M][vd], b = gz [M][vd], w0 = ssm_norm [vd], D = grp (vd / hk), M = vd
+        uint gi = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        uint base = t * M + gi * D;
+        uint n_sg = 256u / gl_SubgroupSize;
+        float ss = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            float v = act[a_off + base + i] * silu(act[b_off + base + i]);
+            act[a_off + base + i] = v;
+            ss += v * v;
+        }
+        ss = subgroupAdd(ss);
+        if (n_sg > 1u) {
+            if (subgroupElect()) s_red[gl_SubgroupID] = ss;
+            barrier();
+            ss = 0.0;
+            for (uint g = 0u; g < n_sg; g++) ss += s_red[g];
+            barrier();
+        }
+        float inv = inversesqrt(ss / float(D) + eps);
+        uint wbase = w0_off + gi * D;
+        for (uint i = tid; i < D; i += 256u) {
+            act[a_off + base + i] *= inv * w_f32[wbase + i];
+        }
+    } else if (op == 7u) {
+        // mul_vec: c[t*D + i] = a[t*D + i] * w0[i]
+        uint t = gl_WorkGroupID.y;
+        if (gid >= D) return;
+        uint idx = t * D + gid;
+        act[c_off + idx] = act[a_off + idx] * w_f32[w0_off + gid];
+    } else if (op == 8u) {
+        // copy_f32: c[i] = a[i]
+        if (gid >= D) return;
+        act[c_off + gid] = act[a_off + gid];
+    } else if (op == 9u) {
+        // add_f32: c[i] = a[i] + b[i]
+        if (gid >= D) return;
+        act[c_off + gid] = act[a_off + gid] + act[b_off + gid];
+    }
+}

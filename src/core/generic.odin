@@ -186,6 +186,7 @@ GenModel :: struct {
 	mat_hook_data: rawptr,
 	acts_bda:      bool, // create `acts` with a device address (needed by mat_hook)
 	xq, xd, xs:   u32, // Q8_1 activation scratch (f32 units in acts) for the Q4_K int8 kernels
+	dory:         ^Dory2, // non-nil: arch dory2 CPU path (generic_dory2.odin); all GPU members above stay unused
 }
 
 @(private = "file")
@@ -540,6 +541,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	arch_v, has_arch := g.kv["general.architecture"]
 	if !has_arch {fmt.eprintln("generic: missing general.architecture"); return false}
 	m.arch = strings.clone(arch_v.(string))
+	if m.arch == "dory2" do return dory2_load(m, n_ctx, ubatch, threads)
 	ak :: proc(arch, k: string) -> string {return fmt.tprintf("%s.%s", arch, k)}
 
 	m.n_embd = u32(gguf_u(g, ak(m.arch, "embedding_length")))
@@ -765,6 +767,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 }
 
 generic_reset :: proc(m: ^GenModel) {
+	if m.dory != nil {dory2_reset(m); return}
 	m.pos = 0
 	cb := m.work_cb
 	cmd_begin(m.ctx, cb, true)
@@ -1112,6 +1115,7 @@ gen_cpu_layer :: proc(m: ^GenModel, il: int, M: int) {
 // `spans` (optional) replace the token-embedding rows of positions [span.pos, span.pos + n_toks) with
 // precomputed continuous embeddings (multimodal); `tok_base` is the prompt index of toks[0].
 generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM_Embed_Span = nil, tok_base: int = 0) -> []f32 {
+	if m.dory != nil do return dory2_forward(m, toks, all_logits)
 	M := u32(len(toks))
 	assert(M >= 1 && M <= m.ubatch)
 	pw := ([^]u32)(m.params.mapped)
@@ -1382,6 +1386,7 @@ generic_save_state :: proc(m: ^GenModel, restore: bool) {
 }
 
 generic_destroy :: proc(m: ^GenModel) {
+	if m.dory != nil {dory2_destroy(m); return}
 	gemm_mt12_destroy(&m.gemm.mt12)
 	buffer_destroy(m.ctx, &m.weights)
 	buffer_destroy(m.ctx, &m.acts)
@@ -1494,7 +1499,7 @@ cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {
 	append(&gen_toks, tok)
 
 	n_draft_prop, n_draft_acc: int
-	max_draft := min(a.draft, int(m.ubatch) - 1)
+	max_draft := m.dory != nil ? 0 : min(a.draft, int(m.ubatch) - 1) // dory2: recurrent state has no rollback
 	draft_buf := make([]i32, max(max_draft, 1))
 	verify_buf := make([]i32, max(max_draft + 1, 1))
 	defer {delete(draft_buf); delete(verify_buf)}

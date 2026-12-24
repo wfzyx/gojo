@@ -1,0 +1,110 @@
+#version 460
+// Dory2 Householder Gated Delta Product (GDP) recurrence.
+// One workgroup per value head h in [0, hv). local_size_x = 32, sk = 64 (2 key cols per lane), sv = 32.
+// Keeps the entire [sv][sk] state tile for head h in registers across all M tokens.
+#include "common.glsl"
+
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform PC {
+    uint cvo_off;    // act[] f32 [M][cd], layout [v(hh*vd) | k(hh*kd) | q(kd)]
+    uint alpha_off;  // act[] f32 [M][hv]
+    uint beta_off;   // act[] f32 [M][hh*hv], index s*hv + h
+    uint state_off;  // act[] f32 [hv][sv][sk]
+    uint gout_off;   // act[] f32 [M][vd]
+    uint a_off;      // w_f32[] ssm_a [hv] (already negative)
+    uint dt_off;     // w_f32[] ssm_dt [hv]
+    uint hh;
+    uint hk;
+    uint hv;
+    uint M;
+};
+
+float softplus_f(float x) {
+    return x > 20.0 ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    const uint SK = 64u;
+    const uint SV = 32u;
+    const float INV_SQRT_SK = 0.125; // 1.0 / sqrt(64.0)
+
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    if (h >= hv) return;
+
+    uint rep = hv / hk;
+    uint kh = h / rep;
+    uint kd = hk * SK;
+    uint vd = hv * SV;
+    uint cd = hh * vd + (hh + 1u) * kd;
+    uint i0 = tid;
+    uint i1 = tid + 32u;
+
+    float ssm_a = w_f32[a_off + h];
+    float ssm_dt = w_f32[dt_off + h];
+
+    // Load [SV][SK] state for head h into registers.
+    uint sbase = state_off + h * SV * SK;
+    float s0[32];
+    float s1[32];
+    [[unroll]] for (uint j = 0u; j < SV; j++) {
+        uint row = sbase + j * SK;
+        s0[j] = act[row + i0];
+        s1[j] = act[row + i1];
+    }
+
+    for (uint t = 0u; t < M; t++) {
+        uint cv_base = cvo_off + t * cd;
+        // Decay once per token (substep 0 only; substeps 1..hh-1 have g=0).
+        float g = softplus_f(act[alpha_off + t * hv + h] + ssm_dt) * ssm_a;
+        float eg = exp(g);
+        [[unroll]] for (uint j = 0u; j < SV; j++) {
+            s0[j] *= eg;
+            s1[j] *= eg;
+        }
+
+        // Householder delta updates across hh substeps.
+        for (uint s = 0u; s < hh; s++) {
+            uint kbase = cv_base + hh * vd + s * kd + kh * SK;
+            float k0 = act[kbase + i0];
+            float k1 = act[kbase + i1];
+            float kss = subgroupAdd(k0 * k0 + k1 * k1);
+            float kinv = inversesqrt(kss + 1e-6);
+            k0 *= kinv;
+            k1 *= kinv;
+
+            float b = sigmoid_f(act[beta_off + t * hh * hv + s * hv + h]);
+            uint vbase = cv_base + s * vd + h * SV;
+
+            [[unroll]] for (uint j = 0u; j < SV; j++) {
+                float dot = subgroupAdd(s0[j] * k0 + s1[j] * k1);
+                float dj = (act[vbase + j] - dot) * b;
+                s0[j] += dj * k0;
+                s1[j] += dj * k1;
+            }
+        }
+
+        // Read output with L2-normalized q.
+        uint qbase = cv_base + hh * (vd + kd) + kh * SK;
+        float q0 = act[qbase + i0];
+        float q1 = act[qbase + i1];
+        float qss = subgroupAdd(q0 * q0 + q1 * q1);
+        float qinv = inversesqrt(qss + 1e-6);
+        q0 *= qinv;
+        q1 *= qinv;
+
+        uint obase = gout_off + t * vd + h * SV;
+        [[unroll]] for (uint j = 0u; j < SV; j++) {
+            float dot = subgroupAdd(s0[j] * q0 + s1[j] * q1);
+            if (tid == 0u) act[obase + j] = dot * INV_SQRT_SK;
+        }
+    }
+
+    // Store [SV][SK] state back to VRAM.
+    [[unroll]] for (uint j = 0u; j < SV; j++) {
+        uint row = sbase + j * SK;
+        act[row + i0] = s0[j];
+        act[row + i1] = s1[j];
+    }
+}
