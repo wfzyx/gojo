@@ -1,0 +1,233 @@
+#version 460
+// RDNA 3 Wave32 INT8 WMMA (V_WMMA_I32_16X16X16_IU8) prefill tile: BM=64 x BN=64, BK=128.
+// Reads raw-GGUF Q4_K weights ONCE per 64 tokens (2x lower weight bandwidth vs BN=32, 4x vs BN=16).
+// Keeps LDS at 16.5 KiB (3 WGs/CU = 12 Wave32s/CU) by streaming two 32-token X halves against the
+// same sW/sDM tile in shared memory.
+//
+// Dispatch: ((N + 63) / 64, (M + 63) / 64, 1), local_size_x = 128, requiredSubgroupSize = 32.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : enable
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WRef4 { uvec4 v[]; };
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint w_lo;
+    uint w_hi;
+    uint N;
+    uint K;
+    uint M;
+    uint x_off;
+    uint y_off;
+    uint x_stride;
+    uint y_stride;
+    uint mode;
+    uint aux;
+    uint xs_off;
+};
+
+// Shared memory: sW = 9,216 B, sX = 4,608 B, sDM = 2,048 B, sXB = 1,024 B -> 16,896 B (16.5 KiB).
+shared uvec4 sW[64 * 9];
+shared uvec4 sX[32 * 9];
+shared vec2  sDM[64 * 4];
+shared vec2  sXB[32 * 4];
+
+#define CM_A coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ACC_BIAS_BITS 0x4B400000
+#define ACC_BIAS_F    12582912.0
+
+void load_x_half(uint xt, uint xk, uint tok_base, uint sb, uint k_half_u4, uint k_half_blk, uint M_lim, uint x_off_b, uint xq_stride, uint xd_stride, uint aux_b, uint xs_b) {
+    uint gt0 = tok_base + xt;
+    uint gt1 = tok_base + 16u + xt;
+    if (gt0 < M_lim) {
+        uint xq_u4 = (x_off_b + gt0 * xq_stride + (sb << 6u) + k_half_u4 + (xk << 2u)) >> 2u;
+        sX[xt * 9u + xk] = floatBitsToUint(act4[xq_u4]);
+        if ((xk & 1u) == 0u) {
+            uint sb4 = xk >> 1u;
+            uint blk = gt0 * xd_stride + (sb << 3u) + k_half_blk + sb4;
+            sXB[xt * 4u + sb4] = vec2(act[aux_b + blk], act[xs_b + blk]);
+        }
+    } else {
+        sX[xt * 9u + xk] = uvec4(0u);
+        if ((xk & 1u) == 0u) sXB[xt * 4u + (xk >> 1u)] = vec2(0.0);
+    }
+    if (gt1 < M_lim) {
+        uint xq_u4 = (x_off_b + gt1 * xq_stride + (sb << 6u) + k_half_u4 + (xk << 2u)) >> 2u;
+        sX[(16u + xt) * 9u + xk] = floatBitsToUint(act4[xq_u4]);
+        if ((xk & 1u) == 0u) {
+            uint sb4 = xk >> 1u;
+            uint blk = gt1 * xd_stride + (sb << 3u) + k_half_blk + sb4;
+            sXB[(16u + xt) * 4u + sb4] = vec2(act[aux_b + blk], act[xs_b + blk]);
+        }
+    } else {
+        sX[(16u + xt) * 9u + xk] = uvec4(0u);
+        if ((xk & 1u) == 0u) sXB[(16u + xt) * 4u + (xk >> 1u)] = vec2(0.0);
+    }
+}
+
+void wmma_half(uint r_tile, uint col, uint row_half, inout float fa[8], inout float fb[8]) {
+    [[unroll]] for (uint ks = 0u; ks < 4u; ks++) {
+        CM_A a0, a1;
+        coopMatLoad(a0, sW, r_tile * 9u + ks * 2u,      9u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, sW, r_tile * 9u + ks * 2u + 1u, 9u, gl_CooperativeMatrixLayoutRowMajor);
+
+        CM_B b0, b1;
+        coopMatLoad(b0, sX, ks * 2u,      9u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, sX, ks * 2u + 1u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+        CM_C iacc0 = CM_C(ACC_BIAS_BITS);
+        iacc0 = coopMatMulAdd(a0, b0, iacc0);
+        iacc0 = coopMatMulAdd(a1, b1, iacc0);
+
+        coopMatLoad(b0, sX, 16u * 9u + ks * 2u,      9u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, sX, 16u * 9u + ks * 2u + 1u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+        CM_C iacc1 = CM_C(ACC_BIAS_BITS);
+        iacc1 = coopMatMulAdd(a0, b0, iacc1);
+        iacc1 = coopMatMulAdd(a1, b1, iacc1);
+
+        vec2 xb0 = sXB[col * 4u + ks];
+        vec2 xb1 = sXB[(16u + col) * 4u + ks];
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            vec2 dm = sDM[(r_tile + row_half + 2u * e) * 4u + ks];
+            float v0 = fma(intBitsToFloat(iacc0[e]), dm.x, -ACC_BIAS_F * dm.x);
+            float v1 = fma(intBitsToFloat(iacc1[e]), dm.x, -ACC_BIAS_F * dm.x);
+            fa[e] = fma(v0, xb0.x, fma(dm.y, xb0.y, fa[e]));
+            fb[e] = fma(v1, xb1.x, fma(dm.y, xb1.y, fb[e]));
+        }
+    }
+}
+
+void main() {
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint sg_id = tid >> 5u;
+    const uint lane  = tid & 31u;
+
+    const uint row0 = gl_WorkGroupID.x * 64u;
+    const uint tok0 = gl_WorkGroupID.y * 64u;
+    const uint ys   = (y_stride != 0u) ? y_stride : N;
+
+    WRef4 w = WRef4((uint64_t(w_hi) << 32ul) | uint64_t(w_lo));
+    const uint n_sb = K >> 8u;
+    const uint xq_stride = K >> 2u;
+    const uint xd_stride = K >> 5u;
+
+    const uint wr   = tid >> 1u;
+    const uint wk   = tid & 1u;
+    const uint gn   = row0 + wr;
+    const bool r_ok = gn < N;
+    const uint r_v4 = min(gn, N - 1u) * n_sb * 9u;
+    const uint wdst = wr * 9u + wk;
+
+    const uint xt   = tid >> 3u;
+    const uint xk   = tid & 7u;
+
+    const uint r_tile   = sg_id * 16u;
+    const uint col      = lane & 15u;
+    const uint row_half = lane >> 4u;
+
+    float facc0[8], facc1[8], facc2[8], facc3[8];
+    [[unroll]] for (uint e = 0u; e < 8u; e++) {
+        facc0[e] = 0.0; facc1[e] = 0.0; facc2[e] = 0.0; facc3[e] = 0.0;
+    }
+
+    uvec4 hdr = w.v[r_v4];
+    uvec4 q0  = w.v[r_v4 + 1u + wk];
+    uvec4 q1  = w.v[r_v4 + 3u + wk];
+
+    for (uint sb = 0u; sb < n_sb; sb++) {
+        const uint vbase = r_v4 + sb * 9u;
+        vec2 dd = unpackHalf2x16(hdr.x);
+        float d    = r_ok ? dd.x : 0.0;
+        float dmin = r_ok ? dd.y : 0.0;
+        uint s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+        const uint sh0 = (wk * 2u) * 8u;
+        const uint sh1 = sh0 + 8u;
+
+        // ---- Half 0 (elements 0..127) across 64 tokens (two 32-token X passes sharing sW) ----
+        {
+            uint sc_lo = (s0 >> sh0) & 63u;
+            uint mn_lo = (s1 >> sh0) & 63u;
+            uint sc_hi = (s0 >> sh1) & 63u;
+            uint mn_hi = (s1 >> sh1) & 63u;
+            sDM[wr * 4u + wk * 2u + 0u] = vec2(d * float(sc_lo), -dmin * float(mn_lo));
+            sDM[wr * 4u + wk * 2u + 1u] = vec2(d * float(sc_hi), -dmin * float(mn_hi));
+            sW[wdst + 0u] = q0 & uvec4(0x0F0F0F0Fu);
+            sW[wdst + 2u] = (q0 >> 4u) & uvec4(0x0F0F0F0Fu);
+            sW[wdst + 4u] = q1 & uvec4(0x0F0F0F0Fu);
+            sW[wdst + 6u] = (q1 >> 4u) & uvec4(0x0F0F0F0Fu);
+
+            load_x_half(xt, xk, tok0, sb, 0u, 0u, M, x_off, xq_stride, xd_stride, aux, xs_off);
+            barrier();
+
+            q0 = w.v[vbase + 5u + wk];
+            q1 = w.v[vbase + 7u + wk];
+
+            wmma_half(r_tile, col, row_half, facc0, facc1);
+            barrier();
+
+            load_x_half(xt, xk, tok0 + 32u, sb, 0u, 0u, M, x_off, xq_stride, xd_stride, aux, xs_off);
+            barrier();
+
+            wmma_half(r_tile, col, row_half, facc2, facc3);
+            barrier();
+        }
+
+        // ---- Half 1 (elements 128..255) across 64 tokens ----
+        {
+            uint sc_lo = ((s2 >> sh0) & 15u) | (((s0 >> (sh0 + 6u)) & 3u) << 4u);
+            uint mn_lo = ((s2 >> (sh0 + 4u)) & 15u) | (((s1 >> (sh0 + 6u)) & 3u) << 4u);
+            uint sc_hi = ((s2 >> sh1) & 15u) | (((s0 >> (sh1 + 6u)) & 3u) << 4u);
+            uint mn_hi = ((s2 >> (sh1 + 4u)) & 15u) | (((s1 >> (sh1 + 6u)) & 3u) << 4u);
+            sDM[wr * 4u + wk * 2u + 0u] = vec2(d * float(sc_lo), -dmin * float(mn_lo));
+            sDM[wr * 4u + wk * 2u + 1u] = vec2(d * float(sc_hi), -dmin * float(mn_hi));
+            sW[wdst + 0u] = q0 & uvec4(0x0F0F0F0Fu);
+            sW[wdst + 2u] = (q0 >> 4u) & uvec4(0x0F0F0F0Fu);
+            sW[wdst + 4u] = q1 & uvec4(0x0F0F0F0Fu);
+            sW[wdst + 6u] = (q1 >> 4u) & uvec4(0x0F0F0F0Fu);
+
+            load_x_half(xt, xk, tok0, sb, 32u, 4u, M, x_off, xq_stride, xd_stride, aux, xs_off);
+            barrier();
+
+            if (sb + 1u < n_sb) {
+                const uint nv = vbase + 9u;
+                hdr = w.v[nv];
+                q0  = w.v[nv + 1u + wk];
+                q1  = w.v[nv + 3u + wk];
+            }
+
+            wmma_half(r_tile, col, row_half, facc0, facc1);
+            barrier();
+
+            load_x_half(xt, xk, tok0 + 32u, sb, 32u, 4u, M, x_off, xq_stride, xd_stride, aux, xs_off);
+            barrier();
+
+            wmma_half(r_tile, col, row_half, facc2, facc3);
+            barrier();
+        }
+    }
+
+    uint gr_base = row0 + r_tile + row_half;
+    if (tok0 + col < M) {
+        uint yb = y_off + (tok0 + col) * ys;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) if (gr_base + 2u * e < N) act[yb + gr_base + 2u * e] = facc0[e];
+    }
+    if (tok0 + 16u + col < M) {
+        uint yb = y_off + (tok0 + 16u + col) * ys;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) if (gr_base + 2u * e < N) act[yb + gr_base + 2u * e] = facc1[e];
+    }
+    if (tok0 + 32u + col < M) {
+        uint yb = y_off + (tok0 + 32u + col) * ys;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) if (gr_base + 2u * e < N) act[yb + gr_base + 2u * e] = facc2[e];
+    }
+    if (tok0 + 48u + col < M) {
+        uint yb = y_off + (tok0 + 48u + col) * ys;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) if (gr_base + 2u * e < N) act[yb + gr_base + 2u * e] = facc3[e];
+    }
+}

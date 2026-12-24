@@ -15,6 +15,7 @@ SPV_Q4K_CM_F16       :: #load("../../build/shaders/q4k_cm_f16.spv")
 SPV_Q4K_CM_F16_N32   :: #load("../../build/shaders/q4k_cm_f16_n32.spv")
 SPV_Q4K_I8_RDNA3     :: #load("../../build/shaders/q4k_i8_rdna3.spv")
 SPV_Q4K_I8_RDNA3_N32 :: #load("../../build/shaders/q4k_i8_rdna3_n32.spv")
+SPV_Q4K_I8_RDNA3_N64 :: #load("../../build/shaders/q4k_i8_rdna3_n64.spv")
 SPV_Q8_I8_RDNA3      :: #load("../../build/shaders/q8_i8_rdna3.spv")
 SPV_QUANT_CM_F16     :: #load("../../build/shaders/quant_cm_f16.spv")
 
@@ -45,7 +46,15 @@ Q4K_KERNELS :: [?]GemmKernelDesc{
 	},
 }
 
-// Registered prefill Q4_K GEMM kernels (M >= 17, BN=32; 2x lower weight bandwidth during prefill).
+// Registered prefill Q4_K GEMM kernels (M >= 33 BN=64, M >= 17 BN=32; lower weight bandwidth during prefill).
+Q4K_PREFILL64_KERNELS :: [?]GemmKernelDesc{
+	{
+		name = "q4k_i8_rdna3_n64", spv = SPV_Q4K_I8_RDNA3_N64,
+		min_m = 33, bm_rows = 64, bn_toks = 64, k_align = 256, req_sg = 32,
+		caps = {.CoopMat_I8, .SubgroupSizeControl, .AMD_RDNA3}, priority = 120, needs_q8 = true,
+	},
+}
+
 Q4K_PREFILL_KERNELS :: [?]GemmKernelDesc{
 	{
 		name = "q4k_i8_rdna3_n32", spv = SPV_Q4K_I8_RDNA3_N32,
@@ -74,9 +83,12 @@ GemmCtx :: struct {
 	p_q4k_batch:     Pipeline,
 	q4k_batch:       GemmKernelDesc,
 	has_q4k_batch:   bool,
-	p_q4k_prefill:   Pipeline,
-	q4k_prefill:     GemmKernelDesc,
-	has_q4k_prefill: bool,
+	p_q4k_prefill:     Pipeline,
+	q4k_prefill:       GemmKernelDesc,
+	has_q4k_prefill:   bool,
+	p_q4k_prefill64:   Pipeline,
+	q4k_prefill64:     GemmKernelDesc,
+	has_q4k_prefill64: bool,
 
 	p_q8_dp4a:       [17]Pipeline, // BM = 1, 2, 4, 8 (universal fallback + mode 4 Q8_1 quantizer)
 	p_q8_batch:      Pipeline,
@@ -147,6 +159,12 @@ gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, 
 			g.p_q4k_prefill = pipeline_create(ctx, k.name, k.spv, req_subgroup = k.req_sg)
 			g.has_q4k_prefill = true
 		}
+		q4k_pf64_tbl := Q4K_PREFILL64_KERNELS
+		if k, ok := gemm_select(ctx, q4k_pf64_tbl[:], "q4k_dp4a", exact); ok {
+			g.q4k_prefill64 = k
+			g.p_q4k_prefill64 = pipeline_create(ctx, k.name, k.spv, req_subgroup = k.req_sg)
+			g.has_q4k_prefill64 = true
+		}
 	}
 	if want_q8 {
 		for bm in ([4]u32{1, 2, 4, 8}) {
@@ -203,6 +221,9 @@ gemm_q8_name :: proc(g: ^GemmCtx) -> string {
 
 @(private = "file")
 gemm_q4k_pick :: proc(g: ^GemmCtx, K, M: u32) -> (k: GemmKernelDesc, p: Pipeline, ok: bool) {
+	if g.has_q4k_prefill64 && M >= g.q4k_prefill64.min_m && (K % g.q4k_prefill64.k_align) == 0 {
+		return g.q4k_prefill64, g.p_q4k_prefill64, true
+	}
 	if g.has_q4k_prefill && M >= g.q4k_prefill.min_m && (K % g.q4k_prefill.k_align) == 0 {
 		return g.q4k_prefill, g.p_q4k_prefill, true
 	}

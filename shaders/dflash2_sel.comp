@@ -1,0 +1,230 @@
+#version 460
+// GPU-side DFlash 2 selector walk: eliminates the 12.1 MB draft logit readback + CPU top-K scan.
+//   op == 0 (Stage A): partial top-K per (slice, pos). Dispatch (n_slices, M_lm, 1), local_size_x = 256.
+//   op == 1 (Stage B): merge slices + sequential rank-R Q8_0 selector walk. Dispatch (1, 1, 1), local_size_x = 256.
+// Writes to io_f[]: [0] = floatBits(n_out), [1..n_out] = floatBits(draft_tok_id).
+#extension GL_EXT_buffer_reference : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Ref { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8Ref  { int8_t   v[]; };
+
+layout(push_constant) uniform PC {
+    uint  op;
+    uint  logits_off;  // act[] f32 [M_lm, V]
+    uint  gate_off;    // act[] f32 [B, R]
+    uint  cand_off;    // act[] u32/f32 [M_lm, n_slices, K, 2]
+    uint  V;           // vocab size
+    uint  B;           // block_size (M_lm = B - 1)
+    uint  R;           // selector_rank (multiple of 32)
+    uint  K;           // selector_top_k (<= 32)
+    uint  prev_lo;     // 64-bit BDA of raw Q8_0 selector_predecessor.weight
+    uint  prev_hi;
+    uint  next_lo;     // 64-bit BDA of raw Q8_0 selector_successor.weight
+    uint  next_hi;
+    uint  anchor_tok;  // starting predecessor token
+    float logit_scale;
+    float final_softcap;
+    float p_min;
+    uint  n_slices;    // e.g. 64 (n_slices * K <= 2048)
+};
+
+shared float s_red_v[8];
+shared uint  s_red_i[8];
+shared uint  s_picked_id[32];
+shared uint  s_cid[2048];
+shared float s_cval[2048];
+shared uint  s_top_id[32];
+shared float s_top_val[32];
+shared float s_cond[1024]; // supports selector_rank up to 1024
+shared float s_score[32];
+
+void wg_argmax(float val, uint id, out float out_v, out uint out_i) {
+    uint tid = gl_LocalInvocationID.x;
+    uint n_sg = 256u / gl_SubgroupSize;
+    float sg_max = subgroupMax(val);
+    bool is_cand = (val == sg_max);
+    uint sg_id = subgroupMin(is_cand ? id : 0xFFFFFFFFu);
+    if (subgroupElect()) {
+        s_red_v[gl_SubgroupID] = sg_max;
+        s_red_i[gl_SubgroupID] = sg_id;
+    }
+    barrier();
+    if (tid == 0u) {
+        float bv = s_red_v[0];
+        uint bi = s_red_i[0];
+        for (uint g = 1u; g < n_sg; g++) {
+            float gv = s_red_v[g];
+            uint gi = s_red_i[g];
+            if (gv > bv || (gv == bv && gi < bi)) {
+                bv = gv;
+                bi = gi;
+            }
+        }
+        s_red_v[0] = bv;
+        s_red_i[0] = bi;
+    }
+    barrier();
+    out_v = s_red_v[0];
+    out_i = s_red_i[0];
+}
+
+float q8_0_elem(uint64_t base, uint row, uint col, uint row_bytes) {
+    uint blk = col >> 5u;
+    uint lane = col & 31u;
+    uint64_t baddr = base + uint64_t(row) * uint64_t(row_bytes) + uint64_t(blk) * 34ul;
+    uint16_t d_bits = U16Ref(baddr).v[0];
+    float d = unpackHalf2x16(uint(d_bits)).x;
+    int q = int(I8Ref(baddr + 2ul + uint64_t(lane)).v[0]);
+    return d * float(q);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (op == 0u) {
+        uint slice_id = gl_WorkGroupID.x;
+        uint pos_m1 = gl_WorkGroupID.y;
+        uint chunk = (V + n_slices - 1u) / n_slices;
+        uint v_start = slice_id * chunk;
+        uint v_end = min(v_start + chunk, V);
+        uint lbase = logits_off + pos_m1 * V;
+        uint obase = cand_off + (pos_m1 * n_slices + slice_id) * K * 2u;
+
+        for (uint r = 0u; r < K; r++) {
+            float best_v = -1e30;
+            uint best_i = 0u;
+            for (uint v = v_start + tid; v < v_end; v += 256u) {
+                bool skip = false;
+                for (uint p = 0u; p < r; p++) {
+                    if (s_picked_id[p] == v) { skip = true; break; }
+                }
+                if (skip) continue;
+                float val = act[lbase + v];
+                if (val > best_v || (val == best_v && v < best_i)) {
+                    best_v = val;
+                    best_i = v;
+                }
+            }
+            float wv;
+            uint wi;
+            wg_argmax(best_v, best_i, wv, wi);
+            if (tid == 0u) {
+                s_picked_id[r] = wi;
+                act_u[obase + r * 2u + 0u] = wi;
+                act[obase + r * 2u + 1u] = wv;
+            }
+            barrier();
+        }
+        return;
+    }
+
+    // op == 1u: sequential selector walk across pos = 1..B-1
+    uint64_t prev_base = (uint64_t(prev_hi) << 32ul) | uint64_t(prev_lo);
+    uint64_t next_base = (uint64_t(next_hi) << 32ul) | uint64_t(next_lo);
+    uint row_bytes = (R >> 5u) * 34u;
+    uint n_cand = n_slices * K;
+    uint prev_tok = anchor_tok;
+    uint n_out = 0u;
+    uint n_sg = 256u / gl_SubgroupSize;
+
+    for (uint pos = 1u; pos < B; pos++) {
+        uint cbase = cand_off + (pos - 1u) * n_cand * 2u;
+        for (uint i = tid; i < n_cand; i += 256u) {
+            s_cid[i] = act_u[cbase + i * 2u + 0u];
+            s_cval[i] = act[cbase + i * 2u + 1u];
+        }
+        barrier();
+
+        // Extract global top-K from merged slice candidates
+        for (uint r = 0u; r < K; r++) {
+            float best_v = -1e30;
+            uint best_slot = 0u;
+            for (uint i = tid; i < n_cand; i += 256u) {
+                float val = s_cval[i];
+                if (val > best_v || (val == best_v && i < best_slot)) {
+                    best_v = val;
+                    best_slot = i;
+                }
+            }
+            float wv;
+            uint wslot;
+            wg_argmax(best_v, best_slot, wv, wslot);
+            if (tid == 0u) {
+                float tv = wv;
+                if (logit_scale != 1.0) tv *= logit_scale;
+                if (final_softcap > 0.0) tv = final_softcap * tanh(tv / final_softcap);
+                s_top_id[r] = s_cid[wslot];
+                s_top_val[r] = tv;
+                s_cval[wslot] = -1e30;
+            }
+            barrier();
+        }
+
+        // cond[j] = prev[prev_tok, j] * gate[pos, j]
+        uint gbase = gate_off + pos * R;
+        for (uint j = tid; j < R; j += 256u) {
+            s_cond[j] = q8_0_elem(prev_base, prev_tok, j, row_bytes) * act[gbase + j];
+        }
+        barrier();
+
+        // Score all K candidates
+        for (uint k = 0u; k < K; k++) {
+            uint cid = s_top_id[k];
+            float dot = 0.0;
+            for (uint j = tid; j < R; j += 256u) {
+                dot += q8_0_elem(next_base, cid, j, row_bytes) * s_cond[j];
+            }
+            dot = subgroupAdd(dot);
+            if (n_sg > 1u) {
+                if (subgroupElect()) s_red_v[gl_SubgroupID] = dot;
+                barrier();
+                if (tid == 0u) {
+                    float tot = 0.0;
+                    for (uint g = 0u; g < n_sg; g++) tot += s_red_v[g];
+                    s_score[k] = s_top_val[k] + tot;
+                }
+                barrier();
+            } else {
+                if (tid == 0u) s_score[k] = s_top_val[k] + dot;
+                barrier();
+            }
+        }
+
+        // Argmax + optional p_min confidence truncation (thread 0)
+        if (tid == 0u) {
+            uint best_k = 0u;
+            float best_s = s_score[0];
+            for (uint k = 1u; k < K; k++) {
+                if (s_score[k] > best_s) {
+                    best_s = s_score[k];
+                    best_k = k;
+                }
+            }
+            bool stop = false;
+            if (p_min > 0.0) {
+                float se = 0.0;
+                for (uint k = 0u; k < K; k++) se += exp(s_score[k] - best_s);
+                if (1.0 / se < p_min) stop = true;
+            }
+            if (stop) {
+                s_red_i[0] = 0xFFFFFFFFu;
+            } else {
+                uint win = s_top_id[best_k];
+                s_red_i[0] = win;
+                io_f[1u + n_out] = uintBitsToFloat(win);
+                n_out += 1u;
+            }
+        }
+        barrier();
+        uint res = s_red_i[0];
+        if (res == 0xFFFFFFFFu) break;
+        prev_tok = res;
+    }
+
+    if (tid == 0u) {
+        io_f[0] = uintBitsToFloat(n_out);
+    }
+}

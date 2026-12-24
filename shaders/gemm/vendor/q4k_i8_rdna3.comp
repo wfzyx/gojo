@@ -1,11 +1,12 @@
 #version 460
 // Ultra-fast RDNA 3 Wave32 INT8 WMMA (V_WMMA_I32_16X16X16_IU8) raw-GGUF Q4_K x Q8_1 GEMM via 64-bit BDA.
-// Zero FP16 weight dequantization, zero sOut LDS, zero K-split reduction, 13.75 KiB LDS (4 WGs/CU = 16 Wave32s/CU).
+// Double-buffered ping-pong LDS (27.5 KiB -> 2 WGs/CU = 8 Wave32s/CU on RDNA 3):
+//   - Cuts barrier() count in half (1 barrier per half-superblock instead of 2).
+//   - Overlaps GDDR6 load + unpack of half-superblock (s+1) into s*[nxt] with INT8 WMMA compute on s*[cur].
 //
 // Tile: BM=64 output rows x BN=16 tokens, BK=128 (half Q4_K superblock = 4 sub-blocks of 32 = 8 K=16 INT8 WMMAs).
 //   - 128 threads = 4 Wave32s (requiredSubgroupSize = 32); each Wave32 owns 1 vertical 16x16 tile (rows sg_id*16..+15).
 //   - 64 rows x 2 threads/row: coalesced 32B bursts per load (q0 = vbase+1+wk, q1 = vbase+3+wk -> 64B/row = 1 cache line).
-//   - Register software-prefetching overlaps GDDR6 loads with INT8 WMMA compute.
 //
 // Dispatch: ((N + 63) / 64, (M + 15) / 16, 1), local_size_x = 128, requiredSubgroupSize = 32.
 #extension GL_EXT_shader_explicit_arithmetic_types : require
@@ -35,18 +36,84 @@ layout(push_constant) uniform PC {
     uint xs_off;   // f32 offset of Q8_1 sums   xs[M, K/32] in act[]
 };
 
-// Shared memory: 1 uvec4 = 16 int8_t. Stride 9 uvec4s = 144 B (padded by 16 B -> no bank conflicts).
-// Sizes: sW = 9,216 B, sX = 2,304 B, sDM = 2,048 B, sXB = 512 B -> total = 14,080 B (13.75 KiB -> 4 WGs/CU).
-shared uvec4 sW[64 * 9];
-shared uvec4 sX[16 * 9];
-shared vec2  sDM[64 * 4]; // .x = d * sc, .y = -dmin * mn
-shared vec2  sXB[16 * 4]; // .x = xd,     .y = xs
+// Ping-pong shared memory: 2 * 14,080 B = 28,160 B (27.5 KiB -> 2 WGs/CU on RDNA 3).
+shared uvec4 sW[2][64 * 9];
+shared uvec4 sX[2][16 * 9];
+shared vec2  sDM[2][64 * 4]; // .x = d * sc, .y = -dmin * mn
+shared vec2  sXB[2][16 * 4]; // .x = xd,     .y = xs
 
 #define CM_A coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define CM_B coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define CM_C coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define ACC_BIAS_BITS 0x4B400000
 #define ACC_BIAS_F    12582912.0
+
+void stage_half(
+    uint buf, uint half_idx, uint sb,
+    float d, float dmin, uint s0, uint s1, uint s2,
+    uvec4 q0, uvec4 q1,
+    uint wr, uint wk, uint wdst,
+    uint xt, uint xk, uint gt, bool xt_ok,
+    uint x_off_b, uint xq_stride, uint xd_stride, uint aux_b, uint xs_b
+) {
+    const uint sh0 = (wk * 2u) * 8u;
+    const uint sh1 = sh0 + 8u;
+    uint sc_lo, mn_lo, sc_hi, mn_hi;
+    if (half_idx == 0u) {
+        sc_lo = (s0 >> sh0) & 63u;
+        mn_lo = (s1 >> sh0) & 63u;
+        sc_hi = (s0 >> sh1) & 63u;
+        mn_hi = (s1 >> sh1) & 63u;
+    } else {
+        sc_lo = ((s2 >> sh0) & 15u) | (((s0 >> (sh0 + 6u)) & 3u) << 4u);
+        mn_lo = ((s2 >> (sh0 + 4u)) & 15u) | (((s1 >> (sh0 + 6u)) & 3u) << 4u);
+        sc_hi = ((s2 >> sh1) & 15u) | (((s0 >> (sh1 + 6u)) & 3u) << 4u);
+        mn_hi = ((s2 >> (sh1 + 4u)) & 15u) | (((s1 >> (sh1 + 6u)) & 3u) << 4u);
+    }
+
+    sDM[buf][wr * 4u + wk * 2u + 0u] = vec2(d * float(sc_lo), -dmin * float(mn_lo));
+    sDM[buf][wr * 4u + wk * 2u + 1u] = vec2(d * float(sc_hi), -dmin * float(mn_hi));
+
+    sW[buf][wdst + 0u] = q0 & uvec4(0x0F0F0F0Fu);
+    sW[buf][wdst + 2u] = (q0 >> 4u) & uvec4(0x0F0F0F0Fu);
+    sW[buf][wdst + 4u] = q1 & uvec4(0x0F0F0F0Fu);
+    sW[buf][wdst + 6u] = (q1 >> 4u) & uvec4(0x0F0F0F0Fu);
+
+    if (xt_ok) {
+        uint kh_u4  = (half_idx == 0u) ? 0u : 32u;
+        uint kh_blk = (half_idx == 0u) ? 0u : 4u;
+        uint xq_u4 = (x_off_b + gt * xq_stride + (sb << 6u) + kh_u4 + (xk << 2u)) >> 2u;
+        sX[buf][xt * 9u + xk] = floatBitsToUint(act4[xq_u4]);
+        if ((xk & 1u) == 0u) {
+            uint sb4 = xk >> 1u;
+            uint blk = gt * xd_stride + (sb << 3u) + kh_blk + sb4;
+            sXB[buf][xt * 4u + sb4] = vec2(act[aux_b + blk], act[xs_b + blk]);
+        }
+    } else {
+        sX[buf][xt * 9u + xk] = uvec4(0u);
+        if ((xk & 1u) == 0u) sXB[buf][xt * 4u + (xk >> 1u)] = vec2(0.0);
+    }
+}
+
+void compute_half(uint buf, uint r_tile, uint col, uint row_half, inout float facc[8]) {
+    [[unroll]] for (uint ks = 0u; ks < 4u; ks++) {
+        CM_A a0, a1;
+        CM_B b0, b1;
+        coopMatLoad(a0, sW[buf], r_tile * 9u + ks * 2u,      9u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, sW[buf], r_tile * 9u + ks * 2u + 1u, 9u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, sX[buf], ks * 2u,                    9u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, sX[buf], ks * 2u + 1u,               9u, gl_CooperativeMatrixLayoutColumnMajor);
+        CM_C iacc = CM_C(ACC_BIAS_BITS);
+        iacc = coopMatMulAdd(a0, b0, iacc);
+        iacc = coopMatMulAdd(a1, b1, iacc);
+        vec2 xb = sXB[buf][col * 4u + ks];
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            vec2 dm = sDM[buf][(r_tile + row_half + 2u * e) * 4u + ks];
+            float v = fma(intBitsToFloat(iacc[e]), dm.x, -ACC_BIAS_F * dm.x);
+            facc[e] = fma(v, xb.x, fma(dm.y, xb.y, facc[e]));
+        }
+    }
+}
 
 void main() {
     const uint tid   = gl_LocalInvocationID.x;
@@ -62,156 +129,66 @@ void main() {
     const uint xq_stride = K >> 2u;
     const uint xd_stride = K >> 5u;
 
-    // 64 rows x 2 threads/row:
-    //   q0 = vbase + 1 + wk -> threads (0,1) read 32 contiguous bytes (pair 0: qs[0..31])!
-    //   q1 = vbase + 3 + wk -> threads (0,1) read 32 contiguous bytes (pair 1: qs[32..63])!
     const uint wr   = tid >> 1u; // 0..63 row
-    const uint wk   = tid & 1u;  // 0 or 1 (which 16B half of each 32B pair)
+    const uint wk   = tid & 1u;  // 0 or 1
     const uint gn   = row0 + wr;
     const bool r_ok = gn < N;
     const uint r_v4 = min(gn, N - 1u) * n_sb * 9u;
     const uint wdst = wr * 9u + wk;
 
-    // X load: 16 toks x 8 uvec4s (128 int8s) = 128 uvec4s -> 1 uvec4 (128-bit) per thread!
     const uint xt    = tid >> 3u; // 0..15 token
     const uint xk    = tid & 7u;  // 0..7 uvec4
     const uint gt    = tok0 + xt;
     const bool xt_ok = gt < M;
 
-    // Each Wave32 owns 16 output rows (r_tile .. r_tile+15) and all 16 tokens
     const uint r_tile   = sg_id * 16u;
     const uint col      = lane & 15u;
-    const uint row_half = lane >> 4u; // 0 or 1
+    const uint row_half = lane >> 4u;
 
     float facc[8];
     [[unroll]] for (uint e = 0u; e < 8u; e++) facc[e] = 0.0;
 
-    // Software-prefetch sb=0 header + Half 0 qs (coalesced 32B pairs!)
+    // Prologue: stage half 0 of superblock 0 into buffer 0
     uvec4 hdr = w.v[r_v4];
     uvec4 q0  = w.v[r_v4 + 1u + wk];
     uvec4 q1  = w.v[r_v4 + 3u + wk];
+    vec2 dd   = unpackHalf2x16(hdr.x);
+    float d    = r_ok ? dd.x : 0.0;
+    float dmin = r_ok ? dd.y : 0.0;
+    uint s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
 
-    for (uint sb = 0u; sb < n_sb; sb++) {
-        const uint vbase = r_v4 + sb * 9u;
-        vec2 dd = unpackHalf2x16(hdr.x);
-        float d    = r_ok ? dd.x : 0.0;
-        float dmin = r_ok ? dd.y : 0.0;
-        uint s0 = hdr.y;
-        uint s1 = hdr.z;
-        uint s2 = hdr.w;
-        const uint sh0 = (wk * 2u) * 8u;
-        const uint sh1 = sh0 + 8u;
+    stage_half(0u, 0u, 0u, d, dmin, s0, s1, s2, q0, q1, wr, wk, wdst, xt, xk, gt, xt_ok, x_off, xq_stride, xd_stride, aux, xs_off);
+    barrier();
 
-        // ---- Half 0 (elements 0..127) ----
-        {
-            uint sc_lo = (s0 >> sh0) & 63u;
-            uint mn_lo = (s1 >> sh0) & 63u;
-            uint sc_hi = (s0 >> sh1) & 63u;
-            uint mn_hi = (s1 >> sh1) & 63u;
+    const uint n_halves = n_sb * 2u;
+    for (uint h = 0u; h < n_halves; h++) {
+        uint cur = h & 1u;
+        uint nxt = cur ^ 1u;
 
-            sDM[wr * 4u + wk * 2u + 0u] = vec2(d * float(sc_lo), -dmin * float(mn_lo));
-            sDM[wr * 4u + wk * 2u + 1u] = vec2(d * float(sc_hi), -dmin * float(mn_hi));
-
-            // q0 is pair 0 (sub-blocks 0,1 -> sW[0..3]), q1 is pair 1 (sub-blocks 2,3 -> sW[4..7])
-            sW[wdst + 0u] = q0 & uvec4(0x0F0F0F0Fu);
-            sW[wdst + 2u] = (q0 >> 4u) & uvec4(0x0F0F0F0Fu);
-            sW[wdst + 4u] = q1 & uvec4(0x0F0F0F0Fu);
-            sW[wdst + 6u] = (q1 >> 4u) & uvec4(0x0F0F0F0Fu);
-
-            if (xt_ok) {
-                uint xq_u4 = (x_off + gt * xq_stride + (sb << 6u) + (xk << 2u)) >> 2u;
-                sX[xt * 9u + xk] = floatBitsToUint(act4[xq_u4]);
-                if ((xk & 1u) == 0u) {
-                    uint sb4 = xk >> 1u;
-                    uint blk = gt * xd_stride + (sb << 3u) + sb4;
-                    sXB[xt * 4u + sb4] = vec2(act[aux + blk], act[xs_off + blk]);
-                }
+        // Overlap: prefetch & stage half (h+1) into s*[nxt] BEFORE waiting on s*[cur] WMMA
+        if (h + 1u < n_halves) {
+            uint nh = h + 1u;
+            uint nsb = nh >> 1u;
+            uint nhalf = nh & 1u;
+            uint nv = r_v4 + nsb * 9u;
+            if (nhalf == 1u) {
+                q0 = w.v[nv + 5u + wk];
+                q1 = w.v[nv + 7u + wk];
             } else {
-                sX[xt * 9u + xk] = uvec4(0u);
-                if ((xk & 1u) == 0u) sXB[xt * 4u + (xk >> 1u)] = vec2(0.0);
-            }
-            barrier();
-
-            // Prefetch Half 1 qs (coalesced 32B pairs!) while Half 0 INT8 WMMAs run
-            q0 = w.v[vbase + 5u + wk];
-            q1 = w.v[vbase + 7u + wk];
-
-            [[unroll]] for (uint ks = 0u; ks < 4u; ks++) {
-                CM_A a0, a1;
-                CM_B b0, b1;
-                coopMatLoad(a0, sW, r_tile * 9u + ks * 2u,      9u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(a1, sW, r_tile * 9u + ks * 2u + 1u, 9u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b0, sX, ks * 2u,                    9u, gl_CooperativeMatrixLayoutColumnMajor);
-                coopMatLoad(b1, sX, ks * 2u + 1u,               9u, gl_CooperativeMatrixLayoutColumnMajor);
-                CM_C iacc = CM_C(ACC_BIAS_BITS);
-                iacc = coopMatMulAdd(a0, b0, iacc);
-                iacc = coopMatMulAdd(a1, b1, iacc);
-                vec2 xb = sXB[col * 4u + ks];
-                [[unroll]] for (uint e = 0u; e < 8u; e++) {
-                    vec2 dm = sDM[(r_tile + row_half + 2u * e) * 4u + ks];
-                    float v = fma(intBitsToFloat(iacc[e]), dm.x, -ACC_BIAS_F * dm.x);
-                    facc[e] = fma(v, xb.x, fma(dm.y, xb.y, facc[e]));
-                }
-            }
-            barrier();
-        }
-
-        // ---- Half 1 (elements 128..255) ----
-        {
-            uint sc_lo = ((s2 >> sh0) & 15u) | (((s0 >> (sh0 + 6u)) & 3u) << 4u);
-            uint mn_lo = ((s2 >> (sh0 + 4u)) & 15u) | (((s1 >> (sh0 + 6u)) & 3u) << 4u);
-            uint sc_hi = ((s2 >> sh1) & 15u) | (((s0 >> (sh1 + 6u)) & 3u) << 4u);
-            uint mn_hi = ((s2 >> (sh1 + 4u)) & 15u) | (((s1 >> (sh1 + 6u)) & 3u) << 4u);
-
-            sDM[wr * 4u + wk * 2u + 0u] = vec2(d * float(sc_lo), -dmin * float(mn_lo));
-            sDM[wr * 4u + wk * 2u + 1u] = vec2(d * float(sc_hi), -dmin * float(mn_hi));
-
-            sW[wdst + 0u] = q0 & uvec4(0x0F0F0F0Fu);
-            sW[wdst + 2u] = (q0 >> 4u) & uvec4(0x0F0F0F0Fu);
-            sW[wdst + 4u] = q1 & uvec4(0x0F0F0F0Fu);
-            sW[wdst + 6u] = (q1 >> 4u) & uvec4(0x0F0F0F0Fu);
-
-            if (xt_ok) {
-                uint xq_u4 = (x_off + gt * xq_stride + (sb << 6u) + 32u + (xk << 2u)) >> 2u;
-                sX[xt * 9u + xk] = floatBitsToUint(act4[xq_u4]);
-                if ((xk & 1u) == 0u) {
-                    uint sb4 = xk >> 1u;
-                    uint blk = gt * xd_stride + (sb << 3u) + 4u + sb4;
-                    sXB[xt * 4u + sb4] = vec2(act[aux + blk], act[xs_off + blk]);
-                }
-            } else {
-                sX[xt * 9u + xk] = uvec4(0u);
-                if ((xk & 1u) == 0u) sXB[xt * 4u + (xk >> 1u)] = vec2(0.0);
-            }
-            barrier();
-
-            // Prefetch next superblock's header + Half 0 qs while Half 1 INT8 WMMAs run
-            if (sb + 1u < n_sb) {
-                const uint nv = vbase + 9u;
                 hdr = w.v[nv];
                 q0  = w.v[nv + 1u + wk];
                 q1  = w.v[nv + 3u + wk];
+                dd  = unpackHalf2x16(hdr.x);
+                d    = r_ok ? dd.x : 0.0;
+                dmin = r_ok ? dd.y : 0.0;
+                s0 = hdr.y; s1 = hdr.z; s2 = hdr.w;
             }
-
-            [[unroll]] for (uint ks = 0u; ks < 4u; ks++) {
-                CM_A a0, a1;
-                CM_B b0, b1;
-                coopMatLoad(a0, sW, r_tile * 9u + ks * 2u,      9u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(a1, sW, r_tile * 9u + ks * 2u + 1u, 9u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b0, sX, ks * 2u,                    9u, gl_CooperativeMatrixLayoutColumnMajor);
-                coopMatLoad(b1, sX, ks * 2u + 1u,               9u, gl_CooperativeMatrixLayoutColumnMajor);
-                CM_C iacc = CM_C(ACC_BIAS_BITS);
-                iacc = coopMatMulAdd(a0, b0, iacc);
-                iacc = coopMatMulAdd(a1, b1, iacc);
-                vec2 xb = sXB[col * 4u + ks];
-                [[unroll]] for (uint e = 0u; e < 8u; e++) {
-                    vec2 dm = sDM[(r_tile + row_half + 2u * e) * 4u + ks];
-                    float v = fma(intBitsToFloat(iacc[e]), dm.x, -ACC_BIAS_F * dm.x);
-                    facc[e] = fma(v, xb.x, fma(dm.y, xb.y, facc[e]));
-                }
-            }
-            barrier();
+            stage_half(nxt, nhalf, nsb, d, dmin, s0, s1, s2, q0, q1, wr, wk, wdst, xt, xk, gt, xt_ok, x_off, xq_stride, xd_stride, aux, xs_off);
         }
+
+        // Compute INT8 WMMAs from s*[cur] in parallel with above global loads
+        compute_half(cur, r_tile, col, row_half, facc);
+        barrier();
     }
 
     if (tok0 + col < M) {

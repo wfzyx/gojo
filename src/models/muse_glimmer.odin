@@ -275,7 +275,7 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 	m.n_ff = u32(core.gguf_u(g, "muse-glimmer.feed_forward_length"))
 	m.n_vocab = u32(core.gguf_tensor(g, "token_embd.weight").dims[1])
 	m.n_ctx = n_ctx
-	m.ubatch = min(ubatch, 64)
+	m.ubatch = min(ubatch, 128)
 	m.eps = f32(muse_f_opt(g, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5))
 	m.post_norm_eps = 1e-8
 	m.rope_base = f32(muse_f_opt(g, "muse-glimmer.rope.freq_base", 500000.0))
@@ -1014,23 +1014,32 @@ MuseDFlash2 :: struct {
 	output_norm:     u32,
 	fc:              DF2_Q8Mat,
 	sel_hidden:      DF2_Q8Mat,
-	// Zero-copy mmap pointers for selector_prev / selector_next [rank, n_vocab] Q8_0 (saves 110 MiB VRAM)
+	// Zero-copy mmap pointers for selector_prev / selector_next [rank, n_vocab] Q8_0 (CPU fallback / qwen35 reuse)
 	h_sel_prev:      [^]u8,
 	h_sel_next:      [^]u8,
+	// Optional GPU-resident Q8_0 selector tables for zero-readback GPU selector walk (skip 12.1 MB logit copy)
+	sel_buf:         core.Buffer,
+	sel_prev_bda:    u64,
+	sel_next_bda:    u64,
+	sel_slices:      u32,
+	use_gpu_sel:     bool,
 	layers:          []DF2_Layer,
 	weights, acts, kvbuf, params, io: core.Buffer,
 	p_gops:          core.Pipeline,
 	p_dattn:         core.Pipeline,
 	p_dops:          core.Pipeline,
+	p_sel:           core.Pipeline,
 	gemm:            core.GemmCtx, // capability-driven Q8_0 GEMM dispatch
 	work_cb:         vk.CommandBuffer,
 	ctx_pos:         u32,
 	kv_cap:          u32,
 	// Activation offsets in df.acts (f32)
 	a_tap, a_ctx, a_x, a_xn, a_dyn, a_op, a_q, a_bk, a_bv, a_mid: u32,
-	a_fg, a_fu, a_fh, a_gate, a_logits: u32,
+	a_fg, a_fu, a_fh, a_gate, a_logits, a_sel_cand: u32,
 	a_xq, a_xd, a_xs: u32,
 }
+
+SPV_DFLASH2_SEL :: #load("../../build/shaders/dflash2_sel.spv")
 
 @(private = "file")
 df2_pk_q8 :: proc(p: ^core.Packer, t: ^core.GGUF_Tensor, dry: bool) -> DF2_Q8Mat {
@@ -1134,9 +1143,35 @@ muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ct
 		}
 	}
 
-	df.h_sel_prev = raw_data(core.gguf_tensor(g, "selector_predecessor.weight").data)
-	df.h_sel_next = raw_data(core.gguf_tensor(g, "selector_successor.weight").data)
+	t_sp := core.gguf_tensor(g, "selector_predecessor.weight")
+	t_sn := core.gguf_tensor(g, "selector_successor.weight")
+	df.h_sel_prev = raw_data(t_sp.data)
+	df.h_sel_next = raw_data(t_sn.data)
 	df.layers = make([]DF2_Layer, df.n_layer)
+
+	// Upload raw Q8_0 selector tables into VRAM for GPU-side selector walk (unless GOJO_DF2_CPU_SEL=1)
+	if os.get_env("GOJO_DF2_CPU_SEL", context.temp_allocator) == "" && df.selector_top_k <= 32 && df.selector_rank <= 1024 && df.selector_rank % 32 == 0 {
+		sp_sz := core.align_up(len(t_sp.data), 256)
+		sn_sz := core.align_up(len(t_sn.data), 256)
+		df.sel_buf = core.buffer_create(ctx, sp_sz + sn_sz, .Device, bda = true)
+		up_s: core.Uploader
+		core.uploader_init(ctx, &up_s, 64 << 20)
+		for off := 0; off < len(t_sp.data); off += 32 << 20 {
+			o := min(32 << 20, len(t_sp.data) - off)
+			copy(core.uploader_alloc(ctx, &up_s, &df.sel_buf, off, o), t_sp.data[off:][:o])
+		}
+		for off := 0; off < len(t_sn.data); off += 32 << 20 {
+			o := min(32 << 20, len(t_sn.data) - off)
+			copy(core.uploader_alloc(ctx, &up_s, &df.sel_buf, sp_sz + off, o), t_sn.data[off:][:o])
+		}
+		core.uploader_flush(ctx, &up_s)
+		core.uploader_destroy(ctx, &up_s)
+		base_bda := core.buffer_address(ctx, df.sel_buf)
+		df.sel_prev_bda = base_bda
+		df.sel_next_bda = base_bda + u64(sp_sz)
+		df.sel_slices = min(u32(64), u32(2048) / max(df.selector_top_k, 1))
+		df.use_gpu_sel = true
+	}
 
 	p := core.Packer{ctx = ctx, dst = &df.weights}
 	df2_pack_weights(df, &p, true)
@@ -1181,6 +1216,9 @@ muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ct
 	df.a_fh = A(&o, B * df.n_ff)
 	df.a_gate = A(&o, B * df.selector_rank)
 	df.a_logits = A(&o, (B - 1) * n_vocab)
+	if df.use_gpu_sel {
+		df.a_sel_cand = A(&o, (B - 1) * df.sel_slices * df.selector_top_k * 2)
+	}
 	max_k := max(n_taps * df.n_embd, max(df.n_ff, df.n_embd))
 	df.a_xq = A(&o, B * (max_k / 4))
 	df.a_xd = A(&o, B * (max_k / 32))
@@ -1194,6 +1232,7 @@ muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ct
 	df.p_gops = core.pipeline_create(ctx, "df2_gops", core.SPV_GEN_OPS)
 	df.p_dattn = core.pipeline_create(ctx, "df2_attn", core.SPV_DFLASH_ATTN)
 	df.p_dops = core.pipeline_create(ctx, "df2_dops", core.SPV_DFLASH_OPS)
+	if df.use_gpu_sel do df.p_sel = core.pipeline_create(ctx, "df2_sel", SPV_DFLASH2_SEL)
 	core.gemm_init(&df.gemm, ctx, want_q4k = false, want_q8 = true)
 	df.work_cb = core.cmd_alloc(ctx)
 	df.ctx_pos = 0
@@ -1206,6 +1245,7 @@ muse_dflash2_destroy :: proc(df: ^MuseDFlash2) {
 	core.buffer_destroy(df.ctx, &df.kvbuf)
 	core.buffer_destroy(df.ctx, &df.params)
 	core.buffer_destroy(df.ctx, &df.io)
+	if df.sel_buf.size > 0 do core.buffer_destroy(df.ctx, &df.sel_buf)
 	delete(df.target_layers)
 	delete(df.layers)
 	core.gguf_close(&df.gguf)
@@ -1438,7 +1478,37 @@ muse_dflash2_inject_and_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, n_inj: in
 	core.gemm_mat(&m.gemm, cb, m.output, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, df.a_logits, M_lm)
 	core.cmd_barrier(cb)
 
-	// Readback gate [B, rank] + logits [B-1, V] in one submit
+	// 4. GPU-side selector walk (zero 12.1 MB logit readback!) or CPU fallback (GOJO_DF2_CPU_SEL=1)
+	if df.use_gpu_sel {
+		pc_s := [17]u32{
+			0, df.a_logits, df.a_gate, df.a_sel_cand,
+			m.n_vocab, B, df.selector_rank, df.selector_top_k,
+			u32(df.sel_prev_bda), u32(df.sel_prev_bda >> 32),
+			u32(df.sel_next_bda), u32(df.sel_next_bda >> 32),
+			u32(anchor_tok),
+			core.f32w(df.logit_scale), core.f32w(df.final_softcap), core.f32w(df.p_min),
+			df.sel_slices,
+		}
+		core.cmd_dispatch(cb, c, df.p_sel, df.sel_slices, M_lm, 1, pc_s[:])
+		core.cmd_barrier(cb)
+		pc_s[0] = 1
+		core.cmd_dispatch(cb, c, df.p_sel, 1, 1, 1, pc_s[:])
+		hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.SHADER_WRITE}, dstAccessMask = {.HOST_READ}}
+		vk.CmdPipelineBarrier(cb, {.COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+		core.cmd_end(cb)
+		td0 := time.tick_now()
+		core.submit_wait(c, cb)
+		td_gpu := time.duration_milliseconds(time.tick_since(td0))
+		raw := slice.reinterpret([]u32, df.io.mapped[:int(B) * 4])
+		n_out = min(int(raw[0]), n_draft)
+		for i in 0 ..< n_out do out_draft[i] = i32(raw[1 + i])
+		if os.get_env("GOJO_MUSE_PROF", context.temp_allocator) != "" {
+			fmt.eprintfln("  [draft B=%d] gpu=%.2f ms (gpu_sel=on)", B, td_gpu)
+		}
+		return n_out
+	}
+
+	// Readback gate [B, rank] + logits [B-1, V] in one submit (CPU selector fallback)
 	gate_bytes := vk.DeviceSize(B * df.selector_rank * 4)
 	logit_bytes := vk.DeviceSize(M_lm * m.n_vocab * 4)
 	cg := vk.BufferCopy{srcOffset = vk.DeviceSize(df.a_gate * 4), dstOffset = 0, size = gate_bytes}
