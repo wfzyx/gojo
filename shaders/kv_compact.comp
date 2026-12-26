@@ -1,0 +1,36 @@
+#version 450
+// Tree verify: move the K / V rows of the accepted path to consecutive slots, at the start of the next cycle.
+// A path node at depth d sits in slot pos0 + row (written by the verify); it belongs in slot pos0 + d.
+// Workgroup (kv head, attention layer); thread = column of the 128-wide head row. Each thread loads every source
+// row it needs first, then stores, so overlapping src / dst slots are safe. Moves: see lfm3_tree.glsl.
+#include "common.glsl"
+#include "lfm3_tree.glsl"
+layout(local_size_x = 128) in;
+void main() {
+    const uint k = uint(p_tokens[TB + 601u]);
+    if (k == 0u) return;
+    const uint h = gl_WorkGroupID.x, l = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    const uint pos0 = uint(p_tokens[TB + 600u]);
+    const uint ko = uint(p_tokens[TB + 701u + 3u * l]), vo = uint(p_tokens[TB + 702u + 3u * l]), cap = uint(p_tokens[TB + 703u + 3u * l]);
+    float16_t kr[15], vr[15];
+    [[unroll]] for (uint d = 1; d <= 15; d++) {
+        if (d <= k) {
+            const uint node = uint(p_tokens[TB + 601u + d]);
+            if (node != d) {
+                const uint src = (pos0 + node) % cap;
+                kr[d - 1] = kv[ko + (src * 4 + h) * 128 + t];
+                vr[d - 1] = kv[vo + (src * 4 + h) * 128 + t];
+            }
+        }
+    }
+    [[unroll]] for (uint d = 1; d <= 15; d++) {
+        if (d <= k) {
+            const uint node = uint(p_tokens[TB + 601u + d]);
+            if (node != d) {
+                const uint dst = (pos0 + d) % cap;
+                kv[ko + (dst * 4 + h) * 128 + t] = kr[d - 1];
+                kv[vo + (dst * 4 + h) * 128 + t] = vr[d - 1];
+            }
+        }
+    }
+}

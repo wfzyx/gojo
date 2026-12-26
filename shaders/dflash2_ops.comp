@@ -1,0 +1,391 @@
+#version 460
+// DFlash 2 drafter kernels: block-local dynamic 2-tap conv and the pairwise candidate selector.
+//
+// Dynamic conv (per sublayer, side 0 = on the sublayer input, side 1 = on its output). kc[m] = proj(x[m]) is the
+// sublayer input's projection [side][tap][group], groups of CG channels; base is [side][tap][channel]:
+//   y[m][i] = (base[side][0][i] + kc[m][side][0][g]) * u[m][i] + (base[side][1][i] + kc[m][side][1][g]) * u[m-1][i]
+// (row 0, the verified anchor, has no predecessor). Reference: Liquid4All/lfm3-metal lfm.metal add_conv_norm.
+//
+// Selector (rows k = 1 .. B-1 of the block; row index r = k - 1 in all buffers):
+//   op 2  per (row, chunk): top-16 of the chunk's logits + chunk (max, sum exp)
+//   op 3  per row: merge chunks -> top-16 candidate ids / logits and log(softmax mass of the 16)
+//   op 4  per row: pairwise lattice  lpo[r][p][c] = log_softmax_c(cu[r][c] + <P[pred_p] * hp[r], S[cand[r][c]]>) + cm[r]
+//         where pred_p = cand[r-1][p] (anchor token for r = 0), P / S = selector_predecessor / selector_successor.
+#include "common.glsl"
+layout(binding = 4, std430) buffer IOU32 { uint io_u[]; };
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint a, b, c, d, e, f, g, h, i, j, k, l;
+};
+
+const uint SK = 16u;          // candidates per row (selector_top_k)
+const uint CHUNK = 4096u;     // logits per top-16 workgroup (VPT per thread); n_chunk * 16 <= 1024 for the merge
+const uint VPT = CHUNK / 256u;
+const float NEG = -3.0e38;
+
+shared float s_f[32];
+shared uint  s_u[32];
+shared float s_cm[64];   // op 3: per-chunk (max, sum exp) of the row
+shared float s_cs[64];
+shared float s_rv[16];   // op 3: the 16 winners of the rounds
+shared uint  s_ri[16];
+shared float s_fr[32];   // per-round (double-buffered) subgroup winners: one barrier per round
+shared uint  s_ur[32];
+
+// ---- op 0 / 1: dynamic conv ---------------------------------------------------------------------------------
+void conv_op(bool out_side) {
+    // a: f32 act offset of u (op 0: normed input x; op 1: sublayer output o), b: kc offset (act),
+    // c: f32 act offset of y (op 0: conv'd input; op 1: residual, accumulated in place), d: base offset (w_f32, side 0),
+    // e: D, f: NG (= D / CG), g: CG
+    uint D = e;
+    uint col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (col >= D) return;
+    uint grp = col / g;
+    uint side = out_side ? 1u : 0u;
+    uint kb = b + m * (4u * f) + side * 2u * f;
+    uint bb = d + side * 2u * D;
+    float v = (w_f32[bb + col] + act[kb + grp]) * act[a + m * D + col];
+    if (m > 0u) v += (w_f32[bb + D + col] + act[kb + f + grp]) * act[a + (m - 1u) * D + col];
+    if (out_side) act[c + m * D + col] += v;
+    else {
+        act[c + m * D + col] = v;
+        if (h != 0u) act_h[h + m * D + col] = float16_t(clamp(v, -65504.0, 65504.0)); // fused to_f16 (h = f16 offset; 0 = off)
+    }
+}
+
+// ---- op 2: chunk top-16 -------------------------------------------------------------------------------------
+// a: f32 act offset of logits (row r at a + r * V), b: f32 act offset of chunk scratch (stride 36 / (row, chunk)),
+// c: V, d: NCH
+void top_chunk_op() {
+    uint tid = gl_LocalInvocationID.x;
+    uint ch = gl_WorkGroupID.x, r = gl_WorkGroupID.y;
+    uint V = c, NCH = d;
+    uint base = ch * CHUNK;
+    uint lim = min(base + CHUNK, V);
+    float v[VPT];
+    [[unroll]] for (uint j = 0u; j < VPT; j++) {
+        uint idx = base + tid + j * 256u;
+        float x = (idx < lim) ? act[a + r * V + idx] : NEG;
+        v[j] = isnan(x) ? NEG : x;
+    }
+    uint sg = gl_SubgroupID, nsg = gl_NumSubgroups, lane = gl_SubgroupInvocationID;
+
+    // chunk max and sum(exp(v - max))
+    float lm = NEG;
+    [[unroll]] for (uint j = 0u; j < VPT; j++) lm = max(lm, v[j]);
+    lm = subgroupMax(lm);
+    if (lane == 0u) s_f[sg] = lm;
+    barrier();
+    float cmx = NEG;
+    for (uint q = 0u; q < nsg; q++) cmx = max(cmx, s_f[q]);
+    barrier();
+    float ls = 0.0;
+    [[unroll]] for (uint j = 0u; j < VPT; j++) {
+        uint idx = base + tid + j * 256u;
+        if (idx < lim) ls += exp(v[j] - cmx);
+    }
+    ls = subgroupAdd(ls);
+    if (lane == 0u) s_f[sg] = ls;
+    barrier();
+    float csum = 0.0;
+    for (uint q = 0u; q < nsg; q++) csum += s_f[q];
+    barrier();
+
+    uint ob = b + (r * NCH + ch) * 36u;
+    for (uint rd = 0u; rd < SK; rd++) {
+        float bv = NEG;
+        uint bi = 0xFFFFFFFFu;
+        [[unroll]] for (uint j = 0u; j < VPT; j++) {
+            uint idx = base + tid + j * 256u;
+            if (v[j] > bv) { bv = v[j]; bi = idx; }
+        }
+        float mv = subgroupMax(bv);
+        uint mi = subgroupMin(bv == mv ? bi : 0xFFFFFFFFu);
+        const uint rb = (rd & 1u) * 16u;
+        if (lane == 0u) { s_fr[rb + sg] = mv; s_ur[rb + sg] = mi; }
+        barrier();
+        // cross-subgroup winner: one lane per subgroup result + two subgroup reductions (replaces a serial LDS loop)
+        const float xv = lane < nsg ? s_fr[rb + lane] : NEG;
+        const uint xi = lane < nsg ? s_ur[rb + lane] : 0xFFFFFFFFu;
+        const float gv = subgroupMax(xv);
+        const uint gi = subgroupMin(xv == gv ? xi : 0xFFFFFFFFu);
+        if (tid == 0u) {
+            act[ob + rd] = gv;
+            act_u[ob + SK + rd] = gi;
+        }
+        [[unroll]] for (uint j = 0u; j < VPT; j++) {
+            if (base + tid + j * 256u == gi) v[j] = NEG;
+        }
+    }
+    if (tid == 0u) {
+        act[ob + 2u * SK] = cmx;
+        act[ob + 2u * SK + 1u] = csum;
+    }
+}
+
+// ---- op 3: merge chunk top-16s -> candidates -------------------------------------------------------------------
+// a: chunk scratch offset, b: NCH, c: act f32 offset of cu [row][16], d: act u32 offset of cand [row][16],
+// e: act f32 offset of cm [row], f: io u32 offset of the candidate ids [row][16] (host readback),
+// g: w_u32 offset of the draft-index -> token-id map (0xFFFFFFFF = identity)
+void top_merge_op() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x;
+    uint NCH = b;
+    uint n_ent = NCH * SK;
+    float ev[4];
+    uint  ei[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        uint ent = tid + j * 256u;
+        ev[j] = NEG; ei[j] = 0xFFFFFFFFu;
+        if (ent < n_ent) {
+            uint chn = ent / SK, q = ent % SK;
+            uint ob = a + (r * NCH + chn) * 36u;
+            ev[j] = act[ob + q];
+            ei[j] = act_u[ob + SK + q];
+        }
+    }
+    uint sg = gl_SubgroupID, nsg = gl_NumSubgroups, lane = gl_SubgroupInvocationID;
+    // global max / total sum from chunk stats
+    if (tid < NCH) {   // one parallel load of the chunk stats (a serial loop over global loads costs ~1 us per chunk)
+        s_cm[tid] = act[a + (r * NCH + tid) * 36u + 2u * SK];
+        s_cs[tid] = act[a + (r * NCH + tid) * 36u + 2u * SK + 1u];
+    }
+    barrier();
+    float gm = NEG;
+    for (uint q = 0u; q < NCH; q++) gm = max(gm, s_cm[q]);
+    float tot = 0.0;
+    for (uint q = 0u; q < NCH; q++) tot += s_cs[q] * exp(s_cm[q] - gm);
+    float s16 = 0.0;
+    for (uint rd = 0u; rd < SK; rd++) {
+        float bv = NEG;
+        uint bi = 0xFFFFFFFFu, bj = 0u;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            if (ev[j] > bv || (ev[j] == bv && ei[j] < bi)) { bv = ev[j]; bi = ei[j]; bj = j; }
+        }
+        float mv = subgroupMax(bv);
+        uint mi = subgroupMin(bv == mv ? bi : 0xFFFFFFFFu);
+        const uint rb = (rd & 1u) * 16u;
+        if (lane == 0u) { s_fr[rb + sg] = mv; s_ur[rb + sg] = mi; }
+        barrier();
+        // cross-subgroup winner: one lane per subgroup result + two subgroup reductions (replaces a serial LDS loop)
+        const float xv = lane < nsg ? s_fr[rb + lane] : NEG;
+        const uint xi = lane < nsg ? s_ur[rb + lane] : 0xFFFFFFFFu;
+        const float gv = subgroupMax(xv);
+        const uint gi = subgroupMin(xv == gv ? xi : 0xFFFFFFFFu);
+        if (tid == 0u) { s_rv[rd] = gv; s_ri[rd] = gi; }
+        s16 += exp(gv - gm);
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            if (ei[j] == gi && ev[j] == gv) { ev[j] = NEG; ei[j] = 0xFFFFFFFFu; }
+        }
+    }
+    barrier();
+    if (tid < SK) {   // the draft index -> target id lookups (dependent global loads) in parallel, after the rounds
+        const uint gi = s_ri[tid];
+        const uint tok = (g != 0xFFFFFFFFu && gi != 0xFFFFFFFFu) ? w_u32[g + gi] : gi;
+        act[c + r * SK + tid] = s_rv[tid];
+        act_u[d + r * SK + tid] = tok;
+        io_u[f + r * SK + tid] = tok;
+    }
+    if (tid == 0u) act[e + r] = log(s16) - log(tot);
+}
+
+// ---- op 4: pairwise lattice -------------------------------------------------------------------------------------
+// a: act u32 offset of cand [row][16], b: act f32 offset of cu, c: act f32 offset of cm, d: act f32 offset of hp [row][R],
+// e: P qs_off (uvec4), f: P d_off (f16), g: S qs_off (uvec4), h: S d_off (f16), i: R (selector rank, multiple of 32, <= 256),
+// j: io f32 offset of lpo [row][16 parents][16 children], k: anchor token id
+shared float s_pool[SK * 257];   // op 4: sB [16][257]; op 6: lpo [R <= 16][256] (one array: static LDS size sets every op's occupancy)
+shared float sA1[257];   // op 4: parent row, then (after a barrier) the 16 x 16 partial dots
+#define s_dot sA1
+#define sB(p, x) s_pool[(p) * 257u + (x)]
+
+float deq_q8(uint qs_off, uint d_off, uint row, uint R, uint idx) {
+    uint word = w_u32[qs_off * 4u + row * (R >> 2u) + (idx >> 2u)];
+    float q = float(bitfieldExtract(int(word), int(idx & 3u) * 8, 8));
+    return q * float(w_f16[d_off + row * (R >> 5u) + (idx >> 5u)]);
+}
+
+// dispatch (R rows, 16 parents): one workgroup per (row, parent); thread = (child ci = tid & 15, k-slice sl = tid >> 4)
+void lattice_op() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x, pi = gl_WorkGroupID.y;
+    uint R = i;
+    uint pred = (r == 0u) ? k : act_u[a + (r - 1u) * SK + pi];
+    for (uint x = tid; x < R; x += 256u) sA1[x] = deq_q8(e, f, pred, R, x) * act[d + r * R + x];
+    for (uint p = 0u; p < SK; p++) {
+        uint succ = act_u[a + r * SK + p];
+        for (uint x = tid; x < R; x += 256u) sB(p, x) = deq_q8(g, h, succ, R, x);
+    }
+    barrier();
+    uint ci = tid & 15u, sl = tid >> 4u;
+    float part = 0.0;
+    for (uint x = sl; x < R; x += 16u) part += sA1[x] * sB(ci, x);
+    barrier();   // every thread is done reading sA1
+    s_dot[tid] = part;
+    barrier();
+    if (tid < 16u) {
+        float dot_v = 0.0;
+        for (uint q = 0u; q < 16u; q++) dot_v += s_dot[q * 16u + tid];
+        float s = act[b + r * SK + tid] + dot_v;
+        float m = s;
+        m = max(m, subgroupShuffleXor(m, 8u));
+        m = max(m, subgroupShuffleXor(m, 4u));
+        m = max(m, subgroupShuffleXor(m, 2u));
+        m = max(m, subgroupShuffleXor(m, 1u));
+        float ex = exp(s - m);
+        float sum = ex;
+        sum += subgroupShuffleXor(sum, 8u);
+        sum += subgroupShuffleXor(sum, 4u);
+        sum += subgroupShuffleXor(sum, 2u);
+        sum += subgroupShuffleXor(sum, 1u);
+        const float lp = s - m - log(sum) + act[c + r];
+        io_f[j + (r * SK + pi) * SK + tid] = lp;
+        if (l != 0u) act[l + (r * SK + pi) * SK + tid] = lp;   // device copy for the tree op
+    }
+}
+
+// ---- op 5: f32 rows -> f16 (a: f32 act offset, b: f16 act offset, c: K; grid ((K + 255) / 256, rows)) -----------
+void to_f16_op() {
+    uint col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (col < c) act_h[b + m * c + col] = float16_t(clamp(act[a + m * c + col], -65504.0, 65504.0));
+}
+
+
+// ---- op 6: best-first draft tree (GPU port of core.dflash2_build_tree; one workgroup) ---------------------------
+// a: io u32 offset of cand [R][16], b: io f32 offset of lpo [R][16][16], c: io u32 offset of the tree blob, d: R,
+// e: number of nodes without the root (<= 31).  Blob (608 words): tok[32] | depth[32] | path[32][16] | parent[32]
+// (the depth + path part, words 32 .. 575, has the layout of the verify shader's tree tables, so one copy installs it).
+// Frontier entry (parent node p, candidate c) = p * 16 + c, 512 entries; thread t owns entries t (p < 16) and t + 256
+// (p >= 16): score(parent) + lpo[depth(parent)][cand(parent)][c].
+shared uint s_tdep[32];
+shared uint s_tpath[512];
+shared uint s_ttok[32];
+// Single-wave variant (wave32, <= 16 nodes = 256 candidate scores, 8 per lane: entry idx = lane + 32 * i = node * 16 + cand):
+// no workgroup barriers, one subgroupMax / subgroupMin pair per node. Same selection and tie-break (smallest flat index) as tree_op.
+#define s_lpo s_pool   // lpo [R <= 16][16][16] and cand [R][16] staged once (the io buffer is host memory: ~1 us per dependent read)
+#define s_cand(i) floatBitsToUint(s_pool[3840u + (i)])   // R <= 15 rows of lpo use s_pool[0 .. 3840)
+void tree_op_w32() {
+    uint lane = gl_SubgroupInvocationID;
+    uint R = d, NT = min(e + 1u, 32u);
+    uint ob = c;
+    for (uint x = gl_LocalInvocationID.x; x < R * 256u; x += 256u) s_lpo[x] = g != 0u ? act[g + x] : io_f[b + x];
+    for (uint x = gl_LocalInvocationID.x; x < R * 16u; x += 256u) s_pool[3840u + x] = uintBitsToFloat(g != 0u ? act_u[f + x] : io_u[a + x]);
+    barrier();
+    if (gl_SubgroupID != 0u) return;
+    float sc[8];
+    [[unroll]] for (uint q = 0u; q < 8u; q++) sc[q] = NEG;
+    if (lane < 16u) sc[0] = s_lpo[lane];
+    if (lane == 0u) {
+        s_tdep[0] = 0u;
+        s_ttok[0] = 0u;
+        s_ttok[16] = 0xFFFFFFFFu;
+    }
+    if (lane < 16u) s_tpath[lane] = 0u;
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint node = 1u; node < NT; node++) {
+        float lv = sc[0];
+        uint lidx = lane;
+        [[unroll]] for (uint q = 1u; q < 8u; q++) {
+            if (sc[q] > lv) { lv = sc[q]; lidx = lane + 32u * q; }
+        }
+        float gv = subgroupMax(lv);
+        uint gi = subgroupMin(lv == gv ? lidx : 0xFFFFFFFFu);
+        uint pa = gi / 16u, pc = gi % 16u;
+        uint k = s_tdep[pa] + 1u;
+        [[unroll]] for (uint q = 0u; q < 8u; q++) {
+            if (lane + 32u * q == gi) sc[q] = NEG;
+            if (q == (node >> 1u) && (lane >> 4u) == (node & 1u) && k < R)
+                sc[q] = gv + s_lpo[(k * 16u + pc) * 16u + (lane & 15u)];
+        }
+        if (lane < 16u) {
+            uint pv = lane < k ? s_tpath[pa * 16u + lane] : (lane == k ? node : 0u);
+            s_tpath[node * 16u + lane] = pv;
+        }
+        if (lane == 0u) {
+            s_tdep[node] = k;
+            s_ttok[node] = s_cand((k - 1u) * 16u + pc);
+            s_ttok[16u + node] = pa;
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+    // the blob goes out once, after the node loop (stores to the host-visible io buffer are slow to retire)
+    for (uint x = lane; x < 256u; x += 32u) io_u[ob + 64u + x] = x < NT * 16u ? s_tpath[x] : 0u;
+    if (lane < 16u) {
+        io_u[ob + lane] = lane < NT ? s_ttok[lane] : 0u;
+        io_u[ob + 32u + lane] = lane < NT ? s_tdep[lane] : 0u;
+        io_u[ob + 576u + lane] = lane < NT ? s_ttok[16u + lane] : 0u;
+    }
+}
+
+void tree_op() {
+    if (gl_SubgroupSize == 32u && min(e + 1u, 32u) <= 16u && d <= 15u) { tree_op_w32(); return; }
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID, nsg = gl_NumSubgroups, lane = gl_SubgroupInvocationID;
+    uint R = d, NT = min(e + 1u, 32u);
+    uint ob = c;
+    float sc0 = tid < 16u ? io_f[b + tid] : NEG; // row 0: parent = the anchor
+    float sc1 = NEG;
+    if (tid == 0u) {
+        s_tdep[0] = 0u;
+        io_u[ob] = 0u;
+        io_u[ob + 32u] = 0u;
+        io_u[ob + 576u] = 0xFFFFFFFFu;
+    }
+    if (tid < 16u) {
+        s_tpath[tid] = 0u; // path[0][0] = 0, rest 0
+        io_u[ob + 64u + tid] = 0u;
+    }
+    barrier();
+    for (uint node = 1u; node < NT; node++) {
+        const bool hi = sc1 > sc0;
+        const float lv = hi ? sc1 : sc0;
+        const uint lidx = hi ? tid + 256u : tid;
+        float mv = subgroupMax(lv);
+        uint mi = subgroupMin(lv == mv ? lidx : 0xFFFFFFFFu);
+        if (lane == 0u) { s_f[sg] = mv; s_u[sg] = mi; }
+        barrier();
+        float gv = NEG;
+        uint gi = 0xFFFFFFFFu;
+        for (uint q = 0u; q < nsg; q++) {
+            if (s_f[q] > gv || (s_f[q] == gv && s_u[q] < gi)) { gv = s_f[q]; gi = s_u[q]; }
+        }
+        uint pa = gi / 16u, pc = gi % 16u;
+        uint k = s_tdep[pa] + 1u;
+        if (tid == gi) sc0 = NEG;
+        if (tid + 256u == gi) sc1 = NEG;
+        if (k < R) {
+            if (node < 16u && tid >= node * 16u && tid < node * 16u + 16u)
+                sc0 = gv + io_f[b + (k * 16u + pc) * 16u + (tid - node * 16u)];
+            if (node >= 16u && tid >= (node - 16u) * 16u && tid < (node - 16u) * 16u + 16u)
+                sc1 = gv + io_f[b + (k * 16u + pc) * 16u + (tid - (node - 16u) * 16u)];
+        }
+        if (tid < 16u) {
+            uint pv = tid < k ? s_tpath[pa * 16u + tid] : (tid == k ? node : 0u);
+            s_tpath[node * 16u + tid] = pv;
+            io_u[ob + 64u + node * 16u + tid] = pv;
+        }
+        if (tid == 0u) {
+            s_tdep[node] = k;
+            io_u[ob + node] = io_u[a + (k - 1u) * 16u + pc];
+            io_u[ob + 32u + node] = k;
+            io_u[ob + 576u + node] = pa;
+        }
+        barrier(); // s_f / s_u reuse + s_tdep / s_tpath visibility
+    }
+}
+
+void main() {
+    if (op == 6u) { tree_op(); return; }
+    if (op == 5u) { to_f16_op(); return; }
+    if (op == 0u) conv_op(false);
+    else if (op == 1u) conv_op(true);
+    else if (op == 2u) top_chunk_op();
+    else if (op == 3u) top_merge_op();
+    else if (op == 4u) lattice_op();
+}

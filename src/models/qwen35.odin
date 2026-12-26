@@ -556,6 +556,20 @@ qwen35_prefill :: proc(m: ^Qwen35Model, toks: []i32) -> (tok: i32) {
 	return
 }
 
+// Host logits of the last position (full vocab row, valid until the next call); enables stochastic sampling.
+qwen35_prefill_logits :: proc(m: ^Qwen35Model, toks: []i32) -> (logits: []f32) {
+	for off := 0; off < len(toks); off += int(m.ubatch) {
+		logits, _ = qwen35_forward(m, toks[off:min(off + int(m.ubatch), len(toks))], false, false)
+	}
+	return
+}
+
+qwen35_decode_logits :: proc(m: ^Qwen35Model, tok: i32) -> []f32 {
+	tk := [1]i32{tok}
+	logits, _ := qwen35_forward(m, tk[:], false, false)
+	return logits
+}
+
 qwen35_generate :: proc(m: ^Qwen35Model, prompt: []i32, n_gen: int) -> (out: []i32, pf_ms, gen_ms: f64) {
 	t0 := time.tick_now()
 	tok := qwen35_prefill(m, prompt)
@@ -694,6 +708,8 @@ cmd_qwen35_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 			tk := [1]i32{id}
 			return qwen35_forward_tokens((^Qwen35Model)(u), tk[:])[0]
 		},
+		prefill_logits = proc(u: rawptr, toks: []i32) -> []f32 {return qwen35_prefill_logits((^Qwen35Model)(u), toks)},
+		decode_logits  = proc(u: rawptr, id: i32) -> []f32 {return qwen35_decode_logits((^Qwen35Model)(u), id)},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

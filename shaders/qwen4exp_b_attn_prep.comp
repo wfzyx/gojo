@@ -1,7 +1,7 @@
 #version 450
 // Qwen4 prefill, full-attention layer step 1: per (kv head h, token): q/k RMS norm, NEOX rope on dims 0..63 at
 // position p_pos + tok, q scaled (written back in place into the qkv rows), k and v into the f16 KV cache.
-// qkv row: per query head [q 256 | gate 256] (8192), then k (512), then v (512). Grid (2, n).
+// qkv row: per query head [q 256 | gate 256] (QNH * 512), then k (QNKV * 256), then v (QNKV * 256). Grid (QNKV, n).
 #include "common.glsl"
 #include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
@@ -10,8 +10,9 @@ layout(push_constant) uniform PC {
     uint v_off, cap, pos_add, pad1; // pos_add: 1 for the MTP block (row q pairs with token q + 1)
     float base, eps, scale, pad2;
 } pc;
-shared float xs[9][256];
-shared float red[9][8];
+const uint QKV_LD = QNH * 512u + 2u * QNKV * 256u; // qkv row: per query head [q 256 | gate 256], then k, then v
+shared float xs[QGQA + 1u][256];
+shared float red[QGQA + 1u][8];
 float rope(float x, float xp, uint t, uint pos) {
     if (t >= 64u) return x;
     const uint i = t & 31u;
@@ -23,25 +24,25 @@ void main() {
     const uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, tok = gl_WorkGroupID.y;
     const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
     const uint pos = p_pos + pc.pos_add + tok;
-    const uint row = pc.qkv_off + tok * 9216u;
-    float x[9];
-    [[unroll]] for (uint g = 0; g < 8; g++) x[g] = act[row + (h * 8u + g) * 512u + t];
-    x[8] = act[row + 8192u + h * 256u + t];
-    const float v = act[row + 8704u + h * 256u + t];
-    [[unroll]] for (uint g = 0; g < 9; g++) {
+    const uint row = pc.qkv_off + tok * QKV_LD;
+    float x[QGQA + 1u];
+    [[unroll]] for (uint g = 0; g < QGQA; g++) x[g] = act[row + (h * QGQA + g) * 512u + t];
+    x[QGQA] = act[row + QNH * 512u + h * 256u + t];
+    const float v = act[row + QNH * 512u + QNKV * 256u + h * 256u + t];
+    [[unroll]] for (uint g = 0; g < QGQA + 1u; g++) {
         const float r = subgroupAdd(x[g] * x[g]);
         if (lane == 0) red[g][warp] = r;
     }
     barrier();
-    [[unroll]] for (uint g = 0; g < 9; g++) {
+    [[unroll]] for (uint g = 0; g < QGQA + 1u; g++) {
         float ss = 0.0;
         for (uint i = 0; i < 8u; i++) ss += red[g][i];
-        xs[g][t] = x[g] * inversesqrt(ss / 256.0 + pc.eps) * w_f32[(g < 8 ? pc.qn_off : pc.kn_off) + t];
+        xs[g][t] = x[g] * inversesqrt(ss / 256.0 + pc.eps) * w_f32[(g < QGQA ? pc.qn_off : pc.kn_off) + t];
     }
     barrier();
     const uint pt = t < 64u ? t ^ 32u : t;
-    [[unroll]] for (uint g = 0; g < 8; g++) act[row + (h * 8u + g) * 512u + t] = rope(xs[g][t], xs[g][pt], t, pos) * pc.scale;
+    [[unroll]] for (uint g = 0; g < QGQA; g++) act[row + (h * QGQA + g) * 512u + t] = rope(xs[g][t], xs[g][pt], t, pos) * pc.scale;
     const uint slot = pos % pc.cap;
-    kv[pc.k_off + (slot * 2u + h) * 256u + t] = float16_t(rope(xs[8][t], xs[8][pt], t, pos));
-    kv[pc.v_off + (slot * 2u + h) * 256u + t] = float16_t(v);
+    kv[pc.k_off + (slot * QNKV + h) * 256u + t] = float16_t(rope(xs[QGQA][t], xs[QGQA][pt], t, pos));
+    kv[pc.v_off + (slot * QNKV + h) * 256u + t] = float16_t(v);
 }

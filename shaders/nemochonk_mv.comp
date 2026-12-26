@@ -1,0 +1,132 @@
+#version 460
+// nemochonk: raw-GGUF quantized row decode over 64-bit BDA, used for the two things the shared GEMM kernels cannot do:
+//   mode 0: token embedding lookup (any quant type), replicated into the 3 wide-residual streams.
+//           Dispatch (M, 1, 1). y[t][c * y_slot + k] = dequant(W[p_tokens[t], k]) for c in 0..n_slot-1.
+//   mode 1: routed-expert "up" projection with fused clamped-ReLU^2: y[t][j][r] = act(W[e][r, :] . x[t]).
+//   mode 2: routed-expert "down" projection:                          y[t][j][r] = W[e][r, :] . x[t][j].
+//           Dispatch (ceil(N / 8), top_k, M); 64 threads = 8 rows x 8 lanes. e = ids[t][j] (uint words in act[]).
+// Modes 1/2: addr_lo/hi = BDA of the layer's expert address table (u64 per expert). An expert lives either in the VRAM hot
+// cache or in pinned host RAM (Mem_Kind.Host): the table entry is a plain BDA either way, so a cache miss is read by the
+// GPU straight over PCIe with no staging and no CPU work. The host promotes hot experts by rewriting table entries.
+#include "common.glsl"
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { uint u[]; };
+// per-layer expert address table: tab.a[e] = BDA of expert e (VRAM cache slot if resident, else its pinned host RAM copy)
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer TabRef { uint64_t a[]; };
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint W_TYPE = 0u;
+layout(constant_id = 1) const uint SX_N = 8192u; // activation staging size (>= K): small LDS footprint = more resident workgroups
+// NT > 1 (modes 1/2, M == NT <= 4 verify batches): the workgroup of the FIRST token that picked expert e reads the expert's
+// rows once and dots them against the activations of every token in the batch that also picked e; later tokens' workgroups
+// for the same expert exit at once. Each output keeps the exact per-lane accumulation order of the NT = 1 kernel.
+layout(constant_id = 2) const uint NT = 1u;
+
+layout(push_constant) uniform PC {
+    uint  mode;
+    uint  addr_lo;
+    uint  addr_hi;
+    uint  w_type;
+    uint  K;
+    uint  N;
+    uint  x_off;
+    uint  y_off;
+    uint  ids_off;   // uint word offset in act[] of ids[M][n_slot]
+    uint  n_slot;    // top_k (expert modes) / stream copies (embed)
+    uint  M;
+    uint  x_tok;
+    uint  x_slot;
+    uint  y_tok;
+    uint  y_slot;
+    uint  exp_stride; // unused (addresses come from the table)
+    float lim;        // clamped-ReLU limit (<= 0: plain ReLU)
+    uint  grid_lo;    // BDA of the IQ grid table (see nemochonk_dq.glsl)
+    uint  grid_hi;
+};
+
+#include "nemochonk_dq.glsl"
+
+float relu_clamp_sq(float x, float l) {
+    if (l > 0.0) x = l * tanh(x / l);
+    x = max(x, 0.0);
+    return x * x;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint64_t base = (uint64_t(addr_hi) << 32ul) | uint64_t(addr_lo);
+    uint rb = nc_row_bytes(W_TYPE, K);
+
+    if (mode == 0u) {
+        uint t = gl_WorkGroupID.x;
+        uint64_t row_b = uint64_t(uint(p_tokens[t])) * uint64_t(rb);
+        for (uint u = tid; u < K / 32u; u += 64u) {
+            float v[32];
+            nc_dq32(base, row_b, W_TYPE, u, v);
+            for (uint c = 0u; c < n_slot; c++) {
+                uint o = y_off + t * y_tok + c * y_slot + u * 32u;
+                for (uint i = 0u; i < 32u; i++) act[o + i] = v[i];
+            }
+        }
+        return;
+    }
+
+    uint t = gl_WorkGroupID.z;
+    uint j = gl_WorkGroupID.y;
+    uint e = act_u[ids_off + t * n_slot + j];
+    // tokens t..M-1 that picked e (token t is always the first); an earlier token picking e means another workgroup owns it
+    uint nm = 1u;
+    uint mt[NT];
+    uint mj[NT];
+    mt[0] = t;
+    mj[0] = j;
+    if (NT > 1u) {
+        for (uint t2 = 0u; t2 < t; t2++)
+            for (uint j2 = 0u; j2 < n_slot; j2++)
+                if (act_u[ids_off + t2 * n_slot + j2] == e) return;
+        for (uint t2 = t + 1u; t2 < M; t2++)
+            for (uint j2 = 0u; j2 < n_slot; j2++)
+                if (act_u[ids_off + t2 * n_slot + j2] == e) { mt[nm] = t2; mj[nm] = j2; nm++; }
+    }
+    uint rin = tid >> 3u;
+    uint lane = tid & 7u;
+    uint row_raw = gl_WorkGroupID.x * 8u + rin;
+    uint row = min(row_raw, N - 1u);
+    // expert address from the table; keep the 4-byte-aligned part as the buffer reference, the low bits in the row offset
+    uint64_t ea = TabRef(base).a[e];
+    base = ea & ~3ul;
+    uint64_t row_b = (ea & 3ul) + uint64_t(row) * uint64_t(rb);
+    // activations are read straight from global memory (vec4, L0-cached and shared by the 8 rows of the workgroup):
+    // no LDS staging => no barrier and full occupancy
+    uint xb4[NT];
+    for (uint n = 0u; n < NT; n++) xb4[n] = (x_off + mt[n] * x_tok + mj[n] * x_slot) >> 2u;
+    float acc[NT];
+    for (uint n = 0u; n < NT; n++) acc[n] = 0.0;
+    for (uint u = lane; u < K / 32u; u += 8u) {
+        float v[32];
+        nc_dq32(base, row_b, W_TYPE, u, v);
+        [[unroll]] for (uint n = 0u; n < NT; n++) {
+            if (n < nm) {
+                float a = acc[n];
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    vec4 x = act4[xb4[n] + u * 8u + i];
+                    a = fma(v[4u * i], x.x, a);
+                    a = fma(v[4u * i + 1u], x.y, a);
+                    a = fma(v[4u * i + 2u], x.z, a);
+                    a = fma(v[4u * i + 3u], x.w, a);
+                }
+                acc[n] = a;
+            }
+        }
+    }
+    for (uint n = 0u; n < NT; n++) {
+        float a = acc[n];
+        a += subgroupShuffleXor(a, 4u);
+        a += subgroupShuffleXor(a, 2u);
+        a += subgroupShuffleXor(a, 1u);
+        if (lane == 0u && row_raw < N && n < nm) {
+            act[y_off + mt[n] * y_tok + mj[n] * y_slot + row_raw] = (mode == 1u) ? relu_clamp_sq(a, lim) : a;
+        }
+    }
+}

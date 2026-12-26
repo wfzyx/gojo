@@ -19,7 +19,8 @@
 
 enum {
     QX_Q4_0 = 2, QX_Q2_K = 10, QX_Q3_K = 11, QX_Q4_K = 12, QX_Q5_K = 13, QX_Q6_K = 14, QX_IQ2_XXS = 16, QX_IQ2_XS = 17,
-    QX_IQ3_XXS = 18, QX_IQ4_NL = 20, QX_IQ3_S = 21, QX_IQ2_S = 22, QX_IQ4_XS = 23,
+    QX_IQ3_XXS = 18, QX_IQ4_NL = 20, QX_IQ3_S = 21, QX_IQ2_S = 22, QX_IQ4_XS = 23, QX_Q2_0 = 42,
+    QX_Q8_0X = 43, // GGML Q8_0 as a raw expert type (internal code: 8 is the dense field-split Q8_0 on the GPU); 34-byte blocks of 32
 };
 
 // types stored as native GGUF blocks (everything but the four field-split fast types)
@@ -34,6 +35,8 @@ static inline int qx_native_bytes(int t) {
     case QX_Q5_K: return 176;
     case QX_Q6_K: return 210;
     case QX_Q4_0: case QX_IQ4_NL: return 144;
+    case QX_Q2_0: return 72; // four 18-byte blocks of 64
+    case QX_Q8_0X: return 272; // eight 34-byte blocks of 32
     case QX_Q2_K: return 84;
     case QX_Q3_K: case QX_IQ3_S: return 110;
     case QX_IQ2_XXS: return 66;
@@ -43,6 +46,10 @@ static inline int qx_native_bytes(int t) {
     default: return 136; // IQ4_XS
     }
 }
+// Raw rows are K/qx_blk_elems(t) native blocks of qx_blk_bytes(t) bytes: K only needs to be a multiple of the block
+// (Q4_0/IQ4_NL 32, Q2_0 64, the others 256), so e.g. a K=640 down projection works for the small-block types.
+static inline int qx_blk_elems(int t) { return t == QX_Q4_0 || t == QX_IQ4_NL || t == QX_Q8_0X ? 32 : t == QX_Q2_0 ? 64 : 256; }
+static inline int qx_blk_bytes(int t) { return qx_native_bytes(t) * qx_blk_elems(t) / 256; }
 static inline int qx_qh_bytes(int t) { return t == QX_Q5_K ? 32 : t == QX_Q6_K ? 64 : 0; }
 static inline int qx_meta_bytes(int t) { return t == QX_IQ4_XS ? 8 : 16; }
 static inline int qx_d2_bytes(int t) { return t == QX_Q6_K ? 2 : 0; }
@@ -247,8 +254,20 @@ static inline float qx_sgn(uint32_t signs, int j) { return (signs >> j) & 1u ? -
 // 8 consecutive grid values of ggml's 64-bit iq2 grids (stored as lo/hi u32 pairs) / one iq3 u32 grid entry
 static inline uint8_t qx_gb(const uint32_t *grid32, int idx, int j) { return (uint8_t)(grid32[idx] >> (8 * j)); }
 
-static inline void qx_deq256(int t, const uint8_t *s, float *y) {
+static inline void qx_deq256_scalar(int t, const uint8_t *s, float *y) {
     switch (t) {
+    case QX_Q2_0:
+        for (int b = 0; b < 4; b++) {
+            const float d = qx_h2f(s + b * 18);
+            for (int j = 0; j < 64; j++) y[b * 64 + j] = (float)((int)((s[b * 18 + 2 + j / 4] >> ((j % 4) * 2)) & 3) - 1) * d;
+        }
+        break;
+    case QX_Q8_0X:
+        for (int b = 0; b < 8; b++) {
+            const float d = qx_h2f(s + b * 34);
+            for (int j = 0; j < 32; j++) y[b * 32 + j] = d * (float)(int8_t)s[b * 34 + 2 + j];
+        }
+        break;
     case QX_Q4_0: case QX_IQ4_NL:
         for (int b = 0; b < 8; b++) {
             const float d = qx_h2f(s + b * 18);
@@ -352,16 +371,99 @@ static inline void qx_deq256(int t, const uint8_t *s, float *y) {
     }
 }
 
+// one small native block (32 elements Q4_0 / IQ4_NL, 64 elements Q2_0) to f32
+static inline void qx_dequant_row_raw_scalar(int t, const uint8_t *s, float *y, int n) {
+    const float d = qx_h2f(s);
+    if (t == QX_Q2_0) {
+        for (int j = 0; j < n; j++) y[j] = (float)((int)((s[2 + j / 4] >> ((j % 4) * 2)) & 3) - 1) * d;
+        return;
+    }
+    if (t == QX_Q8_0X) {
+        for (int j = 0; j < 32; j++) y[j] = d * (float)(int8_t)s[2 + j];
+        return;
+    }
+    for (int j = 0; j < 16; j++) {
+        const int lo = s[2 + j] & 0xF, hi = s[2 + j] >> 4;
+        y[j] = t == QX_Q4_0 ? d * (lo - 8) : d * qx_kvalues_iq4nl[lo];
+        y[16 + j] = t == QX_Q4_0 ? d * (hi - 8) : d * qx_kvalues_iq4nl[hi];
+    }
+}
+
+// ---- AVX2 dequant of IQ2_XXS / IQ2_S / Q2_0: the same f32 values as the scalar code above, bit for bit ----
+// (every element is (db * grid_byte) * (+-1) resp. (float)(q - 1) * d: each step is one correctly rounded f32 op or an
+// exact sign flip, so the vector and scalar results are identical; qwen4exp_kern_test.c checks it.)
+#ifdef __AVX2__
+// 8 grid bytes (one 64-bit iq2 grid entry) x db, with the sign byte `sg` applied (bit j set: element j negative)
+static inline __m256 qx_iq2_w8(const uint32_t *grid32, int gi, __m256 db, uint32_t sg) {
+    const __m256 g = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(grid32 + 2 * gi))));
+    const __m256i sel = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i neg = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int)sg), sel), sel);
+    return _mm256_xor_ps(_mm256_mul_ps(db, g), _mm256_castsi256_ps(_mm256_slli_epi32(neg, 31)));
+}
+
+static inline void qx_deq_iq2xxs_avx2(const uint8_t *s, float *y) {
+    const float d = qx_h2f(s);
+    for (int ib = 0; ib < 8; ib++) {
+        uint32_t a0, a1;
+        memcpy(&a0, s + 2 + 8 * ib, 4);
+        memcpy(&a1, s + 6 + 8 * ib, 4);
+        const __m256 db = _mm256_set1_ps(d * (0.5f + (a1 >> 28)) * 0.25f);
+        for (int l = 0; l < 4; l++)
+            _mm256_storeu_ps(y + 32 * ib + 8 * l, qx_iq2_w8(qx_iq2xxs_grid, (a0 >> (8 * l)) & 255, db, qx_ksigns_iq2xs[(a1 >> (7 * l)) & 127]));
+    }
+}
+
+static inline void qx_deq_iq2s_avx2(const uint8_t *s, float *y) {
+    const float d = qx_h2f(s);
+    for (int ib = 0; ib < 8; ib++)
+        for (int l = 0; l < 4; l++) {
+            const __m256 db = _mm256_set1_ps(d * (0.5f + (l < 2 ? s[74 + ib] & 15 : s[74 + ib] >> 4)) * 0.25f);
+            const int gi = s[2 + 4 * ib + l] | ((s[66 + ib] << (8 - 2 * l)) & 0x300);
+            _mm256_storeu_ps(y + 32 * ib + 8 * l, qx_iq2_w8(qx_iq2s_grid, gi, db, s[34 + 4 * ib + l]));
+        }
+}
+
+// n (multiple of 8) Q2_0 elements of one 18-byte block: (q - 1) * d
+static inline void qx_deq_q20_avx2(const uint8_t *s, float *y, int n) {
+    const __m256 d = _mm256_set1_ps(qx_h2f(s));
+    const __m256i sh = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14), three = _mm256_set1_epi32(3), one = _mm256_set1_epi32(1);
+    for (int j = 0; j < n; j += 8) {
+        uint16_t b;
+        memcpy(&b, s + 2 + j / 4, 2);
+        const __m256i q = _mm256_sub_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(b), sh), three), one);
+        _mm256_storeu_ps(y + j, _mm256_mul_ps(_mm256_cvtepi32_ps(q), d));
+    }
+}
+#endif
+
+static inline void qx_deq256(int t, const uint8_t *s, float *y) {
+#ifdef __AVX2__
+    if (t == QX_IQ2_XXS) { qx_deq_iq2xxs_avx2(s, y); return; }
+    if (t == QX_IQ2_S) { qx_deq_iq2s_avx2(s, y); return; }
+    if (t == QX_Q2_0) { for (int b = 0; b < 4; b++) qx_deq_q20_avx2(s + b * 18, y + b * 64, 64); return; }
+#endif
+    qx_deq256_scalar(t, s, y);
+}
+
+static inline void qx_dequant_row_raw(int t, const uint8_t *s, float *y, int n) {
+#ifdef __AVX2__
+    if (t == QX_Q2_0) { qx_deq_q20_avx2(s, y, n); return; }
+#endif
+    qx_dequant_row_raw_scalar(t, s, y, n);
+}
+
 // Raw types: row of K elements dequantised superblock by superblock, then dotted with the Q8 activation.
 static inline float qx_dot_raw(int t, const uint8_t *base, qx_mat m, int row, int K, qx_act y) {
-    const int nsb = K / 256, bb = qx_native_bytes(t);
-    const uint8_t *src = base + m.qs + (size_t)row * nsb * bb;
+    const int be = qx_blk_elems(t), bb = qx_blk_bytes(t), nblk = K / be;
+    const uint8_t *src = base + m.qs + (size_t)row * nblk * bb;
     __m256 acc = _mm256_setzero_ps();
     float w[256] __attribute__((aligned(32)));
-    for (int sb = 0; sb < nsb; sb++) {
-        qx_deq256(t, src + (size_t)sb * bb, w);
-        for (int g = 0; g < 8; g++) {
-            const int yb = sb * 8 + g;
+    const int ng = be / 32; // 32-element activation groups per block
+    for (int blk = 0; blk < nblk; blk++) {
+        if (be == 256) qx_deq256(t, src + (size_t)blk * bb, w);
+        else qx_dequant_row_raw(t, src + (size_t)blk * bb, w, be);
+        for (int g = 0; g < ng; g++) {
+            const int yb = blk * ng + g;
             __m256 a = _mm256_setzero_ps();
             for (int j = 0; j < 32; j += 8) {
                 const __m256i q = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(y.q + yb * 32 + j)));
@@ -390,8 +492,8 @@ static inline void qx_pf_row(int t, const uint8_t *base, qx_mat m, int row, int 
     const int nsb = K / 256;
     const size_t b = (size_t)row * nsb;
     if (qx_is_raw(t)) {
-        const int bb = qx_native_bytes(t);
-        for (int c = 0; c < nsb * bb; c += 64) _mm_prefetch((const char *)base + m.qs + b * bb + c, _MM_HINT_T0);
+        const int bb = qx_blk_bytes(t), nblk = K / qx_blk_elems(t);
+        for (int c = 0; c < nblk * bb; c += 64) _mm_prefetch((const char *)base + m.qs + (size_t)row * nblk * bb + c, _MM_HINT_T0);
         return;
     }
     for (int c = 0; c < nsb * 128; c += 64) _mm_prefetch((const char *)base + m.qs + b * 128 + c, _MM_HINT_T0);

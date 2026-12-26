@@ -65,6 +65,52 @@ void main() {
         return;
     }
 
+    if (mode == 5u) {
+        // Zero-scratch Q4_K token embedding lookup: dispatch (1, M, 1), local_size_x = 128.
+        uint t = gl_WorkGroupID.y;
+        uint tok = uint(p_tokens[t]);
+        if (tok >= N) return;
+        WRef w = WRef((uint64_t(w_hi) << 32ul) | uint64_t(w_lo));
+        uint n_sb = K >> 8u;
+        uint row_u32 = tok * n_sb * 36u;
+        uint ybase = y_off + t * K;
+        uint pair = tid >> 5u;   // 0..3 (64-elem pair)
+        uint lane = tid & 31u;   // 0..31 (byte within pair)
+        uint sb_lo = pair * 2u;
+        uint sb_hi = sb_lo + 1u;
+        for (uint sb = 0u; sb < n_sb; sb++) {
+            uint ubase = row_u32 + sb * 36u;
+            vec2 dd = unpackHalf2x16(w.u[ubase]);
+            float d = dd.x;
+            float dmin = dd.y;
+            uint s0 = w.u[ubase + 1u];
+            uint s1 = w.u[ubase + 2u];
+            uint s2 = w.u[ubase + 3u];
+            uint sc_lo, mn_lo, sc_hi, mn_hi;
+            if (pair < 2u) {
+                uint sh0 = sb_lo * 8u;
+                uint sh1 = sb_hi * 8u;
+                sc_lo = (s0 >> sh0) & 63u;
+                mn_lo = (s1 >> sh0) & 63u;
+                sc_hi = (s0 >> sh1) & 63u;
+                mn_hi = (s1 >> sh1) & 63u;
+            } else {
+                uint sh0 = (sb_lo - 4u) * 8u;
+                uint sh1 = (sb_hi - 4u) * 8u;
+                sc_lo = ((s2 >> sh0) & 15u) | (((s0 >> (sh0 + 6u)) & 3u) << 4u);
+                mn_lo = ((s2 >> (sh0 + 4u)) & 15u) | (((s1 >> (sh0 + 6u)) & 3u) << 4u);
+                sc_hi = ((s2 >> sh1) & 15u) | (((s0 >> (sh1 + 6u)) & 3u) << 4u);
+                mn_hi = ((s2 >> (sh1 + 4u)) & 15u) | (((s1 >> (sh1 + 6u)) & 3u) << 4u);
+            }
+            uint qw = w.u[ubase + 4u + pair * 8u + (lane >> 2u)];
+            uint qb = (qw >> ((lane & 3u) * 8u)) & 255u;
+            uint ob = ybase + sb * 256u + pair * 64u + lane;
+            act[ob]       = (d * float(sc_lo)) * float(qb & 15u) - (dmin * float(mn_lo));
+            act[ob + 32u] = (d * float(sc_hi)) * float(qb >> 4u)  - (dmin * float(mn_hi));
+        }
+        return;
+    }
+
     uint warp = tid >> 5u;   // 0..3 (4 output rows per WG)
     uint lane = tid & 31u;   // 0..31 (32 lanes per row = 2 Q4_K superblocks = 512 elems per tile)
     uint n = gl_WorkGroupID.x * 4u + warp;

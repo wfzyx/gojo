@@ -1,0 +1,121 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 1) buffer XBuf { float x[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatRO { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FloatWO { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t kv_addr;
+    uint64_t gate_addr;
+    uint64_t dump_addr;
+    uint  op;          // 0 = inject, 1 = dump
+    uint  x_off;       // float offset into XBuf
+    uint  D;           // hidden dim
+    uint  M;           // number of tokens
+    uint  dump_slot;   // 0 = pre-layer, 1 = post-layer
+    float alpha;
+    float tau;
+    float smooth_temp;
+    float eps;
+    float inv_sqrt_d;
+} pc;
+
+shared float s_red[8];
+shared float s_gate;
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = v;
+    barrier();
+    float tot = 0.0;
+    if (gl_LocalInvocationID.x == 0u) {
+        uint n_sg = (256u + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+        for (uint i = 0u; i < n_sg; ++i) tot += s_red[i];
+        s_red[0] = tot;
+    }
+    barrier();
+    return s_red[0];
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint D = pc.D;
+    uint xb = pc.x_off + t * D;
+
+    if (pc.op == 1u) {
+        FloatWO dump_out = FloatWO(pc.dump_addr);
+        uint db = (pc.dump_slot * pc.M + t) * D;
+        for (uint d = tid; d < D; d += 256u) {
+            dump_out.v[db + d] = x[xb + d];
+        }
+        return;
+    }
+
+    // op == 0: gated Engram residual injection
+    if (pc.alpha == 0.0) return;
+
+    FloatRO kv = FloatRO(pc.kv_addr);
+    uint stride = 2u * D + 1u;
+    uint kvb = t * stride;
+    float keep = kv.v[kvb + 2u * D];
+    if (keep <= 0.0) return;
+
+    float sx2 = 0.0;
+    float sk2 = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+        float xv = x[xb + d];
+        float kv_k = kv.v[kvb + d];
+        sx2 += xv * xv;
+        sk2 += kv_k * kv_k;
+    }
+    float sum_x2 = wg_sum(sx2);
+    float sum_k2 = wg_sum(sk2);
+
+    float inv_x = inversesqrt(sum_x2 / float(D) + pc.eps);
+    float inv_k = inversesqrt(sum_k2 / float(D) + pc.eps);
+
+    FloatRO w_gate = FloatRO(pc.gate_addr);
+    float sdot = 0.0;
+    for (uint d = tid; d < D; d += 256u) {
+        float xn = x[xb + d] * inv_x;
+        float kn = kv.v[kvb + d] * inv_k;
+        sdot += xn * kn * w_gate.v[d];
+    }
+    float dot = wg_sum(sdot) * pc.inv_sqrt_d;
+
+    if (tid == 0u) {
+        float mag = sqrt(max(abs(dot), 1e-6));
+        float signed_v = (dot < 0.0) ? -mag : mag;
+        float g = 1.0 / (1.0 + exp(-signed_v));
+        float g_thr = 0.0;
+        if (pc.smooth_temp > 0.0) {
+            float z = (g - pc.tau) / pc.smooth_temp;
+            float sig = (z >= 0.0) ? (1.0 / (1.0 + exp(-z))) : (exp(z) / (1.0 + exp(z)));
+            const float rect_s0 = 1.0 / (1.0 + exp(3.5));
+            const float rect_scale = 1.0 / (1.0 - rect_s0);
+            const float rect_bias = -rect_s0 / (1.0 - rect_s0);
+            float ind = clamp(rect_scale * sig + rect_bias, 0.0, 1.0);
+            g_thr = clamp(g * ind, 0.0, 1.0);
+        } else {
+            g_thr = clamp(g - pc.tau, 0.0, 1.0);
+        }
+        s_gate = g_thr * pc.alpha * keep;
+    }
+    barrier();
+
+    float ge = s_gate;
+    if (ge <= 0.0) return;
+
+    uint vb = kvb + D;
+    for (uint d = tid; d < D; d += 256u) {
+        x[xb + d] += ge * kv.v[vb + d];
+    }
+}

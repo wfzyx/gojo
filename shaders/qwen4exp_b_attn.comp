@@ -1,34 +1,35 @@
 #version 450
-// Qwen4 prefill, full-attention layer step 2: causal attention of token tok (8 query heads of kv head h) over the
-// cache positions 0 .. p_pos + tok, online softmax; out = softmax(q k) v * sigmoid(gate) as f16 rows of 4096.
+// Qwen4 prefill, full-attention layer step 2: causal attention of token tok (QGQA query heads of kv head h) over the
+// cache positions 0 .. p_pos + tok, online softmax; out = softmax(q k) v * sigmoid(gate) as f16 rows of QNH * 256.
 // WG = (h, tok), 8 subgroups of 32 striding over the keys, lane owns 8 dims. Grid (2, n).
 #include "common.glsl"
 #include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint qkv_off, k_off, v_off, cap; uint out_off, pos_add, pad1, pad2; } pc;
-shared float qn[8][256];
-shared float wm[8][8], wl[8][8];
+const uint QKV_LD = QNH * 512u + 2u * QNKV * 256u; // qkv row: per query head [q 256 | gate 256], then k, then v
+shared float qn[QGQA][256];
+shared float wm[QGQA][8], wl[QGQA][8];
 shared float wo[8][256];
 void main() {
     const uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, tok = gl_WorkGroupID.y;
     const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
-    const uint row = pc.qkv_off + tok * 9216u;
-    [[unroll]] for (uint g = 0; g < 8; g++) qn[g][t] = act[row + (h * 8u + g) * 512u + t];
+    const uint row = pc.qkv_off + tok * QKV_LD;
+    [[unroll]] for (uint g = 0; g < QGQA; g++) qn[g][t] = act[row + (h * QGQA + g) * 512u + t];
     barrier();
     const uint n = p_pos + pc.pos_add + tok + 1u;
     const uint kb0 = n > pc.cap ? n - pc.cap : 0u;
-    float q[8][8];
-    [[unroll]] for (uint g = 0; g < 8; g++) [[unroll]] for (uint e = 0; e < 8; e++) q[g][e] = qn[g][lane * 8u + e];
-    float m[8], l[8], o[8][8];
-    [[unroll]] for (uint g = 0; g < 8; g++) { m[g] = -1e30; l[g] = 0.0; [[unroll]] for (uint e = 0; e < 8; e++) o[g][e] = 0.0; }
+    float q[QGQA][8];
+    [[unroll]] for (uint g = 0; g < QGQA; g++) [[unroll]] for (uint e = 0; e < 8; e++) q[g][e] = qn[g][lane * 8u + e];
+    float m[QGQA], l[QGQA], o[QGQA][8];
+    [[unroll]] for (uint g = 0; g < QGQA; g++) { m[g] = -1e30; l[g] = 0.0; [[unroll]] for (uint e = 0; e < 8; e++) o[g][e] = 0.0; }
     for (uint j = kb0 + warp; j < n; j += 8u) {
         const uint slot = j % pc.cap;
-        const uint kb2 = (pc.k_off + (slot * 2u + h) * 256u + lane * 8u) / 4u;
-        const uint vb2 = (pc.v_off + (slot * 2u + h) * 256u + lane * 8u) / 4u;
+        const uint kb2 = (pc.k_off + (slot * QNKV + h) * 256u + lane * 8u) / 4u;
+        const uint vb2 = (pc.v_off + (slot * QNKV + h) * 256u + lane * 8u) / 4u;
         const f16vec4 k0 = kv4[kb2], k1 = kv4[kb2 + 1u], v0 = kv4[vb2], v1 = kv4[vb2 + 1u];
         const float kk[8] = float[8](k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w);
         const float vv[8] = float[8](v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
-        [[unroll]] for (uint g = 0; g < 8; g++) {
+        [[unroll]] for (uint g = 0; g < QGQA; g++) {
             float d = 0.0;
             [[unroll]] for (uint e = 0; e < 8; e++) d += q[g][e] * kk[e];
             const float sc = subgroupAdd(d);
@@ -39,16 +40,16 @@ void main() {
             m[g] = mn;
         }
     }
-    [[unroll]] for (uint g = 0; g < 8; g++) if (lane == 0) { wm[g][warp] = m[g]; wl[g][warp] = l[g]; }
-    [[unroll]] for (uint g = 0; g < 8; g++) {
+    [[unroll]] for (uint g = 0; g < QGQA; g++) if (lane == 0) { wm[g][warp] = m[g]; wl[g][warp] = l[g]; }
+    [[unroll]] for (uint g = 0; g < QGQA; g++) {
         [[unroll]] for (uint e = 0; e < 8; e++) wo[warp][lane * 8u + e] = o[g][e];
         barrier();
         float M = -1e30;
         for (uint w = 0; w < 8u; w++) M = max(M, wm[g][w]);
         float L = 0.0, O = 0.0;
         for (uint w = 0; w < 8u; w++) { const float c = exp(wm[g][w] - M); L += wl[g][w] * c; O += wo[w][t] * c; }
-        const uint hq = h * 8u + g;
-        act_h[pc.out_off + tok * 4096u + hq * 256u + t] = float16_t(O / L * sigmoid_f(act[row + hq * 512u + 256u + t]));
+        const uint hq = h * QGQA + g;
+        act_h[pc.out_off + tok * (QNH * 256u) + hq * 256u + t] = float16_t(O / L * sigmoid_f(act[row + hq * 512u + 256u + t]));
         barrier();
     }
 }

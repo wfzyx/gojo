@@ -59,6 +59,14 @@ void main() {
                 float w = (w_off == 0xFFFFFFFFu) ? 1.0 : w_f32[w_off + i];
                 act[cb + i] = act[bb + i] + act[ab + i] * inv * w;
             }
+        } else if ((p3 & 4u) != 0u) {
+            // p3 bit 2: also write the (clamped) f16 copy of the row at act_h[p2 + t * D + i] (fused to_f16 for tensor-core matvecs)
+            for (uint i = tid; i < D; i += 256u) {
+                float w = (w_off == 0xFFFFFFFFu) ? 1.0 : w_f32[w_off + i];
+                float y = act[ab + i] * inv * w;
+                act[cb + i] = y;
+                act_h[p2 + t * D + i] = float16_t(clamp(y, -65504.0, 65504.0));
+            }
         } else {
             for (uint i = tid; i < D; i += 256u) {
                 float w = (w_off == 0xFFFFFFFFu) ? 1.0 : w_f32[w_off + i];
@@ -82,7 +90,9 @@ void main() {
         if (idx < p0) {
             float g = act[a_off + t * p0 + idx];
             float u = act[b_off + t * p0 + idx];
-            act[c_off + t * p0 + idx] = (op == 2u ? silu(g) : gelu_tanh(g)) * u;
+            float y = (op == 2u ? silu(g) : gelu_tanh(g)) * u;
+            act[c_off + t * p0 + idx] = y;
+            if ((p3 & 4u) != 0u) act_h[p2 + t * p0 + idx] = float16_t(clamp(y, -65504.0, 65504.0)); // fused to_f16 at p2
         }
         return;
     }

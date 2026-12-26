@@ -1,0 +1,44 @@
+#version 460
+// Hy4.1-flash: F32 matrix x f32 activations, Y[t][n] = dot(W[n][:], X[t][:]).
+// generic_mv decodes bytes one element at a time and is ~50x too slow for the F32 side matrices (router, iHC fn, indexer proj).
+// One workgroup per (row n, token t); coalesced reads of the row and the activation, one subgroup reduce.
+// Every lane adds its elements (k = tid, tid + 256, ...) in ascending order, as the plain strided loop does: 8 loads of the
+// lane are in flight before it accumulates, but the floating point result does not change.
+// Push constants match generic_mv: (addr lo, addr hi, type, N, K, x_off, y_off, ...).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { float f[]; };
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint w_lo, w_hi, w_type, N, K, x_off, y_off;
+};
+
+shared float red_sh[32];
+
+void main() {
+    const uint n = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    WRef w = WRef(uint64_t(w_lo) | (uint64_t(w_hi) << 32));
+    const uint wb = n * K, xb = x_off + t * K;
+    float s = 0.0;
+    for (uint k0 = tid; k0 < K; k0 += 2048u) {
+        float wv[8], xv[8];
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            const uint k = k0 + 256u * j;
+            wv[j] = k < K ? w.f[wb + k] : 0.0;
+            xv[j] = k < K ? act[xb + k] : 0.0;
+        }
+        [[unroll]] for (uint j = 0u; j < 8u; j++) if (k0 + 256u * j < K) s += wv[j] * xv[j];
+    }
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0) red_sh[gl_SubgroupID] = s;
+    barrier();
+    if (tid == 0u) {
+        float r = 0.0;
+        for (uint i = 0; i < gl_NumSubgroups; i++) r += red_sh[i];
+        act[y_off + t * N + n] = r;
+    }
+}

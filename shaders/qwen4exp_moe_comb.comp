@@ -13,7 +13,7 @@ void main() {
     const uint mb = pc.mb_resp + gl_WorkGroupID.z * QX_MB;
     const uint ncpu = floatBitsToUint(act[sel + QS_NCPU]), zmask = floatBitsToUint(act[sel + QS_ZC]);
     float y = act[pc.ysh_off + fo + i];
-    [[unroll]] for (uint k = 0; k < 8; k++) {
+    [[unroll]] for (uint k = 0; k < QTOPK; k++) {
         const uint id = floatBitsToUint(act[sel + QS_IDS + k]);
         if (qx_exp_addr(pc.tbl_off, id, zmask, k) != 0ul) y += act[pc.ypart_off + fo + k * QE + i];
     }

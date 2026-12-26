@@ -1,5 +1,5 @@
 #version 450
-// Chunk-verify matvec on tensor cores, register-direct with 16-byte loads and a quad transpose: C[t, r] = sum_k X[t, k] W[r, k], t < M <= 8 (Q4_0, repacked).
+// Chunk-verify matvec on tensor cores, register-direct with 16-byte loads and a quad transpose: C[t, r] = sum_k X[t, k] W[r, k], t < M <= 8 * NT (Q4_0, repacked).
 // No shared-memory staging: each lane dequantizes straight into its A-fragment registers, assuming NVIDIA's
 // mma.m16n8k16 layout (lane = 4g + c holds rows g, g+8 at k columns 2c, 2c+1, 2c+8, 2c+9 of each 16-k half;
 // element order a[0..7] = (g, 2c..2c+1), (g, 2c+8..2c+9), (g+8, 2c..2c+1), (g+8, 2c+8..2c+9), as measured by
@@ -18,6 +18,7 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint EPI = 0;    // 0: f32 store, 1: swiglu (rows r and r+N) -> f16,
                                                // 2: LFM short conv over rows [b r | c r+N | x r+2N] -> f16
 layout(constant_id = 1) const uint U = 4;      // Q4 blocks per warp step
+layout(constant_id = 2) const uint NT = 1;     // 8-token column tiles (2: up to 16 tokens)
 
 layout(push_constant) uniform PC {
     uint M, N, K, a_off;          // a_off in halves
@@ -28,7 +29,7 @@ layout(push_constant) uniform PC {
 
 const uint NW = 8;
 const uint NP = EPI == 1 ? 2 : (EPI == 2 ? 3 : 1);
-shared float red[NW][NP][16 * 8];
+shared float red[NW][NP][16 * 8 * NT];
 
 #define FA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define FB coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
@@ -52,8 +53,8 @@ void main() {
         rlo[p] = min(r0 + g, pc.N - 1) + p * pc.N;
         rhi[p] = min(r0 + g + 8, pc.N - 1) + p * pc.N;
     }
-    FC acc[NP];
-    [[unroll]] for (uint p = 0; p < NP; p++) acc[p] = FC(0.0);
+    FC acc[NP][NT];
+    [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint nt = 0; nt < NT; nt++) acc[p][nt] = FC(0.0);
 
     for (uint kb = kb0; kb < kb1; kb += 4) {
         // lane c of quad g loads the whole block kb + c of rows g and g + 8 (16-byte loads); scales per block
@@ -69,9 +70,10 @@ void main() {
                 D[p][1][j] = b < kb1 ? w_f16[pc.d_off + rhi[p] * nb + bj] : float16_t(0.0);
             }
         }
-        FB xb[8];
-        [[unroll]] for (uint f = 0; f < 8; f++)
-            coopMatLoad(xb[f], act_h, pc.a_off + min(kb + f / 2, kb1 - 1) * 32 + (f & 1u) * 16, pc.lda, gl_CooperativeMatrixLayoutColumnMajor);
+        FB xb[NT][8];
+        [[unroll]] for (uint nt = 0; nt < NT; nt++)
+            [[unroll]] for (uint f = 0; f < 8; f++)
+                coopMatLoad(xb[nt][f], act_h, pc.a_off + nt * 8 * pc.lda + min(kb + f / 2, kb1 - 1) * 32 + (f & 1u) * 16, pc.lda, gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for (uint p = 0; p < NP; p++) {
             // per row half: P[m] = halfwords m and 4 + m of this lane's block (bytes 2m, 2m+1, 2m+8, 2m+9);
             // a 4x4 quad transpose (two xor-shuffle stages) gives lane c the P[c] of blocks kb .. kb + 3
@@ -100,7 +102,8 @@ void main() {
                     T[rh][(c1 ^ 1u) * 2 + j0] = other;
                 }
             }
-            FH h16 = FH(0.0);
+            FH h16[NT];
+            [[unroll]] for (uint nt = 0; nt < NT; nt++) h16[nt] = FH(0.0);
             [[unroll]] for (uint j = 0; j < 4; j++) {
                 if (kb + j >= kb1) break;
                 const f16vec2 ddl = f16vec2(D[p][0][j]), ddh = f16vec2(D[p][1][j]);
@@ -114,14 +117,15 @@ void main() {
                     const f16vec2 e3 = nib2((H >> (16 + s4)) & 0xFu, (H >> (24 + s4)) & 0xFu, ddh);
                     a[0] = e0.x; a[1] = e0.y; a[2] = e2.x; a[3] = e2.y;
                     a[4] = e1.x; a[5] = e1.y; a[6] = e3.x; a[7] = e3.y;
-                    h16 = coopMatMulAdd(a, xb[j * 2 + c16], h16);
+                    [[unroll]] for (uint nt = 0; nt < NT; nt++) h16[nt] = coopMatMulAdd(a, xb[nt][j * 2 + c16], h16[nt]);
                 }
-                if ((j & 1u) == 1u) { acc[p] = acc[p] + FC(h16); h16 = FH(0.0); }
+                if ((j & 1u) == 1u) [[unroll]] for (uint nt = 0; nt < NT; nt++) { acc[p][nt] = acc[p][nt] + FC(h16[nt]); h16[nt] = FH(0.0); }
             }
-            acc[p] = acc[p] + FC(h16);
+            [[unroll]] for (uint nt = 0; nt < NT; nt++) acc[p][nt] = acc[p][nt] + FC(h16[nt]);
         }
     }
-    [[unroll]] for (uint p = 0; p < NP; p++) coopMatStore(acc[p], red[warp][p], 0, 8, gl_CooperativeMatrixLayoutRowMajor);
+    [[unroll]] for (uint p = 0; p < NP; p++)
+        [[unroll]] for (uint nt = 0; nt < NT; nt++) coopMatStore(acc[p][nt], red[warp][p], nt * 128, 8, gl_CooperativeMatrixLayoutRowMajor);
     barrier();
     if (EPI == 2) {
         // one thread per channel: causal depthwise conv (L = 7) over [state(6), b*x of tokens 0..M-1]
@@ -132,8 +136,9 @@ void main() {
             [[unroll]] for (uint k = 0; k < 7; k++) w7[k] = w_f32[pc.convw_off + ch * 7 + k];
             for (uint t = 0; t < pc.M; t++) {
                 float bs = 0.0, cs = 0.0, xs = 0.0;
+                const uint ri = (t >> 3) * 128 + r * 8 + (t & 7u);
                 [[unroll]] for (uint w = 0; w < NW; w++) {
-                    bs += red[w][0][r * 8 + t]; cs += red[w][min(1u, NP - 1)][r * 8 + t]; xs += red[w][NP - 1][r * 8 + t];
+                    bs += red[w][0][ri]; cs += red[w][min(1u, NP - 1)][ri]; xs += red[w][NP - 1][ri];
                 }
                 win[6] = bs * xs;
                 float conv = 0.0;
@@ -144,11 +149,11 @@ void main() {
         }
         return;
     }
-    if (gl_LocalInvocationID.x < 128) {
-        const uint e = gl_LocalInvocationID.x, r = e >> 3, t = e & 7u;
+    if (gl_LocalInvocationID.x < 128 * NT) {
+        const uint e = gl_LocalInvocationID.x, r = (e >> 3) & 15u, t = (e & 7u) + (e >> 7) * 8;
         if (t < pc.M && r0 + r < pc.N) {
             float gs = 0.0, us = 0.0;
-            [[unroll]] for (uint w = 0; w < NW; w++) { gs += red[w][0][r * 8 + t]; if (EPI == 1) us += red[w][NP - 1][r * 8 + t]; }
+            [[unroll]] for (uint w = 0; w < NW; w++) { gs += red[w][0][e]; if (EPI == 1) us += red[w][NP - 1][e]; }
             if (EPI == 0) act[pc.c_off + t * pc.ldc + r0 + r] = gs;
             else act_h[pc.c_off + t * pc.ldc + r0 + r] = float16_t(silu(gs) * us);
         }

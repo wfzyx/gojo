@@ -2,8 +2,8 @@
 // Fast hardware dp4a (Q8_0 x pre-quantized Q8_1) tiled multi-token matmul, Q8_1 quantizer, and Q8_0 row lookup.
 //
 // Dispatch:
-//   mode == 0 (matmul, write):      ((N + 3) / 4, 1, 1), local_size_x = 128  (reads Q8_1 from x_off=xq, aux=xd)
-//   mode == 1 (matmul, add to Y):   ((N + 3) / 4, 1, 1), local_size_x = 128  (reads Q8_1 from x_off=xq, aux=xd)
+//   mode == 0 (matmul, write):      ((N + 4*RR - 1) / (4*RR), 1, 1), local_size_x = 128  (reads Q8_1 from x_off=xq, aux=xd)
+//   mode == 1 (matmul, add to Y):   ((N + 4*RR - 1) / (4*RR), 1, 1), local_size_x = 128  (reads Q8_1 from x_off=xq, aux=xd)
 //   mode == 3 (Q8_0 embed lookup):  (1, 1, 1), local_size_x = 128            (row = act_u[aux] -> f32 at y_off)
 //   mode == 4 (quantize f32->Q8_1): ((K / 512 + 0), M, 1) i.e. ((K + 511) / 512, M, 1), local_size_x = 128
 //                                   reads f32 act[x_off + t*K], writes packed i8x4 to act_u[y_off + t*(K/4)]
@@ -13,6 +13,7 @@
 
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint BM = 1;
+layout(constant_id = 1) const uint RR = 1; // output rows per warp (x4 warps per workgroup): amortizes the activation staging
 
 layout(push_constant) uniform PC {
     uint qs_off;   // uvec4 offset of repacked int8 qs in w_u4[]
@@ -88,22 +89,34 @@ void main() {
         return;
     }
 
-    uint warp = tid >> 5u;   // 0..3 (4 output rows per WG)
+    uint warp = tid >> 5u;   // 0..3 (4 output rows per WG per RR step)
     uint lane = tid & 31u;   // 0..31 (32 lanes per row = 16 Q8_0 blocks = 512 elems per tile)
-    uint n = gl_WorkGroupID.x * 4u + warp;
+    uint nrow0 = gl_WorkGroupID.x * (4u * RR) + warp;
 
     uint nb = K >> 5u;
     uint n_half = nb << 1u;
-    uint qrow = qs_off + n * n_half;
-    uint drow = d_off + n * nb;
     uint xq_stride = K >> 2u;
     uint xd_stride = nb;
     uint ys = (y_stride != 0u) ? y_stride : N;
 
-    float acc[BM];
-    [[unroll]] for (uint t = 0u; t < BM; t++) acc[t] = 0.0;
+    float acc[RR][BM];
+    [[unroll]] for (uint r = 0u; r < RR; r++)
+        [[unroll]] for (uint t = 0u; t < BM; t++) acc[r][t] = 0.0;
 
     for (uint k_base = 0u; k_base < K; k_base += 512u) {
+        // weights first: independent of the staging barrier, so their latency overlaps it
+        uint h = (k_base >> 4u) + lane;
+        uvec4 q[RR];
+        float wd[RR];
+        [[unroll]] for (uint r = 0u; r < RR; r++) {
+            uint n = nrow0 + r * 4u;
+            q[r] = uvec4(0u);
+            wd[r] = 0.0;
+            if (n < N && h < n_half) {
+                q[r] = w_u4[qs_off + n * n_half + h];
+                wd[r] = float(w_f16[d_off + n * nb + (h >> 1u)]);
+            }
+        }
         uint k4 = k_base >> 2u;
         uint k_rem4 = min(128u, (K - k_base) >> 2u);
         if (tid < k_rem4) {
@@ -119,46 +132,49 @@ void main() {
         }
         barrier();
 
-        uint h = (k_base >> 4u) + lane;
-        if (n < N && h < n_half) {
-            float wd = float(w_f16[drow + (h >> 1u)]);
-            uvec4 q = w_u4[qrow + h];
+        if (h < n_half) {
             uint blk = lane >> 1u;
             uint s0 = lane << 2u;
             [[unroll]] for (uint t = 0u; t < BM; t++) {
-                int idot = dotPacked4x8EXT(int(q.x), int(s_xq[t][s0 + 0u]))
-                         + dotPacked4x8EXT(int(q.y), int(s_xq[t][s0 + 1u]))
-                         + dotPacked4x8EXT(int(q.z), int(s_xq[t][s0 + 2u]))
-                         + dotPacked4x8EXT(int(q.w), int(s_xq[t][s0 + 3u]));
-                acc[t] += float(idot) * (wd * s_xd[t][blk]);
+                uvec4 xv = uvec4(s_xq[t][s0 + 0u], s_xq[t][s0 + 1u], s_xq[t][s0 + 2u], s_xq[t][s0 + 3u]);
+                float xs = s_xd[t][blk];
+                [[unroll]] for (uint r = 0u; r < RR; r++) {
+                    int idot = dotPacked4x8EXT(int(q[r].x), int(xv.x))
+                             + dotPacked4x8EXT(int(q[r].y), int(xv.y))
+                             + dotPacked4x8EXT(int(q[r].z), int(xv.z))
+                             + dotPacked4x8EXT(int(q[r].w), int(xv.w));
+                    acc[r][t] += float(idot) * (wd[r] * xs);
+                }
             }
         }
         barrier();
     }
 
-    if (n >= N) return;
-
-    if (gl_SubgroupSize == 32u) {
-        [[unroll]] for (uint t = 0u; t < BM; t++) {
-            float tot = subgroupAdd(acc[t]);
-            if (lane == 0u) {
-                uint idx = y_off + t * ys + n;
-                if (mode == 1u) act[idx] += tot;
-                else act[idx] = tot;
+    [[unroll]] for (uint r = 0u; r < RR; r++) {
+        uint n = nrow0 + r * 4u;
+        if (gl_SubgroupSize == 32u) {
+            [[unroll]] for (uint t = 0u; t < BM; t++) {
+                float tot = subgroupAdd(acc[r][t]);
+                if (lane == 0u && n < N) {
+                    uint idx = y_off + t * ys + n;
+                    if (mode == 1u) act[idx] += tot;
+                    else act[idx] = tot;
+                }
             }
-        }
-    } else {
-        [[unroll]] for (uint t = 0u; t < BM; t++) {
-            s_red[warp][lane] = acc[t];
-            barrier();
-            if (lane == 0u) {
-                float tot = 0.0;
-                for (uint i = 0u; i < 32u; i++) tot += s_red[warp][i];
-                uint idx = y_off + t * ys + n;
-                if (mode == 1u) act[idx] += tot;
-                else act[idx] = tot;
+        } else {
+            [[unroll]] for (uint t = 0u; t < BM; t++) {
+                s_red[warp][lane] = acc[r][t];
+                barrier();
+                if (lane == 0u && n < N) {
+                    float tot = 0.0;
+                    for (uint i = 0u; i < 32u; i++) tot += s_red[warp][i];
+                    uint idx = y_off + t * ys + n;
+                    if (mode == 1u) act[idx] += tot;
+                    else act[idx] = tot;
+                }
+                barrier();
             }
-            barrier();
         }
     }
+
 }

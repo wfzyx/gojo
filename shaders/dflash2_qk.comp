@@ -1,0 +1,77 @@
+#version 460
+// DFlash 2 drafter (hd == 128, NeoX RoPE) fused per-head RMSNorm + RoPE, replacing generic_ops op 4 / op 5 dispatches.
+//   mode 0: Q and K of the block in one dispatch, grid (n_head + n_kv, B); in place on act[] (q_off / k_off).
+//   mode 1: KV injection of every layer in one dispatch, grid (n_kv, M, n_layer): K norm + RoPE of layer l's K slot
+//           (k_off + l * slot), then K (f16) and V (f16) into that layer's context ring buffer at slot (p_pos + token) % kv_cap.
+// Math and operation order match generic_ops op 4 (one thread per element, 4 subgroups of 32).
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+    uint  mode, q_off, k_off, v_off;
+    uint  n_head, n_kv, slot, kv_cap;
+    float rope_base, eps;
+    uint  qn, kn;                 // mode 0: q_norm / k_norm weight offsets (f32 units in w_f32[])
+    uint  lt[18];                 // mode 1: per layer (k_norm, ck_off, cv_off)
+};
+
+shared float s_red[4];
+shared float xs[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tok = gl_WorkGroupID.y;
+    uint base, wo, nh;
+    uint vb = 0u;
+    uint ck = 0u, cv = 0u;
+    bool inject = mode == 1u;
+    if (!inject) {
+        bool isq = gl_WorkGroupID.x < n_head;
+        uint head = isq ? gl_WorkGroupID.x : gl_WorkGroupID.x - n_head;
+        nh = isq ? n_head : n_kv;
+        base = (isq ? q_off : k_off) + tok * nh * 128u + head * 128u;
+        wo = isq ? qn : kn;
+    } else {
+        uint l = gl_WorkGroupID.z;
+        uint head = gl_WorkGroupID.x;
+        nh = n_kv;
+        base = k_off + l * slot + tok * nh * 128u + head * 128u;
+        vb = v_off + l * slot + tok * nh * 128u + head * 128u;
+        wo = lt[3u * l];
+        uint sl = (p_pos + tok) % kv_cap;
+        ck = lt[3u * l + 1u] + sl * nh * 128u + head * 128u;
+        cv = lt[3u * l + 2u] + sl * nh * 128u + head * 128u;
+    }
+
+    float v = act[base + tid];
+    float ss = subgroupAdd(v * v);
+    if (subgroupElect()) s_red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < 4u; s++) tot += s_red[s];
+    float inv = inversesqrt(tot / 128.0 + eps);
+    xs[tid] = v * inv * w_f32[wo + tid];
+    barrier();
+
+    if (tid < 64u) {
+        float freq = pow(rope_base, -float(2u * tid) / 128.0);
+        float ang = float(p_pos + tok) * freq;
+        float cs = cos(ang);
+        float sn = sin(ang);
+        float x0 = xs[tid];
+        float x1 = xs[tid + 64u];
+        float y0 = x0 * cs - x1 * sn;
+        float y1 = x0 * sn + x1 * cs;
+        if (!inject) {
+            act[base + tid] = y0;
+            act[base + tid + 64u] = y1;
+        } else {
+            kv[ck + tid] = float16_t(y0);
+            kv[ck + tid + 64u] = float16_t(y1);
+        }
+    }
+    if (inject) {
+        kv[cv + tid] = float16_t(act[vb + tid]);
+    }
+}

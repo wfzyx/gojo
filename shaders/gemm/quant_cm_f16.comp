@@ -29,7 +29,7 @@ const uint SB_BYTES =
     (W_TYPE == 13u) ? 176u : (W_TYPE == 14u) ? 210u : (W_TYPE == 8u) ? 272u :
     (W_TYPE == 20u || W_TYPE == 2u) ? 144u : (W_TYPE == 11u || W_TYPE == 21u) ? 110u :
     (W_TYPE == 10u) ? 84u : (W_TYPE == 16u) ? 66u : (W_TYPE == 17u) ? 74u :
-    (W_TYPE == 22u) ? 82u : (W_TYPE == 18u) ? 98u : 136u;
+    (W_TYPE == 22u) ? 82u : (W_TYPE == 18u) ? 98u : (W_TYPE == 30u) ? 512u : 136u;
 
 #include "iq_grids.glsl"
 
@@ -252,6 +252,15 @@ void dequant_half(uint64_t sbp, uint h, uint wk, uint wdst) {
             const int q1 = int((u >> 8u) & 255u) - int(((u >> 8u) & 128u) << 1u);
             v[2u * i]      = d * float(q0);
             v[2u * i + 1u] = d * float(q1);
+        }
+    } else if (W_TYPE == 30u) {
+        // BF16: 256 elems = 128 u32 words (two bf16 each) per superblock; this thread owns 16 words = 32 elems.
+        const uint wbase_u = h * 64u + wk * 16u;
+        WRefU pu = WRefU(sbp);
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            const uint w = pu.v[wbase_u + i];
+            v[2u * i]      = uintBitsToFloat((w & 0xFFFFu) << 16u);
+            v[2u * i + 1u] = uintBitsToFloat(w & 0xFFFF0000u);
         }
     } else if (W_TYPE == 20u || W_TYPE == 2u) {
         // IQ4_NL / Q4_0: 8 blocks of 32 elems / 18 B per superblock: f16 d, 16 qs bytes (low nibbles -> 0..15, high -> 16..31)

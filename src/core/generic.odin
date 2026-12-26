@@ -173,6 +173,7 @@ GenModel :: struct {
 	act:          GenAct,
 	p_mv, p_ops, p_attn: Pipeline,
 	fw:           FreeWeights,
+	engram:       EngramSidecar,
 	work_cb:      vk.CommandBuffer,
 	pos:          u32,
 	// Opt-in (set before generic_load): route weight matmuls through gemm_mat (cooperative-matrix / dp4a kernels for
@@ -761,6 +762,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	m.p_ops = pipeline_create(ctx, "generic_ops", SPV_GEN_OPS)
 	m.p_attn = pipeline_create(ctx, "generic_attn", SPV_GEN_ATTN)
 	freeweights_pipeline(&m.fw, ctx)
+	engram_maybe_init(&m.engram, ctx, path, m.n_embd, ubatch)
 	m.work_cb = cmd_alloc(ctx)
 	generic_reset(m)
 	return true
@@ -768,6 +770,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 
 generic_reset :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_reset(m); return}
+	engram_reset(&m.engram)
 	m.pos = 0
 	cb := m.work_cb
 	cmd_begin(m.ctx, cb, true)
@@ -1159,7 +1162,9 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 	}
 
 	// 2a. GPU-resident layers [0 .. n_gpu - 1]
+	engram_prepare(&m.engram, toks)
 	for il in 0 ..< int(m.n_gpu) {
+		if m.engram.enabled && il == m.engram.inj_layer do engram_record_dump(&m.engram, cb, a.x, M, 0)
 		L := &m.layers[il]
 		gen_rmsnorm(m, cb, a.x, a.xn, L.attn_norm, m.n_embd, M)
 
@@ -1274,6 +1279,10 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 
 		// Always-on freeweights orthogonal projection (0 dispatches if no map loaded)
 		freeweights_apply(&m.fw, cb, c, il, a.x, m.n_embd, M)
+		if m.engram.enabled && il == m.engram.inj_layer {
+			engram_record_dump(&m.engram, cb, a.x, M, 1)
+			engram_record_inject(&m.engram, cb, a.x, M)
+		}
 	}
 
 	// 2b. CPU-offloaded dense layers [n_gpu .. n_layer - 1] (only 1 PCIe round-trip per step!)
@@ -1317,6 +1326,7 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 	vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
 	cmd_end(cb)
 	submit_wait(c, cb)
+	engram_flush_dump(&m.engram, M)
 	m.pos += M
 	n_out := int(all_logits ? M * m.n_vocab : m.n_vocab)
 	out := slice.reinterpret([]f32, m.io.mapped[:n_out * 4])
@@ -1387,6 +1397,7 @@ generic_save_state :: proc(m: ^GenModel, restore: bool) {
 
 generic_destroy :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_destroy(m); return}
+	engram_destroy(&m.engram)
 	gemm_mt12_destroy(&m.gemm.mt12)
 	buffer_destroy(m.ctx, &m.weights)
 	buffer_destroy(m.ctx, &m.acts)
@@ -1467,6 +1478,28 @@ cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args, mm: ServeMM = {}) {
 			gm := (^GenModel)(ud)
 			tk := [1]i32{id}
 			return i32(gen_argmax(generic_forward(gm, tk[:], false)))
+		},
+		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {
+			gm := (^GenModel)(ud)
+			logits: []f32
+			for off := 0; off < len(toks); off += int(gm.ubatch) {
+				end := min(off + int(gm.ubatch), len(toks))
+				logits = generic_forward(gm, toks[off:end], false)
+			}
+			return logits
+		},
+		decode_logits = proc(ud: rawptr, id: i32) -> []f32 {
+			tk := [1]i32{id}
+			return generic_forward((^GenModel)(ud), tk[:], false)
+		},
+		prefill_embeds_logits = proc(ud: rawptr, toks: []i32, spans: []MM_Embed_Span) -> []f32 {
+			gm := (^GenModel)(ud)
+			logits: []f32
+			for off := 0; off < len(toks); off += int(gm.ubatch) {
+				end := min(off + int(gm.ubatch), len(toks))
+				logits = generic_forward(gm, toks[off:end], false, spans, off)
+			}
+			return logits
 		},
 		mm = mm,
 		n_embd = int(m.n_embd),

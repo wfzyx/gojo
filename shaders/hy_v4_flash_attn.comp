@@ -1,0 +1,165 @@
+#version 460
+// Hy4.1-flash gated MLA attention over the cached latent KV (head_kv = 1, absorbed form), with attention sinks.
+//
+// Scores s = scale * q_abs . [kv_c | k_pe] against every visible key row; the value of a key is its kv_c part (the first
+// kv_lora entries of the row). The softmax runs over the keys plus one sink logit per head (the sink has no value).
+// After the softmax-weighted sum the per-head latent is expanded with wv_b (kv_lora -> value_length) and multiplied by
+// sigmoid(gate): that is the input of wo.
+//
+//   op 0  PARTIAL  grid (heads, tokens, splits): flash tiles of 64 keys, online softmax -> (acc[kv_lora], m, l) per split
+//   op 1  COMBINE  grid (heads, tokens): merge the splits + sink, wv_b expansion, sigmoid gate
+//
+// Key sets (mode):
+//   0  sliding window: the last min(p + 1, n_swa) positions, cache slot = position % ring
+//   1  sparse (pooled indexer): the kpool keys of each picked pool, then the token's own pool up to itself (tail != 0).
+//      Per token the selection kernel wrote act_u[sel_off + t * sel_stride] = {n_picked, own_group, picked pool ids...}.
+//      With few pools every pool is picked, so this is exactly dense causal attention.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint q_off, part_off, out_off, gate_off; // act
+    uint kv_base, kstride, ring, pos0;        // f16 cache of this layer
+    uint n_head, kv_lora, rope, hv;
+    uint n_swa, mode, kpool, n_splits;
+    uint sel_off, sel_stride;                 // act, uint view
+    uint sink_w, wvb;                         // weights: sinks (f32 offset), wv_b (f16 offset, [head][hv][kv_lora])
+    uint tail;
+    float scale;
+};
+
+const uint TK = 64u;
+const uint OP1_SPLIT = 8u; // = z grid of op 1 (hv / OP1_SPLIT rows per workgroup, at most 256)
+const float NEG = -3.4e38;
+
+shared float qs[1152];
+shared float sc_sh[TK];
+shared float pk_sh[TK];
+shared uint slot_sh[TK];
+shared float lat_sh[1024];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    const uint p = pos0 + t;
+    const uint D = kv_lora + rope;
+
+    if (op == 0u) {
+        const uint s = gl_WorkGroupID.z;
+        for (uint i = tid; i < D; i += 256u) qs[i] = act[q_off + (t * n_head + h) * D + i];
+
+        uint n_keys, first = 0u, n_pk = 0u, G = 0u, sb = 0u;
+        if (mode == 0u) {
+            n_keys = min(p + 1u, n_swa);
+            first = p + 1u - n_keys;
+        } else {
+            sb = sel_off + t * sel_stride;
+            n_pk = act_u[sb] * kpool;
+            G = act_u[sb + 1u];
+            n_keys = n_pk + (tail != 0u ? p + 1u - G * kpool : 0u);
+        }
+        const uint per = (n_keys + n_splits - 1u) / n_splits;
+        const uint lo = min(s * per, n_keys), hi = min(lo + per, n_keys);
+
+        const uint NA = (kv_lora + 255u) / 256u;
+        float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float m_run = NEG, l_run = 0.0;
+        const uint Dq = D / 4u;
+        barrier();
+
+        for (uint k0 = lo; k0 < hi; k0 += TK) {
+            if (tid < TK) {
+                const uint i = k0 + tid;
+                uint slot = 0u;
+                if (i < hi) {
+                    if (mode == 0u) slot = (first + i) % ring;
+                    else if (i < n_pk) slot = act_u[sb + 2u + i / kpool] * kpool + i % kpool;
+                    else slot = G * kpool + (i - n_pk);
+                }
+                slot_sh[tid] = slot;
+            }
+            barrier();
+            const uint kk = tid >> 2u, part = tid & 3u;
+            const bool valid = (k0 + kk) < hi;
+            float dsum = 0.0;
+            if (valid) {
+                const uint rb = (kv_base + slot_sh[kk] * kstride) / 8u + part * (Dq / 8u);
+                for (uint j = 0; j < Dq / 8u; j++) {
+                    const uvec4 w = kv_u4[rb + j];
+                    const vec2 a0 = unpackHalf2x16(w.x), a1 = unpackHalf2x16(w.y), a2 = unpackHalf2x16(w.z), a3 = unpackHalf2x16(w.w);
+                    const uint qb = part * Dq + j * 8u;
+                    dsum += a0.x * qs[qb] + a0.y * qs[qb + 1u] + a1.x * qs[qb + 2u] + a1.y * qs[qb + 3u]
+                          + a2.x * qs[qb + 4u] + a2.y * qs[qb + 5u] + a3.x * qs[qb + 6u] + a3.y * qs[qb + 7u];
+                }
+            }
+            dsum += subgroupShuffleXor(dsum, 1u);
+            dsum += subgroupShuffleXor(dsum, 2u);
+            if (part == 0u) sc_sh[kk] = valid ? dsum * scale : NEG;
+            barrier();
+            float mx = NEG;
+            for (uint i = 0; i < TK; i++) mx = max(mx, sc_sh[i]);
+            if (mx > -3.0e38) {
+                const float m_new = max(m_run, mx);
+                const float corr = exp(m_run - m_new);
+                if (tid < TK) pk_sh[tid] = sc_sh[tid] > -3.0e38 ? exp(sc_sh[tid] - m_new) : 0.0;
+                barrier();
+                float psum = 0.0;
+                for (uint i = 0; i < TK; i++) psum += pk_sh[i];
+                l_run = l_run * corr + psum;
+                for (uint ai = 0; ai < NA; ai++) {
+                    const uint d = tid + 256u * ai;
+                    if (d < kv_lora) {
+                        float v = acc[ai] * corr;
+                        for (uint i = 0; i < TK; i++) v += pk_sh[i] * float(kv[kv_base + slot_sh[i] * kstride + d]);
+                        acc[ai] = v;
+                    }
+                }
+                m_run = m_new;
+            }
+            barrier();
+        }
+
+        const uint pb = part_off + ((t * n_head + h) * n_splits + s) * (kv_lora + 2u);
+        for (uint ai = 0; ai < NA; ai++) {
+            const uint d = tid + 256u * ai;
+            if (d < kv_lora) act[pb + d] = acc[ai];
+        }
+        if (tid == 0u) {
+            act[pb + kv_lora] = m_run;
+            act[pb + kv_lora + 1u] = l_run;
+        }
+    } else {
+        const float sink = w_f32[sink_w + h];
+        const uint stride = kv_lora + 2u;
+        const uint pbase = part_off + (t * n_head + h) * n_splits * stride;
+        float m_g = sink;
+        for (uint s = 0; s < n_splits; s++) m_g = max(m_g, act[pbase + s * stride + kv_lora]);
+        float l_g = exp(sink - m_g);
+        for (uint s = 0; s < n_splits; s++) l_g += act[pbase + s * stride + kv_lora + 1u] * exp(act[pbase + s * stride + kv_lora] - m_g);
+        const float inv = 1.0 / l_g;
+        for (uint d = tid; d < kv_lora; d += 256u) {
+            float v = 0.0;
+            for (uint s = 0; s < n_splits; s++) v += act[pbase + s * stride + d] * exp(act[pbase + s * stride + kv_lora] - m_g);
+            lat_sh[d] = v * inv;
+        }
+        barrier();
+        // wv_b expansion: grid z splits the hv rows (OP1_SPLIT workgroups per head / token), one lane per row (original order)
+        const uint rows = hv / OP1_SPLIT, v0 = gl_WorkGroupID.z * rows;
+        if (tid < rows) {
+            const uint v = v0 + tid;
+            const uint row = wvb + (h * hv + v) * kv_lora;
+            float o = 0.0;
+            for (uint r = 0; r < kv_lora; r += 8u) {
+                const uvec4 w = w_u4[(row + r) >> 3];
+                const vec2 a0 = unpackHalf2x16(w.x), a1 = unpackHalf2x16(w.y), a2 = unpackHalf2x16(w.z), a3 = unpackHalf2x16(w.w);
+                o += a0.x * lat_sh[r] + a0.y * lat_sh[r + 1u] + a1.x * lat_sh[r + 2u] + a1.y * lat_sh[r + 3u]
+                   + a2.x * lat_sh[r + 4u] + a2.y * lat_sh[r + 5u] + a3.x * lat_sh[r + 6u] + a3.y * lat_sh[r + 7u];
+            }
+            const uint oi = (t * n_head + h) * hv + v;
+            act[out_off + oi] = o * sigmoid_f(act[gate_off + oi]);
+        }
+    }
+}

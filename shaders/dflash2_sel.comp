@@ -1,7 +1,7 @@
 #version 460
 // GPU-side DFlash 2 selector walk: eliminates the 12.1 MB draft logit readback + CPU top-K scan.
-//   op == 0 (Stage A): partial top-K per (slice, pos). Dispatch (n_slices, M_lm, 1), local_size_x = 256.
-//   op == 1 (Stage B): merge slices + sequential rank-R Q8_0 selector walk. Dispatch (1, 1, 1), local_size_x = 256.
+//   mode (op & 0xFF) == 0 (Stage A): partial top-K per (slice, pos). Dispatch (n_slices, M_lm, 1), local_size_x = 256.
+//   mode == 1 (Stage B): merge slices + sequential rank-R Q8_0 / BF16 (op bit 8) selector walk. Dispatch (1, 1, 1), local_size_x = 256.
 // Writes to io_f[]: [0] = floatBits(n_out), [1..n_out] = floatBits(draft_tok_id).
 #extension GL_EXT_buffer_reference : require
 #include "common.glsl"
@@ -12,7 +12,7 @@ layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8Ref  { int8_t   v[]; };
 
 layout(push_constant) uniform PC {
-    uint  op;
+    uint  op;          // bits 0..7: mode (0 = partial top-K, 1 = selector walk); bit 8: selector tables are BF16 (else Q8_0)
     uint  logits_off;  // act[] f32 [M_lm, V]
     uint  gate_off;    // act[] f32 [B, R]
     uint  cand_off;    // act[] u32/f32 [M_lm, n_slices, K, 2]
@@ -20,9 +20,9 @@ layout(push_constant) uniform PC {
     uint  B;           // block_size (M_lm = B - 1)
     uint  R;           // selector_rank (multiple of 32)
     uint  K;           // selector_top_k (<= 32)
-    uint  prev_lo;     // 64-bit BDA of raw Q8_0 selector_predecessor.weight
+    uint  prev_lo;     // 64-bit BDA of raw Q8_0 / BF16 selector_predecessor.weight
     uint  prev_hi;
-    uint  next_lo;     // 64-bit BDA of raw Q8_0 selector_successor.weight
+    uint  next_lo;     // 64-bit BDA of raw Q8_0 / BF16 selector_successor.weight
     uint  next_hi;
     uint  anchor_tok;  // starting predecessor token
     float logit_scale;
@@ -81,10 +81,16 @@ float q8_0_elem(uint64_t base, uint row, uint col, uint row_bytes) {
     return d * float(q);
 }
 
+float bf16_elem(uint64_t base, uint row, uint col, uint R) {
+    return uintBitsToFloat(uint(U16Ref(base + (uint64_t(row) * uint64_t(R) + uint64_t(col)) * 2ul).v[0]) << 16u);
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint mode = op & 0xFFu;
+    bool is_bf16 = (op & 0x100u) != 0u;
 
-    if (op == 0u) {
+    if (mode == 0u) {
         uint slice_id = gl_WorkGroupID.x;
         uint pos_m1 = gl_WorkGroupID.y;
         uint chunk = (V + n_slices - 1u) / n_slices;
@@ -121,7 +127,7 @@ void main() {
         return;
     }
 
-    // op == 1u: sequential selector walk across pos = 1..B-1
+    // mode == 1u: sequential selector walk across pos = 1..B-1
     uint64_t prev_base = (uint64_t(prev_hi) << 32ul) | uint64_t(prev_lo);
     uint64_t next_base = (uint64_t(next_hi) << 32ul) | uint64_t(next_lo);
     uint row_bytes = (R >> 5u) * 34u;
@@ -166,7 +172,7 @@ void main() {
         // cond[j] = prev[prev_tok, j] * gate[pos, j]
         uint gbase = gate_off + pos * R;
         for (uint j = tid; j < R; j += 256u) {
-            s_cond[j] = q8_0_elem(prev_base, prev_tok, j, row_bytes) * act[gbase + j];
+            s_cond[j] = (is_bf16 ? bf16_elem(prev_base, prev_tok, j, R) : q8_0_elem(prev_base, prev_tok, j, row_bytes)) * act[gbase + j];
         }
         barrier();
 
@@ -175,7 +181,7 @@ void main() {
             uint cid = s_top_id[k];
             float dot = 0.0;
             for (uint j = tid; j < R; j += 256u) {
-                dot += q8_0_elem(next_base, cid, j, row_bytes) * s_cond[j];
+                dot += (is_bf16 ? bf16_elem(next_base, cid, j, R) : q8_0_elem(next_base, cid, j, row_bytes)) * s_cond[j];
             }
             dot = subgroupAdd(dot);
             if (n_sg > 1u) {

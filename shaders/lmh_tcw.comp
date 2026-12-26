@@ -1,0 +1,117 @@
+#version 450
+// Verify LM head on AMD RDNA3 WMMA (wave32) with fused argmax, up to 16 * NT token rows (NT = 1: 16, NT = 2: 32 sharing every dequantized weight tile) in one pass over the vocabulary.
+// Same job and push constants as lmh_tc.comp (NVIDIA m16n8k16 fragment layout); see mmv_tcw.comp for the RDNA3
+// 16x16 cooperative-matrix layout (A: lane l = row l & 15, element i = k i; B: lane l = token l & 15, element i = k i;
+// C: lane l element i = row 2 * i + (l >> 4), token l & 15).
+// Weights: the Q6_K token embedding repacked by pk_q6_frag per (16-row tile, 128-k group), uvec4 [k][row] (k = 0..5, so a
+//   load instruction reads 16 contiguous rows), per row 6 uvec4 = lows
+//   words 2s, 2s + 1 of slice s (element 2p at bit 4p, element 2p + 1 at bit 16 + 4p of each word), then highs
+//   words 12 + s (2-bit: element 2p at bit 2p, element 2p + 1 at bit 16 + 2p), q in 0..63, value (q - 32) * ds;
+//   scales [tile][group][row] uvec4 = 8 f16 ds = d * sc (one per slice).
+// Each warp owns RT row tiles at a time over the whole K; per tile the 16 x 16 logits go through shared memory into a
+// running per-token argmax held by lanes (token = lane & 15).
+// Output: per-workgroup (max, index) candidates [nwg][16 * NT][2] for argmax_final (T = 16 * NT).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint RT = 2;
+layout(constant_id = 1) const uint NT = 1;   // 16-token B tiles
+
+layout(push_constant) uniform PC {
+    uint q_off;     // uvec4 units
+    uint s_off;     // uvec4 units (8 f16 per uvec4)
+    uint N;         // vocab rows (multiple of 16)
+    uint x_off;     // halves: f16 x [16 * NT][2048]
+    uint cand_off;  // f32 units
+    uint pad0, pad1, pad2;
+} pc;
+
+#define FA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define FC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+const uint NG = 16; // groups of 128 k (K = 2048)
+
+const uint TW = 16 * NT;
+shared float tile[8][RT][16 * TW];
+shared float red_v[8][TW];
+shared uint red_i[8][TW];
+
+void main() {
+    const uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint row = lane & 15u;
+    const uint nrt = pc.N / 16;
+    float bv[NT];
+    uint bi[NT];
+    [[unroll]] for (uint n = 0; n < NT; n++) { bv[n] = -3.0e38; bi[n] = 0xFFFFFFFFu; }
+    const uint stride = gl_NumWorkGroups.x * 8 * RT;
+    for (uint rt0 = (gl_WorkGroupID.x * 8 + warp) * RT; rt0 < nrt; rt0 += stride) {
+        FC acc[RT][NT];
+        [[unroll]] for (uint r = 0; r < RT; r++) [[unroll]] for (uint n = 0; n < NT; n++) acc[r][n] = FC(0.0);
+        for (uint grp = 0; grp < NG; grp++) {
+            [[unroll]] for (uint r = 0; r < RT; r++) {
+                const uint rt = min(rt0 + r, nrt - 1);
+                const uint tb = rt * NG + grp;
+                const uint qb = pc.q_off + tb * 96 + row;
+                const uvec4 L0 = w_u4[qb], L1 = w_u4[qb + 16], L2 = w_u4[qb + 32], L3 = w_u4[qb + 48], H0 = w_u4[qb + 64], H1 = w_u4[qb + 80];
+                const uvec4 SD = w_u4[pc.s_off + tb * 16 + row];
+                [[unroll]] for (uint s = 0; s < 8; s++) {
+                    const uvec4 LW = s < 2 ? L0 : (s < 4 ? L1 : (s < 6 ? L2 : L3));
+                    const uint hi = s < 4 ? H0[s] : H1[s - 4];
+                    const f16vec2 ds = f16vec2(unpackFloat2x16(SD[s >> 1])[s & 1u]);
+                    FA a;
+                    [[unroll]] for (uint wi = 0; wi < 2; wi++) {
+                        const uint lo = LW[(s & 1u) * 2 + wi];
+                        [[unroll]] for (uint q = 0; q < 4; q++) {
+                            const uint e = wi * 4 + q;   // pair index within the slice: elements 2e, 2e + 1
+                            const uint m = ((lo >> (4 * q)) & 0x000F000Fu) | (((hi >> (2 * e)) & 0x00030003u) << 4);
+                            const f16vec2 v = (unpackFloat2x16(m | 0x64006400u) - f16vec2(float16_t(1056.0))) * ds;
+                            a[wi * 8 + 2 * q] = v.x; a[wi * 8 + 2 * q + 1] = v.y;
+                        }
+                    }
+                    [[unroll]] for (uint n = 0; n < NT; n++) {
+                        FB xb;   // per-slice reload (L0 hit): 2 live B fragments instead of 8 * NT
+                        coopMatLoad(xb, act_h, pc.x_off + grp * 128 + s * 16 + n * 16 * 2048, 2048, gl_CooperativeMatrixLayoutColumnMajor);
+                        acc[r][n] = coopMatMulAdd(a, xb, acc[r][n]);
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint r = 0; r < RT; r++) [[unroll]] for (uint n = 0; n < NT; n++)
+            coopMatStore(acc[r][n], tile[warp][r], n * 16, TW, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        {
+            const uint t = lane & 15u, rh = (lane >> 4) * 8;
+            [[unroll]] for (uint r = 0; r < RT; r++) {
+                const uint rt = rt0 + r;
+                if (rt < nrt) {
+                    for (uint rr = 0; rr < 8; rr++) {
+                        const uint rw = rh + rr;
+                        const uint idx = rt * 16 + rw;
+                        [[unroll]] for (uint n = 0; n < NT; n++) {
+                            const float v = tile[warp][r][rw * TW + n * 16 + t];
+                            if (v > bv[n] || (v == bv[n] && idx < bi[n])) { bv[n] = v; bi[n] = idx; }
+                        }
+                    }
+                }
+            }
+        }
+        subgroupBarrier();
+    }
+    [[unroll]] for (uint n = 0; n < NT; n++) {
+        const float ov = subgroupShuffleXor(bv[n], 16);
+        const uint oi = subgroupShuffleXor(bi[n], 16);
+        if (ov > bv[n] || (ov == bv[n] && oi < bi[n])) { bv[n] = ov; bi[n] = oi; }
+        if (lane < 16) { red_v[warp][n * 16 + lane] = bv[n]; red_i[warp][n * 16 + lane] = bi[n]; }
+    }
+    barrier();
+    if (gl_LocalInvocationID.x < TW) {
+        const uint t = gl_LocalInvocationID.x;
+        float v = red_v[0][t]; uint ix = red_i[0][t];
+        for (uint w = 1; w < 8; w++) if (red_v[w][t] > v || (red_v[w][t] == v && red_i[w][t] < ix)) { v = red_v[w][t]; ix = red_i[w][t]; }
+        act[pc.cand_off + (gl_WorkGroupID.x * TW + t) * 2] = v;
+        act[pc.cand_off + (gl_WorkGroupID.x * TW + t) * 2 + 1] = uintBitsToFloat(ix);
+    }
+}

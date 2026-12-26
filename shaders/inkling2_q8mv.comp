@@ -1,0 +1,87 @@
+#version 460
+// Fast zero-scratch Q8_0 / BF16 MatVec shader for Inkling 2 decode (M == 1..4).
+// local_size_x = 64: 4 rows per WG, 16 lanes per row (4x x-reuse in shared memory, zero barriers in reduction).
+// Dispatch: (ceil(N / 4), M, 1).
+#include "common.glsl"
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer Bytes { uint8_t b[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16s  { float16_t h[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16s  { uint16_t u16[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32s  { uint u[]; };
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint addr_lo;
+    uint addr_hi;
+    uint w_type;   // 8 = Q8_0, 30 = BF16
+    uint N;
+    uint K;
+    uint x_off;
+    uint y_off;
+};
+
+shared float sx[3072];
+
+float reduce8(float v) {
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t   = gl_WorkGroupID.y;
+    uint xbase = x_off + t * K;
+    for (uint i = tid; i < K; i += 64u) sx[i] = act[xbase + i];
+    barrier();
+
+    uint row_in_wg = tid >> 3u;   // 0..7
+    uint lane      = tid & 7u;    // 0..7
+    uint r = gl_WorkGroupID.x * 8u + row_in_wg;
+    if (r >= N) return;
+
+    uint64_t base_addr = (uint64_t(addr_hi) << 32) | uint64_t(addr_lo);
+    float acc = 0.0;
+
+    if (w_type == 8u) {
+        // Q8_0: 32 elems per 34-byte block (f16 d + 32 x int8)
+        uint nb = K >> 5u;
+        uint64_t row_addr = base_addr + uint64_t(r) * uint64_t(nb * 34u);
+        for (uint ib = lane; ib < nb; ib += 8u) {
+            uint64_t baddr = row_addr + uint64_t(ib) * 34ul;
+            float d = float(F16s(baddr).h[0]);
+            uint kb = ib << 5u;
+            uint64_t qaddr = baddr + 2ul;
+            float sub = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                uint w4 = U32s(qaddr + uint64_t(j * 4u)).u[0];
+                int q0 = bitfieldExtract(int(w4),  0, 8);
+                int q1 = bitfieldExtract(int(w4),  8, 8);
+                int q2 = bitfieldExtract(int(w4), 16, 8);
+                int q3 = bitfieldExtract(int(w4), 24, 8);
+                uint k0 = kb + j * 4u;
+                sub += float(q0) * sx[k0 + 0u] + float(q1) * sx[k0 + 1u]
+                     + float(q2) * sx[k0 + 2u] + float(q3) * sx[k0 + 3u];
+            }
+            acc += d * sub;
+        }
+    } else {
+        // BF16: 2 bytes per elem, K is multiple of 256
+        uint64_t row_addr = base_addr + uint64_t(r) * uint64_t(K * 2u);
+        uint n2 = K >> 1u;
+        for (uint i = lane; i < n2; i += 8u) {
+            uint w2 = U32s(row_addr + uint64_t(i) * 4ul).u[0];
+            float f0 = uintBitsToFloat((w2 & 0xFFFFu) << 16u);
+            float f1 = uintBitsToFloat(w2 & 0xFFFF0000u);
+            acc += f0 * sx[i * 2u] + f1 * sx[i * 2u + 1u];
+        }
+    }
+
+    float tot = reduce8(acc);
+    if (lane == 0u) act[y_off + t * N + r] = tot;
+}

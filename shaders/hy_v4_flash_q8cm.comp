@@ -1,0 +1,125 @@
+#version 460
+// Hy4.1-flash decode (M <= 16 tokens): Y[t][n] = dot(W[n][:], X[t][:]) for a raw GGUF Q8_0 matrix, bit-identical to
+// gemm/quant_cm_f16.comp (W_TYPE 8, Wave64 path), but with 16-row tiles instead of 64-row tiles.
+//
+// The 64-row kernel launches only N / 64 workgroups (24 for a 1536-row shared-expert matrix on a 84-CU GPU) and every one of
+// them waits for its weight loads between two barriers: ~255 GB/s. Here a workgroup is 16 rows x 16 tokens, so there are 4x
+// more workgroups, and the weights and activations of the next superblock are loaded into registers while the current one
+// runs through the cooperative-matrix unit.
+//
+// Numerics are the reference's, element by element: d * q rounded once to f16 (packHalf2x16), the activation rounded to f16,
+// one WMMA per 16 elements into one accumulator per subgroup (subgroup s owns k-steps 2s, 2s + 1 of every 128-element half), the
+// four subgroup partials added in the order ((p0 + p1) + p2) + p3. Needs subgroup size 64 (the host checks).
+// Push constants: (addr lo, addr hi, N, K, M, x_off, y_off); dispatch ((N + 15) / 16, (M + 15) / 16, 1).
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : enable
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer WRefH { uint16_t v[]; };
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint w_lo, w_hi, N, K, M, x_off, y_off;
+};
+
+shared uvec4 sW[16 * 17];
+shared uvec4 sX[16 * 17];
+shared float sOut[4 * 256];
+
+#define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+uint pk(float a, float b) { return packHalf2x16(vec2(a, b)); }
+
+// raw loads of one 128-element half of a superblock for this thread: block d, 8 int8 as four u16
+struct HalfW { uint d, q0, q1, q2, q3; };
+
+HalfW load_w(uint64_t sbp, uint h, uint c) {
+    WRefH ph = WRefH(sbp);
+    const uint o = (h * 4u + (c >> 2u)) * 17u;
+    const uint qo = o + 1u + (c & 3u) * 4u;
+    HalfW r;
+    r.d = uint(ph.v[o]);
+    r.q0 = uint(ph.v[qo]); r.q1 = uint(ph.v[qo + 1u]); r.q2 = uint(ph.v[qo + 2u]); r.q3 = uint(ph.v[qo + 3u]);
+    return r;
+}
+
+uvec4 dequant(HalfW w) {
+    const float d = unpackHalf2x16(w.d).x;
+    float v[8];
+    uint u[4] = uint[4](w.q0, w.q1, w.q2, w.q3);
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        const int q0 = int(u[i] & 255u) - int((u[i] & 128u) << 1u);
+        const int q1 = int((u[i] >> 8u) & 255u) - int(((u[i] >> 8u) & 128u) << 1u);
+        v[2u * i] = d * float(q0);
+        v[2u * i + 1u] = d * float(q1);
+    }
+    return uvec4(pk(v[0], v[1]), pk(v[2], v[3]), pk(v[4], v[5]), pk(v[6], v[7]));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg_id = gl_SubgroupID;
+    const uint row0 = gl_WorkGroupID.x * 16u;
+    const uint tok0 = gl_WorkGroupID.y * 16u;
+    const uint n_sb = K >> 8u;
+
+    const uint wr = tid >> 4u, c = tid & 15u;       // weight row / uvec4 slot of this thread
+    const uint64_t row_b = ((uint64_t(w_hi) << 32ul) | uint64_t(w_lo)) + uint64_t(min(row0 + wr, N - 1u)) * uint64_t(n_sb) * 272ul;
+    const uint xt = tid >> 4u, xk8 = tid & 15u;     // activation: token / 8-float slot
+    const uint gt = tok0 + xt;
+    const bool xt_ok = gt < M;
+    const uint xbase = x_off + gt * K + (xk8 << 3u);
+
+    CM_C acc = CM_C(0.0);
+
+    HalfW wn0 = load_w(row_b, 0u, c), wn1 = load_w(row_b, 1u, c);
+    vec4 xn00 = vec4(0.0), xn01 = vec4(0.0), xn10 = vec4(0.0), xn11 = vec4(0.0);
+    if (xt_ok) {
+        xn00 = act4[(xbase) >> 2u]; xn01 = act4[(xbase >> 2u) + 1u];
+        xn10 = act4[(xbase + 128u) >> 2u]; xn11 = act4[((xbase + 128u) >> 2u) + 1u];
+    }
+
+    for (uint sb = 0u; sb < n_sb; sb++) {
+        const HalfW w0 = wn0, w1 = wn1;
+        const vec4 x00 = xn00, x01 = xn01, x10 = xn10, x11 = xn11;
+        if (sb + 1u < n_sb) { // the next superblock flies while this one is computed
+            const uint64_t sbp = row_b + uint64_t(sb + 1u) * 272ul;
+            wn0 = load_w(sbp, 0u, c); wn1 = load_w(sbp, 1u, c);
+            if (xt_ok) {
+                const uint xo = (xbase + ((sb + 1u) << 8u)) >> 2u;
+                xn00 = act4[xo]; xn01 = act4[xo + 1u];
+                xn10 = act4[xo + 32u]; xn11 = act4[xo + 33u];
+            }
+        }
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            sW[wr * 17u + c] = dequant(h == 0u ? w0 : w1);
+            const vec4 xa = h == 0u ? x00 : x10, xb = h == 0u ? x01 : x11;
+            sX[xt * 17u + xk8] = xt_ok ? uvec4(packHalf2x16(xa.xy), packHalf2x16(xa.zw), packHalf2x16(xb.xy), packHalf2x16(xb.zw)) : uvec4(0u);
+            barrier();
+            [[unroll]] for (uint s = 0u; s < 2u; s++) {
+                const uint k_u4 = (sg_id * 2u + s) * 2u;
+                CM_B b;
+                CM_A a;
+                coopMatLoad(b, sX, k_u4, 17u, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(a, sW, k_u4, 17u, gl_CooperativeMatrixLayoutRowMajor);
+                acc = coopMatMulAdd(a, b, acc);
+            }
+            barrier();
+        }
+    }
+
+    coopMatStore(acc, sOut, sg_id * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    const uint r = tid >> 4u, t = tid & 15u;
+    if (row0 + r < N && tok0 + t < M) {
+        const float v = sOut[tid] + sOut[256u + tid] + sOut[512u + tid] + sOut[768u + tid];
+        act[y_off + (tok0 + t) * N + (row0 + r)] = v;
+    }
+}

@@ -1,0 +1,168 @@
+#version 460
+// Hy4.1-flash pooled indexer for the sparse (non-sliding-window) layers.
+//
+// The indexer keeps, per token, a value iv and a gate ig (both n_idx wide, f16 cache). Every kpool consecutive tokens form a
+// pool; a pool's key is  norm( sum_m softmax_m(ig[m] + ape[m]) * iv[m] )  (softmax per channel over the pool members),
+// rope-rotated on its trailing n_rot channels at the position of its first member. A token scores the pools that are
+// complete and entirely before its own pool with  sum_h relu(q_h . k_pool) * w_h  and keeps the best `top_n`; its own
+// (incomplete) pool is always attended (the tail).
+//
+//   op 0  STORE   iv / ig of the ubatch tokens -> f16 cache; indexer weights *= 1/sqrt(n_idx * n_head)   (grid: tokens)
+//   op 1  POOL    build the pooled keys of the groups completed by this ubatch                           (grid: groups)
+//   op 2  SCORE   score every earlier pool of every token that has more pools than it may keep           (grid: pool tiles, tokens)
+//   op 3  SELECT  top_n pools of each token (every pool when there are few), in index order -> sel list  (grid: tokens)
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint a, b, c, d;                  // act offsets (meaning per op)
+    uint n_idx, n_head, n_rot, kpool;
+    uint pos0, T, g0, n_groups;
+    uint ivg_base;                    // f16 cache of [iv | ig] rows, 2 * n_idx per position
+    uint w_ape, w_cnorm, rope_w;      // weights (f32 offsets): ape [kpool][n_idx], pool norm, rope table [pos][n_rot]
+    uint top_n, score_stride, sel_off, sel_stride;
+    float eps, wscale;
+};
+
+shared float red_sh[32];
+shared float q_sh[4096];
+shared float pool_sh[512];
+shared uint cnt_sh[32];
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0) red_sh[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) t += red_sh[i];
+    barrier();
+    return t;
+}
+
+uint wg_sum_u(uint v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0) cnt_sh[gl_SubgroupID] = v;
+    barrier();
+    uint t = 0u;
+    for (uint i = 0; i < gl_NumSubgroups; i++) t += cnt_sh[i];
+    barrier();
+    return t;
+}
+
+// order-preserving float -> uint
+uint fkey(float f) {
+    const uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (op == 0u) { // STORE: a = iv, b = ig, c = weights [t][n_head]
+        const uint t = gl_WorkGroupID.x;
+        const uint row = ivg_base + (pos0 + t) * 2u * n_idx;
+        for (uint i = tid; i < n_idx; i += 256u) {
+            kv[row + i] = float16_t(act[a + t * n_idx + i]);
+            kv[row + n_idx + i] = float16_t(act[b + t * n_idx + i]);
+        }
+        if (tid < n_head) act[c + t * n_head + tid] *= wscale;
+    } else if (op == 1u) { // POOL: a = pooled out [group][n_idx]
+        const uint g = g0 + gl_WorkGroupID.x;
+        const uint first = g * kpool;
+        const uint npc = (n_idx + 255u) / 256u;
+        float ss = 0.0;
+        for (uint ci = 0; ci < npc; ci++) {
+            const uint ch = tid + 256u * ci;
+            float v = 0.0;
+            if (ch < n_idx) {
+                float lg[32];
+                float mx = -3.4e38;
+                for (uint m = 0; m < kpool; m++) {
+                    lg[m] = float(kv[ivg_base + (first + m) * 2u * n_idx + n_idx + ch]) + w_f32[w_ape + m * n_idx + ch];
+                    mx = max(mx, lg[m]);
+                }
+                float den = 0.0;
+                for (uint m = 0; m < kpool; m++) { lg[m] = exp(lg[m] - mx); den += lg[m]; }
+                for (uint m = 0; m < kpool; m++) v += lg[m] / den * float(kv[ivg_base + (first + m) * 2u * n_idx + ch]);
+                pool_sh[ch] = v;
+            }
+            ss += v * v;
+        }
+        ss = wg_sum(ss);
+        const float sc = inversesqrt(ss / float(n_idx) + eps);
+        for (uint ch = tid; ch < n_idx; ch += 256u) pool_sh[ch] = pool_sh[ch] * sc * w_f32[w_cnorm + ch];
+        barrier();
+        const uint rot0 = n_idx - n_rot;
+        for (uint ch = tid; ch < n_idx; ch += 256u) {
+            float v = pool_sh[ch];
+            if (ch >= rot0) {
+                const uint i = (ch - rot0) >> 1u;
+                const float cs = w_f32[rope_w + first * n_rot + 2u * i], sn = w_f32[rope_w + first * n_rot + 2u * i + 1u];
+                const uint odd = (ch - rot0) & 1u;
+                const float x0 = pool_sh[rot0 + 2u * i], x1 = pool_sh[rot0 + 2u * i + 1u];
+                v = odd == 0u ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+            }
+            act[a + g * n_idx + ch] = v;
+        }
+    } else if (op == 2u) { // SCORE: a = pooled, b = q [t][n_head][n_idx] (roped), c = weights [t][n_head], d = scores
+        const uint t = gl_WorkGroupID.y;
+        const uint p = pos0 + t, G = p / kpool;
+        for (uint i = tid; i < n_head * n_idx; i += 256u) q_sh[i] = act[b + t * n_head * n_idx + i];
+        barrier();
+        const uint k = gl_WorkGroupID.x * 256u + tid;
+        if (G > top_n && k < G) {
+            float score = 0.0;
+            for (uint h = 0; h < n_head; h++) {
+                float qk = 0.0;
+                for (uint i = 0; i < n_idx; i++) qk += q_sh[h * n_idx + i] * act[a + k * n_idx + i];
+                score += max(qk, 0.0) * act[c + t * n_head + h];
+            }
+            act[d + t * score_stride + k] = score;
+        }
+    } else { // SELECT: d = scores
+        const uint t = gl_WorkGroupID.x;
+        const uint p = pos0 + t, G = p / kpool;
+        const uint sb = sel_off + t * sel_stride;
+        if (tid == 0u) { act_u[sb] = min(G, top_n); act_u[sb + 1u] = G; }
+        if (G <= top_n) {
+            for (uint i = tid; i < G; i += 256u) act_u[sb + 2u + i] = i;
+        } else {
+            // n-th largest key by bitwise search, then take the larger ones plus the first ties, in index order
+            uint thr = 0u;
+            for (int bit = 31; bit >= 0; bit--) {
+                const uint cand = thr | (1u << uint(bit));
+                uint cnt = 0u;
+                for (uint k = tid; k < G; k += 256u) cnt += fkey(act[d + t * score_stride + k]) >= cand ? 1u : 0u;
+                if (wg_sum_u(cnt) >= top_n) thr = cand;
+            }
+            uint off = 0u;
+            for (uint pass = 0; pass < 2u; pass++) {
+                for (uint base = 0; base < G; base += 256u) {
+                    const uint k = base + tid;
+                    bool pred = false;
+                    if (k < G) {
+                        const uint key = fkey(act[d + t * score_stride + k]);
+                        pred = pass == 0u ? key > thr : key == thr;
+                    }
+                    const uvec4 bal = subgroupBallot(pred);
+                    const uint rank = subgroupBallotExclusiveBitCount(bal);
+                    if (gl_SubgroupInvocationID == 0) cnt_sh[gl_SubgroupID] = subgroupBallotBitCount(bal);
+                    barrier();
+                    uint pre = 0u, tot = 0u;
+                    for (uint i = 0; i < gl_NumSubgroups; i++) {
+                        if (i < gl_SubgroupID) pre += cnt_sh[i];
+                        tot += cnt_sh[i];
+                    }
+                    const uint pos = off + pre + rank;
+                    if (pred && pos < top_n) act_u[sb + 2u + pos] = k;
+                    off += tot;
+                    barrier();
+                }
+            }
+        }
+    }
+}

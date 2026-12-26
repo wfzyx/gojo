@@ -16,10 +16,10 @@ void sum3(inout float a, inout float b, inout float c) {
 }
 void main() {
     const uint s = gl_WorkGroupID.x, tok = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
-    const uint rb = pc.r_off + tok * 8192u, kb = pc.key_off + tok * 8192u;
-    float k[8], r[8];
+    const uint rb = pc.r_off + tok * QHCE, kb = pc.key_off + tok * QHCE;
+    float k[QE / 256u], r[QE / 256u];
     float sk = 0.0, sr = 0.0, d0 = 0.0;
-    [[unroll]] for (uint i = 0; i < 8; i++) {
+    [[unroll]] for (uint i = 0; i < QE / 256u; i++) {
         const uint e = s * QE + t + 256u * i;
         k[i] = act[kb + e]; r[i] = act[rb + e];
         sk += k[i] * k[i]; sr += r[i] * r[i];
@@ -27,21 +27,21 @@ void main() {
     sum3(sk, sr, d0);
     const float rk = inversesqrt(sk / float(QE) + pc.eps), rr = inversesqrt(sr / float(QE) + pc.eps);
     float dt = 0.0, z1 = 0.0, z2 = 0.0;
-    [[unroll]] for (uint i = 0; i < 8; i++) {
+    [[unroll]] for (uint i = 0; i < QE / 256u; i++) {
         const uint e = s * QE + t + 256u * i;
         dt += (k[i] * rk * w_f32[pc.nk_off + e]) * (r[i] * rr * w_f32[pc.nq_off + e]);
     }
     sum3(dt, z1, z2);
     const float c = dt / sqrt(float(QE));
     const float gate = sigmoid_f(sign(c) * sqrt(max(abs(c), 1e-6)));
-    float g[8];
+    float g[QE / 256u];
     float sg = 0.0, z3 = 0.0, z4 = 0.0;
-    [[unroll]] for (uint i = 0; i < 8; i++) { g[i] = act[pc.val_off + tok * QE + t + 256u * i] * gate; sg += g[i] * g[i]; }
+    [[unroll]] for (uint i = 0; i < QE / 256u; i++) { g[i] = act[pc.val_off + tok * QE + t + 256u * i] * gate; sg += g[i] * g[i]; }
     sum3(sg, z3, z4);
     const float rg = inversesqrt(sg / float(QE) + pc.eps);
-    [[unroll]] for (uint i = 0; i < 8; i++) {
+    [[unroll]] for (uint i = 0; i < QE / 256u; i++) {
         const uint e = s * QE + t + 256u * i;
-        act[pc.xc_off + tok * 8192u + e] = g[i] * rg * w_f32[pc.nc_off + e];
+        act[pc.xc_off + tok * QHCE + e] = g[i] * rg * w_f32[pc.nc_off + e];
         act[rb + e] = r[i] + g[i];
     }
 }

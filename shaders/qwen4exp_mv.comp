@@ -3,7 +3,7 @@
 //   TYPE 8 Q8_0 (repacked: 32-byte qs blocks, f16 scales apart), 12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS (field arrays,
 //   see cpu/qx_kern.h), 30 BF16 (row-major).
 //   GSQ-RCO types (raw GGUF blocks, matrix at byte offset a): 2 Q4_0, 10 Q2_K, 11 Q3_K, 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS,
-//   20 IQ4_NL, 21 IQ3_S, 22 IQ2_S (qwen4exp_gsq.glsl). MODE 2: gate uses TYPE, up TYPE1.
+//   20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 42 Q2_0 (qwen4exp_gsq.glsl). MODE 2: gate uses TYPE, up TYPE1.
 //   MODE 0: dense            y[r] = epi(scale * W[r] x)       (silu on rows < n_silu, * sigmoid(act[mul_off]))
 //   MODE 1: dense SwiGLU     y[r] = silu(W[r] x) * W[r + N] x
 //   MODE 2: expert gate/up   y[k][r] = silu(G[r] x) * U[r] x     (expert of top-k slot k = workgroup y)
@@ -17,7 +17,9 @@
 #include "common.glsl"
 #include "moe_common.glsl"
 #include "qwen4exp_common.glsl"
+#ifdef QX_GSQ
 #include "qwen4exp_gsq.glsl"
+#endif
 layout(local_size_x_id = 6) in;
 layout(constant_id = 0) const uint TYPE = 8;
 layout(constant_id = 1) const uint MODE = 0;
@@ -75,17 +77,116 @@ vec4 nib4(uint v, uint sh) { return vec4((v >> sh) & 0xFu, (v >> (sh + 8u)) & 0x
 
 // acc[n] += dot of 64 weights (chunk c of row r) with column n of x
 // GSQ-RCO raw-GGUF types (see qwen4exp_gsq.glsl): 64 elements decoded one by one (correctness first, not a fast path)
+#ifdef QX_GSQ
+// unaligned (2-byte aligned) u32 at byte b, from word loads
+uint ld32u(GsqRef w, uint b) {
+    const uint i = b >> 2u, s = (b & 3u) * 8u;
+    const uint lo = w.u[i] >> s;
+    return s == 0u ? lo : (lo | (w.u[i + 1u] << (32u - s)));
+}
+// 8 / 16 bytes at even byte b: aligned word loads (+ one funnel shift when b is 2 mod 4)
+uvec2 ld8u(GsqRef w, uint b) {
+    const uint i = b >> 2u;
+    if ((b & 2u) == 0u) return uvec2(w.u[i], w.u[i + 1u]);
+    const uint w0 = w.u[i], w1 = w.u[i + 1u], w2 = w.u[i + 2u];
+    return uvec2((w0 >> 16u) | (w1 << 16u), (w1 >> 16u) | (w2 << 16u));
+}
+uvec4 ld16u(GsqRef w, uint b) {
+    const uint i = b >> 2u;
+    if ((b & 2u) == 0u) return uvec4(w.u[i], w.u[i + 1u], w.u[i + 2u], w.u[i + 3u]);
+    const uint w0 = w.u[i], w1 = w.u[i + 1u], w2 = w.u[i + 2u], w3 = w.u[i + 3u], w4 = w.u[i + 4u];
+    return uvec4((w0 >> 16u) | (w1 << 16u), (w1 >> 16u) | (w2 << 16u), (w2 >> 16u) | (w3 << 16u), (w3 >> 16u) | (w4 << 16u));
+}
+vec4 b4f(uint v) { return vec4(float(v & 255u), float((v >> 8u) & 255u), float((v >> 16u) & 255u), float(v >> 24u)); }
+// 8 weights of a grid word pair with signs (bit e of sg is the sign of element e), dotted with x[xj .. xj+1]
+float iq_dot8(uvec2 g, uint sg, uint n, uint c, uint xj) {
+    const vec4 sa = vec4(1.0) - 2.0 * vec4(float(sg & 1u), float((sg >> 1u) & 1u), float((sg >> 2u) & 1u), float((sg >> 3u) & 1u));
+    const vec4 sb = vec4(1.0) - 2.0 * vec4(float((sg >> 4u) & 1u), float((sg >> 5u) & 1u), float((sg >> 6u) & 1u), float((sg >> 7u) & 1u));
+    return dot(b4f(g.x) * sa, XV(n, c, xj)) + dot(b4f(g.y) * sb, XV(n, c, xj + 1u));
+}
 void dot64_gsq(uint ty, uint64_t base, uint a, uint r, uint c, inout float acc[NT]) {
     GsqRef w = GsqRef(base + uint64_t(a));
     const uint rb = r * gsq_rowbytes(ty, pc.K);
-    for (uint e = 0; e < 64u; e++) {
+#ifndef GSQ_NO_IQ
+    if (ty == 16u) { // IQ2_XXS: 64 elements = 2 groups of 32 (a0: 4 grid indices, a1: signs + scale)
+        const uint p = rb + (c >> 2u) * 66u, g = c & 3u;
+        const float d = unpackHalf2x16(ld32u(w, p)).x;
+        const uvec4 dq = ld16u(w, p + 2u + 16u * g);
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint a0 = h == 0u ? dq.x : dq.z, a1 = h == 0u ? dq.y : dq.w;
+            const float db = d * (0.5 + float(a1 >> 28u)) * 0.25;
+            float t[NT];
+            [[unroll]] for (uint n = 0u; n < NT; n++) t[n] = 0.0;
+            [[unroll]] for (uint l = 0u; l < 4u; l++) {
+                const uvec2 gr = w_u2[(QX_IQ2XXS_OFF >> 1u) + ((a0 >> (8u * l)) & 255u)];
+                const uint sg = ksign_iq2xs((a1 >> (7u * l)) & 127u);
+                [[unroll]] for (uint n = 0u; n < NT; n++) t[n] += iq_dot8(gr, sg, n, c, h * 8u + 2u * l);
+            }
+            [[unroll]] for (uint n = 0u; n < NT; n++) acc[n] += db * t[n];
+        }
+        return;
+    }
+    if (ty == 22u) { // IQ2_S: f16 d, qs[32], signs[32], qh[8], scales[8]
+        const uint p = rb + (c >> 2u) * 82u, g = c & 3u;
+        const float d = unpackHalf2x16(ld32u(w, p)).x;
+        const uvec2 qq = ld8u(w, p + 2u + 8u * g), ss = ld8u(w, p + 34u + 8u * g);
+        const uint q0 = qq.x, q1 = qq.y, s0 = ss.x, s1 = ss.y;
+        const uint qh = ld32u(w, p + 66u + 2u * g), scb2 = ld32u(w, p + 74u + 2u * g);
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint qs4 = h == 0u ? q0 : q1, sg4 = h == 0u ? s0 : s1;
+            const uint qhb = (qh >> (8u * h)) & 255u, scb = (scb2 >> (8u * h)) & 255u;
+            float t[NT];
+            [[unroll]] for (uint n = 0u; n < NT; n++) t[n] = 0.0;
+            [[unroll]] for (uint l = 0u; l < 4u; l++) {
+                const uint gi = ((qs4 >> (8u * l)) & 255u) | ((qhb << (8u - 2u * l)) & 0x300u);
+                const uvec2 gr = w_u2[(QX_IQ2S_OFF >> 1u) + gi];
+                const uint sg = (sg4 >> (8u * l)) & 255u;
+                const float db = d * (0.5 + float(l < 2u ? (scb & 15u) : (scb >> 4u))) * 0.25;
+                [[unroll]] for (uint n = 0u; n < NT; n++) acc[n] += db * iq_dot8(gr, sg, n, c, h * 8u + 2u * l);
+            }
+        }
+        return;
+    }
+#endif
+    if (ty == 42u) { // Q2_0: 64 elements / 18 bytes: f16 d, 16 bytes of 2-bit values; ((int)q - 1) * d
+        const uint p = rb + c * 18u;
+        const uint i = p >> 2u;
+        const uint w0 = w.u[i], w1 = w.u[i + 1u], w2 = w.u[i + 2u], w3 = w.u[i + 3u], w4 = w.u[i + 4u];
+        uvec4 qd;
+        float d;
+        if ((p & 2u) == 0u) {
+            d = unpackHalf2x16(w0).x;
+            qd = uvec4((w0 >> 16u) | (w1 << 16u), (w1 >> 16u) | (w2 << 16u), (w2 >> 16u) | (w3 << 16u), (w3 >> 16u) | (w4 << 16u));
+        } else {
+            d = unpackHalf2x16(w0 >> 16u).x;
+            qd = uvec4(w1, w2, w3, w4);
+        }
+        float t[NT];
+        [[unroll]] for (uint n = 0u; n < NT; n++) t[n] = 0.0;
+        [[unroll]] for (uint i4 = 0u; i4 < 4u; i4++) {
+            const uint qw = qd[i4];
+            [[unroll]] for (uint bi = 0u; bi < 4u; bi++) {
+                // spread byte b so that byte lane j holds b >> 2j in its low 2 bits
+                const uint b = (qw >> (8u * bi)) & 255u;
+                const uint m = (b * 0x41041u) & 0x03030303u;
+                const vec4 wv = vec4(float(m & 255u), float((m >> 8u) & 255u), float((m >> 16u) & 255u), float(m >> 24u)) - 1.0;
+                [[unroll]] for (uint n = 0u; n < NT; n++) t[n] += dot(wv, XV(n, c, 4u * i4 + bi));
+            }
+        }
+        [[unroll]] for (uint n = 0u; n < NT; n++) acc[n] += d * t[n];
+        return;
+    }
+    [[dont_unroll]] for (uint e = 0; e < 64u; e++) {
         const float v = gsq_elem(w, ty, rb, c * 64u + e);
         [[unroll]] for (uint n = 0; n < NT; n++) acc[n] += v * XV(n, c, e >> 2u)[e & 3u];
     }
 }
+#endif
 
 void dot64(uint ty, uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, inout float acc[NT]) {
+#ifdef QX_GSQ
     if (gsq_is(ty)) { dot64_gsq(ty, base, a, r, c, acc); return; }
+#endif
     if (ty == 8) {
         const uint blk = r * (pc.K / 32u) + 2u * c;
         BU4 q = BU4(base + a);
@@ -225,25 +326,25 @@ void main() {
         if (base == 0ul) return;
         mtok[0] = gl_WorkGroupID.z;
         mslot[0] = k;
-        mwk[0] = MODE == 3 ? act[pc.sel_off + zo + 8u + k] : 1.0;
+        mwk[0] = MODE == 3 ? act[pc.sel_off + zo + QS_W + k] : 1.0;
         if (NT > 1) {
             // Dedupe across verify tokens: the earliest token selecting this GPU expert computes all matching tokens
             // in one weight pass; later tokens return immediately.
             for (uint t = 0u; t < gl_WorkGroupID.z; t++) {
                 const uint tzo = t * pc.fs;
                 const uint tzm = floatBitsToUint(act[pc.sel_off + tzo + QS_ZC]);
-                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                [[unroll]] for (uint j = 0u; j < QTOPK; j++) {
                     if (floatBitsToUint(act[pc.sel_off + tzo + j]) == id && qx_exp_addr(pc.tbl_off, id, tzm, j) == base) return;
                 }
             }
             for (uint t = gl_WorkGroupID.z + 1u; t < NT; t++) {
                 const uint tzo = t * pc.fs;
                 const uint tzm = floatBitsToUint(act[pc.sel_off + tzo + QS_ZC]);
-                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                [[unroll]] for (uint j = 0u; j < QTOPK; j++) {
                     if (floatBitsToUint(act[pc.sel_off + tzo + j]) == id && qx_exp_addr(pc.tbl_off, id, tzm, j) == base) {
                         mtok[n_tok] = t;
                         mslot[n_tok] = j;
-                        mwk[n_tok] = MODE == 3 ? act[pc.sel_off + tzo + 8u + j] : 1.0;
+                        mwk[n_tok] = MODE == 3 ? act[pc.sel_off + tzo + QS_W + j] : 1.0;
                         n_tok++;
                         break;
                     }
@@ -279,14 +380,14 @@ void main() {
 
     const uint SG = gl_SubgroupSize, lane = gl_SubgroupInvocationID;
     const uint NC = pc.K / 64u;
-    const uint LPR = min(SG, NC);
+    const uint LPR = pc.G >> 8u; // lanes per row: a power of two <= min(SG, NC) (the xor reduction below), chosen on the host
     const uint li = lane % LPR, rs = lane / LPR;
     const uint RPS = SG / LPR;
-    const uint G = pc.G;
+    const uint G = pc.G & 255u;
     const uint grp = gl_SubgroupID / G, gi = gl_SubgroupID % G;
     const uint RW = RPS * (gl_NumSubgroups / G);
     const uint ntiles = (pc.N + RW - 1u) / RW;
-    const float wk = MODE == 3 ? act[pc.sel_off + zo + 8u + k] : 1.0;
+    const float wk = MODE == 3 ? act[pc.sel_off + zo + QS_W + k] : 1.0;
     const uint out_off = pc.out_off + zo + (MODE >= 2 ? k * pc.out_kstride : 0u);
     const uint cout = MODE < 2 ? pc.out_kstride : 0u;
     for (uint tile = gl_WorkGroupID.x; tile < ntiles; tile += gl_NumWorkGroups.x) {

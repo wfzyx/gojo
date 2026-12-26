@@ -1,19 +1,19 @@
 #version 450
 // Qwen4 prefill: MoE output fused with the hyper-connection combine:
-//   y = shared gate * ysh[tok] + sum_k w_k Y[off[e_k] + row_k];  R[tok][s] += 2 sigmoid(inject[tok][s]) y. Grid (8, n).
+//   y = shared gate * ysh[tok] + sum_k w_k Y[off[e_k] + row_k];  R[tok][s] += 2 sigmoid(inject[tok][s]) y. Grid (QE / 256, n).
 #include "common.glsl"
 #include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint y_off, ysh_off, sel_off, cnt_off; uint r_off, inj_off, inj_ld, pad; } pc;
 void main() {
     const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x, tok = gl_WorkGroupID.y;
-    const uint so = pc.sel_off + tok * 28u;
-    float y = act[so + 24u] * act[pc.ysh_off + tok * QE + i];
-    [[unroll]] for (uint k = 0; k < 8; k++) {
+    const uint so = pc.sel_off + tok * QB_SEL_LD;
+    float y = act[so + 3u * QTOPK] * act[pc.ysh_off + tok * QE + i];
+    [[unroll]] for (uint k = 0; k < QTOPK; k++) {
         const uint e = act_u[so + k];
-        const uint r = act_u[pc.cnt_off + 256u + e] + act_u[so + 16u + k];
-        y += act[so + 8u + k] * act[pc.y_off + r * QE + i];
+        const uint r = act_u[pc.cnt_off + QNE + e] + act_u[so + 2u * QTOPK + k];
+        y += act[so + QTOPK + k] * act[pc.y_off + r * QE + i];
     }
     [[unroll]] for (uint s = 0; s < QHC; s++)
-        act[pc.r_off + tok * 8192u + s * QE + i] += 2.0 * sigmoid_f(act[pc.inj_off + tok * pc.inj_ld + s]) * y;
+        act[pc.r_off + tok * QHCE + s * QE + i] += 2.0 * sigmoid_f(act[pc.inj_off + tok * pc.inj_ld + s]) * y;
 }

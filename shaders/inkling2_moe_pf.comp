@@ -1,0 +1,297 @@
+#version 460
+// High-performance KHR_cooperative_matrix (WMMA) Batched Prefill MoE kernel for Inkling 2 (M > 1).
+// Supports NVFP4 (40), Q8_0 (8), Q5_K (13) via 64-bit BDA.
+//
+//   op == 3 (1 WG): buckets (t, k) by expert id [0..127] into compact 16-token tiles.
+//                   Writes n_tiles at bucket_off+0, tile_desc[i] = (eid<<24)|(nt<<16)|start at bucket_off+1+i,
+//                   and sorted_tk[0..M*top_k-1] at bucket_off+512.
+//   op == 4: batched gate_up (N = 2*n_ff). Dispatch (ceil(N/64), max_tiles, 1). X indexed by tk/top_k, scale = sc2.
+//   op == 5: batched down (N = n_embd).    Dispatch (ceil(N/64), max_tiles, 1). X indexed by tk, scale = sc2 * rw[tk].
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : enable
+#include "common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer Bytes { uint8_t b[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16s  { float16_t h[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32s  { uint u[]; };
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint  op;
+    uint  addr_lo;
+    uint  addr_hi;
+    uint  w_type;
+    uint  scale_off;
+    uint  ids_off;
+    uint  wts_off;
+    uint  x_off;
+    uint  y_off;
+    uint  K;
+    uint  N;
+    uint  M;
+    uint  top_k;
+    float beta;
+    float lb;
+    uint  exp_bytes;
+    uint  bucket_off;
+};
+
+#define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// BM=64, BN=16, BK=64: 1 uvec4 = 8 f16s, stride = 9 uvec4 (72 f16s, bank-conflict-free).
+shared uvec4 sW[64 * 9];
+shared uvec4 sX[16 * 9];
+shared float sC[4 * 256]; // up to 4 Wave64 subgroups (or 8 Wave32 -> reduced in 2 passes if needed, wait: 8*256 = 8 KB!)
+shared uint  s_tk[16];
+shared uint  s_cnt[128];
+shared uint  s_off[128];
+
+const uint FP4_MAG = 0xC8643210u;
+
+float fp4_val(uint nib) {
+    float mag = float((FP4_MAG >> ((nib & 7u) * 4u)) & 0xFu);
+    return ((nib & 8u) != 0u) ? -mag : mag;
+}
+
+float ue4m3_to_f32(uint x) {
+    if (x == 0u || x == 0x7Fu) return 0.0;
+    uint e = (x >> 3u) & 0xFu;
+    uint m = x & 0x7u;
+    if (e == 0u) return float(m) * (1.0 / 1024.0);
+    return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+}
+
+uint pk(float a, float b) { return packHalf2x16(vec2(a, b)); }
+
+uint row_bytes_fn() {
+    if (w_type == 40u) return (K >> 6u) * 36u;
+    if (w_type == 8u)  return (K >> 5u) * 34u;
+    return (K >> 8u) * 176u;
+}
+
+// Dequantize 16 contiguous elements [wk*16, wk*16+16) of the 64-element chunk `bk` into sW[wdst + 0..1].
+void dequant16(uint64_t row_addr, uint bk, uint wk, uint wdst) {
+    float v[16];
+    if (w_type == 40u) {
+        // NVFP4: bk is the 64-elem block index, wk (0..3) is the exact 16-elem sub-block!
+        uint64_t baddr = row_addr + uint64_t(bk) * 36ul;
+        float d = ue4m3_to_f32(uint(Bytes(baddr).b[wk]));
+        uint q0 = U32s(baddr + 4ul + uint64_t(wk * 8u)).u[0];
+        uint q1 = U32s(baddr + 4ul + uint64_t(wk * 8u + 4u)).u[0];
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint bv = (q0 >> (j * 8u)) & 0xFFu;
+            v[j]      = fp4_val(bv & 0xFu) * d;
+            v[j + 8u] = fp4_val(bv >> 4u)  * d;
+        }
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint bv = (q1 >> (j * 8u)) & 0xFFu;
+            v[j + 4u]  = fp4_val(bv & 0xFu) * d;
+            v[j + 12u] = fp4_val(bv >> 4u)  * d;
+        }
+    } else if (w_type == 8u) {
+        // Q8_0: 2 blocks per 64 elems -> block = bk*2 + (wk>>1), half = (wk&1)*16
+        uint ib = (bk << 1u) + (wk >> 1u);
+        uint h0 = (wk & 1u) * 16u;
+        uint64_t baddr = row_addr + uint64_t(ib) * 34ul;
+        float d = float(F16s(baddr).h[0]);
+        uint64_t qaddr = baddr + 2ul + uint64_t(h0);
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint w4 = U32s(qaddr + uint64_t(j * 4u)).u[0];
+            v[j * 4u + 0u] = float(bitfieldExtract(int(w4),  0, 8)) * d;
+            v[j * 4u + 1u] = float(bitfieldExtract(int(w4),  8, 8)) * d;
+            v[j * 4u + 2u] = float(bitfieldExtract(int(w4), 16, 8)) * d;
+            v[j * 4u + 3u] = float(bitfieldExtract(int(w4), 24, 8)) * d;
+        }
+    } else {
+        // Q5_K: 4 chunks of 64 elems per 256-elem superblock -> ib = bk>>2, j = bk&3
+        // wk=0..1 -> first 32 (low nibbles, l=0..15 / 16..31), wk=2..3 -> second 32 (high nibbles, l=0..15 / 16..31)
+        uint ib = bk >> 2u;
+        uint j  = bk & 3u;
+        uint64_t baddr = row_addr + uint64_t(ib) * 176ul;
+        float d    = float(F16s(baddr).h[0]);
+        float dmin = float(F16s(baddr + 2ul).h[0]);
+        Bytes sc_b = Bytes(baddr + 4ul);
+        Bytes qh_b = Bytes(baddr + 16ul);
+        Bytes qs_b = Bytes(baddr + 48ul);
+        uint is = 2u * j + (wk >> 1u);
+        uint sc, mn;
+        if (is < 4u) {
+            sc = uint(sc_b.b[is]) & 63u;
+            mn = uint(sc_b.b[is + 4u]) & 63u;
+        } else {
+            sc = (uint(sc_b.b[is + 4u]) & 0xFu) | ((uint(sc_b.b[is - 4u]) >> 6u) << 4u);
+            mn = (uint(sc_b.b[is + 4u]) >> 4u)  | ((uint(sc_b.b[is])      >> 6u) << 4u);
+        }
+        float ds = d * float(sc);
+        float dm = dmin * float(mn);
+        uint is_hi = wk >> 1u;
+        uint ubit  = (is_hi == 0u) ? (1u << (2u * j)) : (2u << (2u * j));
+        uint l0    = (wk & 1u) * 16u;
+        uint qbase = j * 32u;
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            uint l = l0 + i;
+            uint q = uint(qs_b.b[qbase + l]);
+            uint nib = (is_hi == 0u) ? (q & 0xFu) : (q >> 4u);
+            uint h = ((uint(qh_b.b[l]) & ubit) != 0u) ? 16u : 0u;
+            v[i] = ds * float(nib + h) - dm;
+        }
+    }
+    sW[wdst + 0u] = uvec4(pk(v[0], v[1]), pk(v[2], v[3]), pk(v[4], v[5]), pk(v[6], v[7]));
+    sW[wdst + 1u] = uvec4(pk(v[8], v[9]), pk(v[10], v[11]), pk(v[12], v[13]), pk(v[14], v[15]));
+}
+
+void store_tile(CM_C acc, uint r0, uint nt, float sc2, uint tid, uint sg_id, uint n_sg) {
+    // Reduce across n_sg subgroups (4 on Wave64; if 8 on Wave32, reduce in two halves of 4).
+    if (n_sg <= 4u) {
+        coopMatStore(acc, sC, sg_id * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        uint lr = tid >> 4u;  // 0..15
+        uint lc = tid & 15u;  // 0..15
+        uint r = r0 + lr;
+        if (r < N && lc < nt) {
+            float sum = 0.0;
+            for (uint s = 0u; s < n_sg; s++) sum += sC[s * 256u + tid];
+            uint tk = s_tk[lc];
+            float mult = (op == 5u) ? (sc2 * act[wts_off + tk]) : sc2;
+            act[y_off + tk * N + r] = sum * mult;
+        }
+        barrier();
+    } else {
+        // 8 subgroups (Wave32): pass 0 stores sg 0..3, pass 1 adds sg 4..7
+        if (sg_id < 4u) coopMatStore(acc, sC, sg_id * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        float part = 0.0;
+        for (uint s = 0u; s < 4u; s++) part += sC[s * 256u + tid];
+        barrier();
+        if (sg_id >= 4u) coopMatStore(acc, sC, (sg_id - 4u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        uint lr = tid >> 4u;
+        uint lc = tid & 15u;
+        uint r = r0 + lr;
+        if (r < N && lc < nt) {
+            for (uint s = 0u; s < 4u; s++) part += sC[s * 256u + tid];
+            uint tk = s_tk[lc];
+            float mult = (op == 5u) ? (sc2 * act[wts_off + tk]) : sc2;
+            act[y_off + tk * N + r] = part * mult;
+        }
+        barrier();
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (op == 3u) {
+        if (tid != 0u) return;
+        for (uint e = 0u; e < 128u; e++) s_cnt[e] = 0u;
+        uint tot = M * top_k;
+        for (uint p = 0u; p < tot; p++) s_cnt[act_u[ids_off + p]] += 1u;
+        uint run = 0u;
+        uint n_tiles = 0u;
+        for (uint e = 0u; e < 128u; e++) {
+            s_off[e] = run;
+            uint c = s_cnt[e];
+            for (uint b = 0u; b < c; b += 16u) {
+                uint nt = min(16u, c - b);
+                act_u[bucket_off + 1u + n_tiles] = (e << 24u) | (nt << 16u) | (run + b);
+                n_tiles += 1u;
+            }
+            run += c;
+            s_cnt[e] = 0u;
+        }
+        act_u[bucket_off] = n_tiles;
+        for (uint p = 0u; p < tot; p++) {
+            uint e = act_u[ids_off + p];
+            uint dst = s_off[e] + s_cnt[e];
+            s_cnt[e] += 1u;
+            act_u[bucket_off + 512u + dst] = p;
+        }
+        return;
+    }
+
+    const uint tile_idx = gl_WorkGroupID.y;
+    const uint n_tiles  = act_u[bucket_off];
+    if (tile_idx >= n_tiles) return;
+
+    const uint desc  = act_u[bucket_off + 1u + tile_idx];
+    const uint eid   = desc >> 24u;
+    const uint nt    = (desc >> 16u) & 0xFFu;
+    const uint start = desc & 0xFFFFu;
+
+    if (tid < 16u) {
+        s_tk[tid] = (tid < nt) ? act_u[bucket_off + 512u + start + tid] : 0u;
+    }
+    barrier();
+
+    const uint sg_id = gl_SubgroupID;
+    const uint n_sg  = 256u / gl_SubgroupSize; // 4 on Wave64, 8 on Wave32
+    const uint row0  = gl_WorkGroupID.x * 64u;
+    const float sc2  = (scale_off != 0xFFFFFFFFu) ? w_f32[scale_off + eid] : 1.0;
+
+    const uint64_t base_addr = (uint64_t(addr_hi) << 32ul) | uint64_t(addr_lo);
+    const uint64_t exp_addr  = base_addr + uint64_t(eid) * uint64_t(exp_bytes);
+    const uint rb = row_bytes_fn();
+
+    const uint wr   = tid >> 2u;   // 0..63
+    const uint wk   = tid & 3u;    // 0..3
+    const uint gn   = min(row0 + wr, N - 1u);
+    const uint64_t row_addr = exp_addr + uint64_t(gn) * uint64_t(rb);
+    const uint wdst = wr * 9u + wk * 2u;
+
+    // X load: 16 tokens x 64 floats -> 128 threads load 8 floats (1 uvec4 of f16) each!
+    const uint xt   = tid >> 3u;   // 0..31 (only 0..15 active)
+    const uint xk8  = tid & 7u;    // 0..7
+    const bool xt_ok = (xt < nt);
+    const uint xtk  = (xt < 16u) ? s_tk[xt] : 0u;
+    const uint xrow = (op == 4u) ? (xtk / top_k) : xtk;
+
+    CM_C acc0 = CM_C(0.0);
+    CM_C acc1 = CM_C(0.0);
+    CM_C acc2 = CM_C(0.0);
+    CM_C acc3 = CM_C(0.0);
+
+    const uint n_bk = K >> 6u; // 36 for K=2304, 18 for K=1152
+    for (uint bk = 0u; bk < n_bk; bk++) {
+        dequant16(row_addr, bk, wk, wdst);
+
+        if (xt < 16u) {
+            if (xt_ok) {
+                uint xidx4 = (x_off + xrow * K + (bk << 6u) + (xk8 << 3u)) >> 2u;
+                vec4 xv0 = act4[xidx4 + 0u];
+                vec4 xv1 = act4[xidx4 + 1u];
+                sX[xt * 9u + xk8] = uvec4(packHalf2x16(xv0.xy), packHalf2x16(xv0.zw), packHalf2x16(xv1.xy), packHalf2x16(xv1.zw));
+            } else {
+                sX[xt * 9u + xk8] = uvec4(0u);
+            }
+        }
+        barrier();
+
+        // 4 K-slices of 16 elems (k_u4 = 0, 2, 4, 6). On Wave64 (n_sg=4), each sg handles 1 slice!
+        // On Wave32 (n_sg=8), sg 0..3 handle slices 0..3 (sg 4..7 skip).
+        if (sg_id < 4u) {
+            uint k_u4 = sg_id * 2u;
+            CM_B b;
+            CM_A a;
+            coopMatLoad(b, sX, k_u4, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(a, sW, k_u4,            9u, gl_CooperativeMatrixLayoutRowMajor); acc0 = coopMatMulAdd(a, b, acc0);
+            coopMatLoad(a, sW, 16u * 9u + k_u4, 9u, gl_CooperativeMatrixLayoutRowMajor); acc1 = coopMatMulAdd(a, b, acc1);
+            coopMatLoad(a, sW, 32u * 9u + k_u4, 9u, gl_CooperativeMatrixLayoutRowMajor); acc2 = coopMatMulAdd(a, b, acc2);
+            coopMatLoad(a, sW, 48u * 9u + k_u4, 9u, gl_CooperativeMatrixLayoutRowMajor); acc3 = coopMatMulAdd(a, b, acc3);
+        }
+        barrier();
+    }
+
+    store_tile(acc0, row0 +  0u, nt, sc2, tid, sg_id, min(n_sg, 4u));
+    store_tile(acc1, row0 + 16u, nt, sc2, tid, sg_id, min(n_sg, 4u));
+    store_tile(acc2, row0 + 32u, nt, sc2, tid, sg_id, min(n_sg, 4u));
+    store_tile(acc3, row0 + 48u, nt, sc2, tid, sg_id, min(n_sg, 4u));
+}

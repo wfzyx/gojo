@@ -1,0 +1,257 @@
+#version 450
+// Chunk-verify matvec on AMD RDNA3 WMMA (wave32), C[t, r] = sum_k X[t, k] W[r, k], t < M <= 16 * NT (NT = 1: M <= 16, NT = 2: M <= 32), weights Q4_0 / Q8_0.
+// Same job and push constants as mmv_tcf.comp, which assumes NVIDIA's mma.m16n8k16 fragment layout. RADV only
+// exposes 16x16x16 cooperative matrices, laid out per `gojo cmprobe` on the RX 7900 XT:
+//   A (16 x 16): lane l holds row l & 15, element i = k column i (lanes 16..31 repeat lanes 0..15)
+//   B (16 x 16): lane l holds token column l & 15, element i = k row i
+//   C (16 x 16, f32): lane l element i = row 2 * i + (l >> 4), column l & 15
+// so a lane dequantizes the 16 consecutive k of one weight row straight into its A fragment (no shuffles).
+// Weights are repacked per (16-row tile, 128-k group) by pk_q4x / bd_pk_frag, one row = 64 B (Q4) / 128 B (Q8), stored
+// as uvec4 [j][row] so a load instruction reads 16 contiguous rows (256 B):
+//   slice s (16 k) = words 2s, 2s + 1 (Q4: 8 nibbles each; element 2p at bit 4p, element 2p + 1 at bit 16 + 4p)
+//   or words 4s .. 4s + 3 (Q8: bias-128 bytes; element 4w + 2p at byte p, element 4w + 2p + 1 at byte p + 2),
+//   scales [tile][row][4 blocks] f16 (uvec2). qs_off / d_off are uvec4 offsets.
+// Workgroup = RT 16-row tiles (pairs for swiglu) x NW warps splitting K; partial sums reduce through shared memory.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+#include "lfm3_tree.glsl"
+layout(local_size_x_id = 4) in;
+layout(constant_id = 0) const uint EPI = 0;    // 0: f32 store, 1: swiglu (rows r and r+N) -> f16,
+                                               // 2: LFM short conv over rows [b r | c r+N | x r+2N] -> f16
+                                               // 3: DFlash 2 drafter output conv: act[c_off + t * ldc + r] += (base0 + kc0) * o[t] + (base1 + kc1) * o[t-1]
+                                               //    (convw_off = base + 2D, state_off = kc offset of token 0 (side 1), hist_off = NG, tree = CG; kc stride per token 4 * NG)
+layout(constant_id = 3) const uint NW = 8;     // warps splitting K (workgroup = 32 * NW threads, constant 4)
+layout(constant_id = 5) const uint RT = 1;     // 16-row tiles per workgroup (x fragments reused across them)
+layout(constant_id = 6) const uint QB = 4;     // weight bits: 4 (Q4_0) or 8 (Q8_0)
+layout(constant_id = 8) const uint GU = 1;     // K groups whose weight loads are issued together (Q4)
+layout(constant_id = 9) const uint SEP = 0;    // EPI 1: the second (up) weight matrix is separate: qs_off / d_off = pad0 / pad1 (drafter gate / up); output clamped to f16
+layout(constant_id = 10) const uint MM = 0;    // EPI 0 multi-matrix: gridDim.x = G * ceil(N / (16 RT)); matrix m = wg / that adds m * pad0 (uvec4) to qs_off, m * pad1 (uvec4) to d_off, m * kc (f32) to c_off
+layout(constant_id = 7) const uint NT = 1;     // 16-token B tiles: 2 tiles share every dequantized weight tile (M <= 32)
+
+layout(push_constant) uniform PC {
+    uint M, N, K, a_off;          // a_off in halves
+    uint lda, c_off, ldc, qs_off; // c_off: f32 elements (EPI 0) / halves (EPI 1); qs_off in uvec4 units
+    uint d_off, kc, pad0, pad1;
+    uint convw_off, state_off, hist_off, tree;   // EPI 2: conv weights [N][7], state [N][6], per-token post-states
+} pc;
+
+const uint NP = EPI == 1 ? 2 : (EPI == 2 ? 3 : 1);
+// EPI 0/1 reduce one 16-token tile at a time through red (LDS stays NW * NP * RT * 1 KiB); the EPI 2 tree conv reads every token's
+// b*x / c by ancestor path, so it keeps all 16 * NT tokens resident.
+const uint TW = EPI == 2 ? 16 * NT : 16;   // tokens per row of red
+const uint TS = 16 * TW;                   // floats per (tile, part) in red: [row][token]
+shared float red[NW][NP][RT * TS];
+
+#define FA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define FC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// two consecutive weights (biased by `bias`, packed as a 4-bit / 8-bit field pair already masked to bits 0..3|16..19 or 0..7|16..23) -> f16 pair * d
+f16vec2 pair(uint m, float16_t bias, f16vec2 dd) {
+    return (unpackFloat2x16(m | 0x64006400u) - f16vec2(bias)) * dd;
+}
+
+void main() {
+    const uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint row = lane & 15u;
+    const uint ntile = (pc.N + 15) / 16;
+    const uint nwg = (ntile + RT - 1) / RT;
+    const uint mat = MM != 0u ? gl_WorkGroupID.x / nwg : 0u;
+    const uint r0 = (MM != 0u ? gl_WorkGroupID.x % nwg : gl_WorkGroupID.x) * 16 * RT;
+    const uint qs_base = pc.qs_off + mat * pc.pad0, d_base = pc.d_off + mat * pc.pad1;
+    const uint nb = pc.K / 32;
+    // K slices in whole steps of 4 blocks (one 128-k group)
+    const uint g0 = (warp * (nb / 4)) / NW, g1 = ((warp + 1) * (nb / 4)) / NW;
+    FC acc[NP][RT][NT];
+    [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) [[unroll]] for (uint n = 0; n < NT; n++) acc[p][rt][n] = FC(0.0);
+
+    for (uint g = g0; g < g1; g += GU) {
+        const uint grp = g;
+        if (QB == 4) {
+            // issue the weight loads of GU groups before any of their math (more bytes in flight per warp)
+            uvec2 S[GU][NP][RT];
+            uvec4 W[GU][NP][RT][4];
+            [[unroll]] for (uint u = 0; u < GU; u++) [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) {
+                if (grp + u < g1) {
+                    const bool sp = SEP != 0u && p == 1u;
+                    const uint tb = ((sp ? 0u : (p * pc.N) / 16) + min(r0 / 16 + rt, ntile - 1)) * (nb / 4) + grp + u;
+                    S[u][p][rt] = w_u2[(sp ? pc.pad1 : d_base) * 2 + tb * 16 + row];
+                    const uint qb = (sp ? pc.pad0 : qs_base) + tb * 64 + row;
+                    [[unroll]] for (uint j = 0; j < 4; j++) W[u][p][rt][j] = w_u4[qb + j * 16];
+                }
+            }
+            [[unroll]] for (uint u = 0; u < GU; u++) {
+                if (grp + u < g1) {
+                    [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) {
+                        [[unroll]] for (uint j = 0; j < 4; j++) {
+                            [[unroll]] for (uint h = 0; h < 2; h++) {
+                                const uint s = j * 2 + h;               // slice; 32-block b = j
+                                const f16vec2 dd = f16vec2(unpackFloat2x16(j < 2 ? S[u][p][rt].x : S[u][p][rt].y)[j & 1u]);
+                                FA a;
+                                [[unroll]] for (uint wi = 0; wi < 2; wi++) {
+                                    const uint w = W[u][p][rt][j][h * 2 + wi];
+                                    [[unroll]] for (uint q = 0; q < 4; q++) {
+                                        const f16vec2 v = pair((w >> (4 * q)) & 0x000F000Fu, float16_t(1032.0), dd);
+                                        a[wi * 8 + 2 * q] = v.x; a[wi * 8 + 2 * q + 1] = v.y;
+                                    }
+                                }
+                                [[unroll]] for (uint n = 0; n < NT; n++) {
+                                    FB xb;   // reloaded per slice: stays in L0, keeps VGPR use at 2 live B fragments
+                                    coopMatLoad(xb, act_h, pc.a_off + (grp + u) * 128 + s * 16 + n * 16 * pc.lda, pc.lda, gl_CooperativeMatrixLayoutColumnMajor);
+                                    acc[p][rt][n] = coopMatMulAdd(a, xb, acc[p][rt][n]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        [[unroll]] for (uint u = 0; u < GU; u++) {
+            const uint grp = g + u;
+            if (grp < g1) {
+                [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) {
+                    const bool sp = SEP != 0u && p == 1u;
+                    const uint tb = ((sp ? 0u : (p * pc.N) / 16) + min(r0 / 16 + rt, ntile - 1)) * (nb / 4) + grp;
+                    const uvec2 S = w_u2[(sp ? pc.pad1 : d_base) * 2 + tb * 16 + row];
+                const uint qb = (sp ? pc.pad0 : qs_base) + tb * 128 + row;
+                [[unroll]] for (uint s = 0; s < 8; s++) {
+                    const uvec4 W = w_u4[qb + s * 16];
+                    const uint b = s >> 1;
+                    const f16vec2 dd = f16vec2(unpackFloat2x16(b < 2 ? S.x : S.y)[b & 1u]);
+                    FA a;
+                    [[unroll]] for (uint wi = 0; wi < 4; wi++) {
+                        [[unroll]] for (uint q = 0; q < 2; q++) {
+                            const f16vec2 v = pair((W[wi] >> (8 * q)) & 0x00FF00FFu, float16_t(1152.0), dd);
+                            a[wi * 4 + 2 * q] = v.x; a[wi * 4 + 2 * q + 1] = v.y;
+                        }
+                    }
+                    [[unroll]] for (uint n = 0; n < NT; n++) {
+                        FB xb;
+                        coopMatLoad(xb, act_h, pc.a_off + grp * 128 + s * 16 + n * 16 * pc.lda, pc.lda, gl_CooperativeMatrixLayoutColumnMajor);
+                        acc[p][rt][n] = coopMatMulAdd(a, xb, acc[p][rt][n]);
+                    }
+                }
+                }
+            }
+        }
+    }
+    if (EPI != 2) {
+        [[unroll]] for (uint n = 0; n < NT; n++) {
+            [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++)
+                coopMatStore(acc[p][rt][n], red[warp][p], rt * TS, 16, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            for (uint e = gl_LocalInvocationID.x; e < RT * TS; e += 32 * NW) {
+                const uint el = e % TS, r = (e / TS) * 16 + el / 16, t = n * 16 + el % 16;
+                if (t < pc.M && r0 + r < pc.N) {
+                    float gs = 0.0, us = 0.0;
+                    [[unroll]] for (uint w = 0; w < NW; w++) { gs += red[w][0][e]; if (EPI == 1) us += red[w][NP - 1][e]; }
+                    if (EPI == 0) act[pc.c_off + mat * pc.kc + t * pc.ldc + r0 + r] = gs;
+                    else if (EPI == 3) {
+                        const uint col = r0 + r, NG = pc.hist_off;
+                        const uint kb = pc.state_off + t * (4u * NG), grp = col / pc.tree;
+                        float v = (w_f32[pc.convw_off + col] + act[kb + grp]) * gs;
+                        if (t > 0u) {
+                            float gp = 0.0;
+                            [[unroll]] for (uint w = 0; w < NW; w++) gp += red[w][0][e - 1u];
+                            v += (w_f32[pc.convw_off + pc.N + col] + act[kb + NG + grp]) * gp;
+                        }
+                        act[pc.c_off + t * pc.ldc + col] += v;
+                    } else {
+                        const float y = silu(gs) * us;
+                        act_h[pc.c_off + t * pc.ldc + r0 + r] = float16_t(SEP != 0u ? clamp(y, -65504.0, 65504.0) : y);
+                    }
+                }
+            }
+            if (n + 1 < NT) barrier();
+        }
+        return;
+    }
+    [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) [[unroll]] for (uint n = 0; n < NT; n++)
+        coopMatStore(acc[p][rt][n], red[warp][p], rt * TS + n * 16, TW, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    if (EPI == 2 && pc.tree == 1u) {
+        // draft tree: every (channel, token) pair is independent, so the whole workgroup works on them in parallel
+        // (index e = (tile * 16 + row) * TW + token = the element's index in red)
+        for (uint e = gl_LocalInvocationID.x; e < RT * TS; e += 32 * NW) {
+            if (e % TW < pc.M) {
+                float bs = 0.0, cs = 0.0, xs = 0.0;
+                [[unroll]] for (uint w = 0; w < NW; w++) { bs += red[w][0][e]; cs += red[w][min(1u, NP - 1u)][e]; xs += red[w][NP - 1u][e]; }
+                red[0][0][e] = bs * xs; red[0][min(1u, NP - 1u)][e] = cs;
+            }
+        }
+        barrier();
+        for (uint e = gl_LocalInvocationID.x; e < RT * TS; e += 32 * NW) {
+            const uint t = e % TW, ch = r0 + e / TW;
+            if (t < pc.M && ch < pc.N) {
+                const uint rb = e - t;
+                const uint dp = TREE_DEPTH(t);
+                float tw[7], w7[7];
+                [[unroll]] for (uint k = 0; k < 7; k++) w7[k] = w_f32[pc.convw_off + ch * 7 + k];
+                [[unroll]] for (uint k = 0; k < 7; k++) {
+                    const uint d = 6u - k;
+                    const uint a = d <= dp ? dp - d : 0u, si = min(k + dp, 5u);
+                    tw[k] = d <= dp ? red[0][0][rb + TREE_PATH(t, a)] : act[pc.state_off + ch * 6 + si];
+                }
+                float conv = 0.0;
+                [[unroll]] for (uint k = 0; k < 7; k++) conv += tw[k] * w7[k];
+                act_h[pc.c_off + t * pc.ldc + ch] = float16_t(red[0][min(1u, NP - 1u)][rb + t] * conv);
+                [[unroll]] for (uint k = 0; k < 6; k++) act[pc.hist_off + t * 12288 + ch * 6 + k] = tw[k + 1];
+            }
+        }
+        return;
+    }
+    if (EPI == 2) {
+        // one thread per channel: causal depthwise conv (L = 7) over [state(6), b*x of tokens 0..M-1]
+        const uint r = gl_LocalInvocationID.x, ch = r0 + r;
+        if (r < 16 * RT && ch < pc.N) {
+            float win[7], w7[7];
+            [[unroll]] for (uint k = 0; k < 6; k++) win[k] = act[pc.state_off + ch * 6 + k];
+            [[unroll]] for (uint k = 0; k < 7; k++) w7[k] = w_f32[pc.convw_off + ch * 7 + k];
+            if (pc.tree != 0u) {
+                // draft tree: row t's window is b*x of its 6 ancestors (the committed state past the root) + itself
+                // b*x and c per token, kept in this thread's own (row, token) slots of red (indexed by tree path, no private array)
+                [[unroll]] for (uint t = 0; t < 16 * NT; t++) {
+                    if (t < pc.M) {
+                        float bs = 0.0, cs = 0.0, xs = 0.0;
+                        const uint ri = (r >> 4) * TS + (r & 15u) * TW + t;
+                        [[unroll]] for (uint w = 0; w < NW; w++) {
+                            bs += red[w][0][ri]; cs += red[w][min(1u, NP - 1)][ri]; xs += red[w][NP - 1][ri];
+                        }
+                        red[0][0][ri] = bs * xs; red[0][min(1u, NP - 1u)][ri] = cs;
+                    }
+                }
+                const uint rb = (r >> 4) * TS + (r & 15u) * TW;
+                const float st0[6] = float[6](win[0], win[1], win[2], win[3], win[4], win[5]);
+                for (uint t = 0; t < pc.M; t++) {
+                    const uint dp = TREE_DEPTH(t);
+                    float tw[7];
+                    [[unroll]] for (uint k = 0; k < 7; k++) {
+                        const uint d = 6u - k;
+                        const uint a = d <= dp ? dp - d : 0u, si = min(k + dp, 5u);
+                        tw[k] = d <= dp ? red[0][0][rb + TREE_PATH(t, a)] : st0[si];
+                    }
+                    float conv = 0.0;
+                    [[unroll]] for (uint k = 0; k < 7; k++) conv += tw[k] * w7[k];
+                    act_h[pc.c_off + t * pc.ldc + ch] = float16_t(red[0][min(1u, NP - 1u)][rb + t] * conv);
+                    [[unroll]] for (uint k = 0; k < 6; k++) act[pc.hist_off + t * 12288 + ch * 6 + k] = tw[k + 1];
+                }
+                return;
+            }
+            for (uint t = 0; t < pc.M; t++) {
+                float bs = 0.0, cs = 0.0, xs = 0.0;
+                const uint ri = (r >> 4) * TS + (r & 15u) * TW + t;
+                [[unroll]] for (uint w = 0; w < NW; w++) {
+                    bs += red[w][0][ri]; cs += red[w][min(1u, NP - 1)][ri]; xs += red[w][NP - 1][ri];
+                }
+                win[6] = bs * xs;
+                float conv = 0.0;
+                [[unroll]] for (uint k = 0; k < 7; k++) conv += win[k] * w7[k];
+                act_h[pc.c_off + t * pc.ldc + ch] = float16_t(cs * conv);
+                [[unroll]] for (uint k = 0; k < 6; k++) { win[k] = win[k + 1]; act[pc.hist_off + t * 12288 + ch * 6 + k] = win[k]; }
+            }
+        }
+        return;
+    }
+}

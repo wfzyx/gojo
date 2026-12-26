@@ -1,7 +1,8 @@
 #version 450
 // Qwen4 prefill, PLE step 2: the dilated causal conv (taps t-9, t-6, t-3, t) over the ubatch's tokens in order,
-// thread = channel (8192); R[tok] += silu(conv); the decode history (last 9 inputs) is left in place.
+// thread = channel (QHCE); R[tok] += silu(conv); the decode history (last 9 inputs) is left in place.
 #include "common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint xc_off, r_off, conv_w, hist_off; uint n, pad0, pad1, pad2; } pc;
 void main() {
@@ -12,11 +13,11 @@ void main() {
     const float w0 = float(w_f16[pc.conv_w + e * 4u]), w1 = float(w_f16[pc.conv_w + e * 4u + 1u]);
     const float w2 = float(w_f16[pc.conv_w + e * 4u + 2u]), w3 = float(w_f16[pc.conv_w + e * 4u + 3u]);
     for (uint tok = 0; tok < pc.n; tok++) {
-        const float x = act[pc.xc_off + tok * 8192u + e];
+        const float x = act[pc.xc_off + tok * QHCE + e];
         const float y = w0 * h[0] + w1 * h[3] + w2 * h[6] + w3 * x;
         [[unroll]] for (uint j = 0; j < 8; j++) h[j] = h[j + 1];
         h[8] = x;
-        act[pc.r_off + tok * 8192u + e] += silu(y);
+        act[pc.r_off + tok * QHCE + e] += silu(y);
     }
     [[unroll]] for (uint j = 0; j < 9; j++) act[hb + j] = h[j];
 }

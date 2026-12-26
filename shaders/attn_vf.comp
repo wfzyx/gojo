@@ -4,10 +4,12 @@
 // q/k/v were prepared by qkrope_b (q f16 pre-scaled [T][16][128]; k/v already in the cache, including the chunk).
 // Writes unnormalized partials (o[128], m, l) per (token, query head, split); attn_comb merges them.
 #include "common.glsl"
+#include "lfm3_tree.glsl"
 layout(local_size_x = 128) in;
 layout(push_constant) uniform PC {
     uint q_off, k_off, v_off, cap;
     uint window, part_off, S, part_tok_stride;
+    uint tree;      // 1: row tok attends to keys < p_pos plus its ancestors (TREE_PATH), at position p_pos + depth
 } pc;
 
 shared float wm[4][4], wl[4][4];
@@ -17,7 +19,8 @@ void main() {
     const uint t = gl_LocalInvocationID.x;
     const uint h = gl_WorkGroupID.x, s = gl_WorkGroupID.y, tok = gl_WorkGroupID.z;
     const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
-    const uint pos = p_pos + tok;
+    const bool tree = pc.tree != 0u;
+    const uint pos = p_pos + (tree ? TREE_DEPTH(tok) : tok);
 
     const uint lo = pc.window > 0 && pos + 1 > pc.window ? pos + 1 - pc.window : 0;
     const uint n = pos + 1 - lo;
@@ -32,7 +35,7 @@ void main() {
     [[unroll]] for (uint g = 0; g < 4; g++) { m[g] = -1e30; l[g] = 0.0; o[g] = vec4(0.0); }
 
     for (uint j = kb + warp; j < ke; j += 4) {
-        const uint slot = j % pc.cap;
+        const uint slot = (tree && j >= p_pos ? p_pos + TREE_PATH(tok, j - p_pos) : j) % pc.cap;
         const vec4 kk = vec4(kv4[(pc.k_off + (slot * 4 + h) * 128) / 4 + lane]);
         const vec4 vv = vec4(kv4[(pc.v_off + (slot * 4 + h) * 128) / 4 + lane]);
         [[unroll]] for (uint g = 0; g < 4; g++) {

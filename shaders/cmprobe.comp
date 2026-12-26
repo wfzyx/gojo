@@ -1,21 +1,25 @@
 #version 450
-// Debug probe: which (row, col) of a 16x16 f16 A matrix (and a 16x8 B matrix) each lane holds at element i.
+// Debug probe (gojo cmprobe): which (row, col) of 16x16 coopmat A / B / accumulator each lane holds at element i.
+// Values are loaded from shared memory row-major with value = row * 16 + col.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #include "common.glsl"
 layout(local_size_x = 32) in;
-layout(push_constant) uniform PC { uint out_off; } pc;
 shared float16_t sa[256];
+shared float sc[256];
 void main() {
     const uint l = gl_LocalInvocationID.x;
-    for (uint i = l; i < 256; i += 32) sa[i] = float16_t(float(i));   // row-major: value = row * 16 + col
+    for (uint i = l; i < 256; i += 32) { sa[i] = float16_t(float(i)); sc[i] = float(i); }
     barrier();
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
     coopMatLoad(a, sa, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
-    for (uint i = 0; i < a.length(); i++) act[pc.out_off + l * 16 + i] = float(a[i]);
-    act[pc.out_off + 32 * 16 + l] = float(a.length());
-    // B: 16 (k) x 8 (n) row-major: value = k * 8 + n
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB> b;
-    coopMatLoad(b, sa, 0, 8, gl_CooperativeMatrixLayoutRowMajor);
-    for (uint i = 0; i < b.length(); i++) act[pc.out_off + 1024 + l * 16 + i] = float(b[i]);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(b, sa, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c;
+    coopMatLoad(c, sc, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    // out: [0] lengths a,b,c ; A at 64 + l*16 + i ; B at 64 + 512 + l*16 + i ; C at 64 + 1024 + l*16 + i
+    if (l == 0) { act[0] = float(a.length()); act[1] = float(b.length()); act[2] = float(c.length()); act[3] = float(gl_SubgroupSize); }
+    for (uint i = 0; i < a.length(); i++) act[64 + l * 16 + i] = float(a[i]);
+    for (uint i = 0; i < b.length(); i++) act[64 + 512 + l * 16 + i] = float(b[i]);
+    for (uint i = 0; i < c.length(); i++) act[64 + 1024 + l * 16 + i] = c[i];
 }

@@ -1,0 +1,45 @@
+#version 460
+// DFlash 2 drafter row RMSNorm (D % 4 == 0, D <= 4096): the row stays in registers between the reduction and the
+// weighted write (generic_ops op 0 reloads it), 16-byte accesses. Grid (1, M, 1).
+// Optionally also writes the clamped f16 copy of the row (xh_off != 0, in halves, multiple of 4) for the tensor-core matvecs.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint  a_off, c_off, w_off, D, xh_off;
+    float eps;
+};
+
+shared float s_red[8];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint n4 = D >> 2u;
+    const uint ab = (a_off + t * D) >> 2u;
+    vec4 xv[4];
+    float ss = 0.0;
+    [[unroll]] for (uint u = 0u; u < 4u; u++) {
+        uint i = tid + 256u * u;
+        xv[u] = i < n4 ? act4[ab + i] : vec4(0.0);
+        ss += dot(xv[u], xv[u]);
+    }
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) s_red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) tot += s_red[s];
+    const float inv = inversesqrt(tot / float(D) + eps);
+    const uint cb = (c_off + t * D) >> 2u;
+    [[unroll]] for (uint u = 0u; u < 4u; u++) {
+        uint i = tid + 256u * u;
+        if (i < n4) {
+            uint wb = w_off + 4u * i;
+            vec4 w = w_off == 0xFFFFFFFFu ? vec4(1.0) : vec4(w_f32[wb], w_f32[wb + 1u], w_f32[wb + 2u], w_f32[wb + 3u]);
+            vec4 y = xv[u] * inv * w;
+            act4[cb + i] = y;
+            if (xh_off != 0u) act_h4[((xh_off + t * D) >> 2u) + i] = f16vec4(clamp(y, vec4(-65504.0), vec4(65504.0)));
+        }
+    }
+}

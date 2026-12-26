@@ -1,0 +1,313 @@
+#version 460
+// Decode MoE Expert FFN kernel for Inkling 2 (M == 1).
+// Tight 9 KB LDS (sx[2304]) for maximum CU occupancy!
+// local_size_x = 64: 8 rows/WG, 8 lanes/row (8x sx reuse, 16 rows for fused gate+up, 3-step subgroupShuffleXor).
+//   op == 0: fused gate_up + scale2 + SITU (loads sx ONCE for both gate & up!). Dispatch (ceil(n_ff / 8), top_k, M).
+//   op == 1: down + scale2 + router_weight. Dispatch (ceil(n_embd / 8), top_k, M).
+//   op == 2: combine top_k -> out[M, n_embd]. Dispatch (ceil(M * n_embd / 64), 1, 1).
+#include "common.glsl"
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer Bytes { uint8_t b[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16s  { float16_t h[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32s  { uint u[]; };
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint  op;
+    uint  addr_lo;
+    uint  addr_hi;
+    uint  w_type;
+    uint  scale_off;
+    uint  ids_off;
+    uint  wts_off;
+    uint  x_off;
+    uint  y_off;
+    uint  K;
+    uint  N;
+    uint  M;
+    uint  top_k;
+    float beta;
+    float lb;
+    uint  exp_bytes;
+    uint  bucket_off;
+};
+
+shared float sx[2304];
+
+const uint FP4_MAG = 0xC8643210u;
+
+float fp4_val(uint nib) {
+    float mag = float((FP4_MAG >> ((nib & 7u) * 4u)) & 0xFu);
+    return ((nib & 8u) != 0u) ? -mag : mag;
+}
+
+float ue4m3_to_f32(uint x) {
+    if (x == 0u || x == 0x7Fu) return 0.0;
+    uint e = (x >> 3u) & 0xFu;
+    uint m = x & 0x7u;
+    if (e == 0u) return float(m) * (1.0 / 1024.0);
+    return uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+}
+
+float reduce8(float v) {
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+uint row_bytes_fn() {
+    if (w_type == 40u) return (K >> 6u) * 36u;
+    if (w_type == 8u)  return (K >> 5u) * 34u;
+    if (w_type == 13u) return (K >> 8u) * 176u;
+    return (K >> 8u) * 144u;
+}
+
+// Fused gate+up NVFP4: loads sx[sk..sk+15] ONCE into registers for BOTH gate and up rows!
+vec2 dot2_nvfp4(uint64_t g_addr, uint64_t u_addr, uint lane) {
+    uint nb = K >> 6u; // 36 for K=2304
+    float ag = 0.0, au = 0.0;
+    for (uint ib = lane; ib < nb; ib += 8u) {
+        uint64_t ga = g_addr + uint64_t(ib) * 36ul;
+        uint64_t ua = u_addr + uint64_t(ib) * 36ul;
+        uint gd4 = U32s(ga).u[0];
+        uint ud4 = U32s(ua).u[0];
+        uint base_k = ib << 6u;
+        [[unroll]] for (uint s = 0u; s < 4u; s++) {
+            float gd = ue4m3_to_f32((gd4 >> (s * 8u)) & 0xFFu);
+            float ud = ue4m3_to_f32((ud4 >> (s * 8u)) & 0xFFu);
+            uint gq0 = U32s(ga + 4ul + uint64_t(s * 8u)).u[0];
+            uint gq1 = U32s(ga + 4ul + uint64_t(s * 8u + 4u)).u[0];
+            uint uq0 = U32s(ua + 4ul + uint64_t(s * 8u)).u[0];
+            uint uq1 = U32s(ua + 4ul + uint64_t(s * 8u + 4u)).u[0];
+            uint sk = base_k + s * 16u;
+            float sg = 0.0, su = 0.0;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                float xl = sx[sk + j];
+                float xh = sx[sk + j + 8u];
+                uint gb = (gq0 >> (j * 8u)) & 0xFFu;
+                uint ub = (uq0 >> (j * 8u)) & 0xFFu;
+                sg += fp4_val(gb & 0xFu) * xl + fp4_val(gb >> 4u) * xh;
+                su += fp4_val(ub & 0xFu) * xl + fp4_val(ub >> 4u) * xh;
+            }
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                float xl = sx[sk + j + 4u];
+                float xh = sx[sk + j + 12u];
+                uint gb = (gq1 >> (j * 8u)) & 0xFFu;
+                uint ub = (uq1 >> (j * 8u)) & 0xFFu;
+                sg += fp4_val(gb & 0xFu) * xl + fp4_val(gb >> 4u) * xh;
+                su += fp4_val(ub & 0xFu) * xl + fp4_val(ub >> 4u) * xh;
+            }
+            ag += gd * sg;
+            au += ud * su;
+        }
+    }
+    return vec2(ag, au);
+}
+
+float dot1_nvfp4(uint64_t row_addr, uint lane) {
+    uint nb = K >> 6u; // 18 for K=1152
+    float acc = 0.0;
+    for (uint ib = lane; ib < nb; ib += 8u) {
+        uint64_t baddr = row_addr + uint64_t(ib) * 36ul;
+        uint d4 = U32s(baddr).u[0];
+        uint base_k = ib << 6u;
+        [[unroll]] for (uint s = 0u; s < 4u; s++) {
+            float d = ue4m3_to_f32((d4 >> (s * 8u)) & 0xFFu);
+            uint q0 = U32s(baddr + 4ul + uint64_t(s * 8u)).u[0];
+            uint q1 = U32s(baddr + 4ul + uint64_t(s * 8u + 4u)).u[0];
+            uint sk = base_k + s * 16u;
+            float sub = 0.0;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                uint bv = (q0 >> (j * 8u)) & 0xFFu;
+                sub += fp4_val(bv & 0xFu) * sx[sk + j] + fp4_val(bv >> 4u) * sx[sk + j + 8u];
+            }
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                uint bv = (q1 >> (j * 8u)) & 0xFFu;
+                sub += fp4_val(bv & 0xFu) * sx[sk + j + 4u] + fp4_val(bv >> 4u) * sx[sk + j + 12u];
+            }
+            acc += d * sub;
+        }
+    }
+    return acc;
+}
+
+float dot1_q8_0(uint64_t row_addr, uint lane) {
+    uint nb = K >> 5u;
+    float acc = 0.0;
+    for (uint ib = lane; ib < nb; ib += 8u) {
+        uint64_t baddr = row_addr + uint64_t(ib) * 34ul;
+        float d = float(F16s(baddr).h[0]);
+        uint kb = ib << 5u;
+        uint64_t qaddr = baddr + 2ul;
+        float sub = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint w4 = U32s(qaddr + uint64_t(j * 4u)).u[0];
+            uint k0 = kb + j * 4u;
+            sub += float(bitfieldExtract(int(w4),  0, 8)) * sx[k0 + 0u]
+                 + float(bitfieldExtract(int(w4),  8, 8)) * sx[k0 + 1u]
+                 + float(bitfieldExtract(int(w4), 16, 8)) * sx[k0 + 2u]
+                 + float(bitfieldExtract(int(w4), 24, 8)) * sx[k0 + 3u];
+        }
+        acc += d * sub;
+    }
+    return acc;
+}
+
+float dot1_q5_k(uint64_t row_addr, uint lane) {
+    uint n_sp = K >> 6u;
+    float acc = 0.0;
+    for (uint sp = lane; sp < n_sp; sp += 8u) {
+        uint ib = sp >> 2u;
+        uint j  = sp & 3u;
+        uint64_t baddr = row_addr + uint64_t(ib) * 176ul;
+        float d    = float(F16s(baddr).h[0]);
+        float dmin = float(F16s(baddr + 2ul).h[0]);
+        Bytes sc_b = Bytes(baddr + 4ul);
+        Bytes qh_b = Bytes(baddr + 16ul);
+        Bytes qs_b = Bytes(baddr + 48ul);
+        uint is0 = 2u * j, is1 = 2u * j + 1u;
+        uint sc0, m0, sc1, m1;
+        if (is0 < 4u) {
+            sc0 = uint(sc_b.b[is0]) & 63u;
+            m0  = uint(sc_b.b[is0 + 4u]) & 63u;
+            sc1 = uint(sc_b.b[is1]) & 63u;
+            m1  = uint(sc_b.b[is1 + 4u]) & 63u;
+        } else {
+            sc0 = (uint(sc_b.b[is0 + 4u]) & 0xFu) | ((uint(sc_b.b[is0 - 4u]) >> 6u) << 4u);
+            m0  = (uint(sc_b.b[is0 + 4u]) >> 4u)  | ((uint(sc_b.b[is0])      >> 6u) << 4u);
+            sc1 = (uint(sc_b.b[is1 + 4u]) & 0xFu) | ((uint(sc_b.b[is1 - 4u]) >> 6u) << 4u);
+            m1  = (uint(sc_b.b[is1 + 4u]) >> 4u)  | ((uint(sc_b.b[is1])      >> 6u) << 4u);
+        }
+        float d0 = d * float(sc0), mn0 = dmin * float(m0);
+        float d1 = d * float(sc1), mn1 = dmin * float(m1);
+        uint u1 = 1u << (2u * j), u2 = 2u << (2u * j);
+        uint qbase = j * 32u;
+        uint kbase = sp << 6u;
+        float s0 = 0.0, s1 = 0.0, xsum0 = 0.0, xsum1 = 0.0;
+        for (uint l = 0u; l < 32u; l++) {
+            uint q = uint(qs_b.b[qbase + l]);
+            uint h = uint(qh_b.b[l]);
+            float q0 = float((q & 0xFu) + (((h & u1) != 0u) ? 16u : 0u));
+            float q1 = float((q >> 4u)  + (((h & u2) != 0u) ? 16u : 0u));
+            float x0 = sx[kbase + l];
+            float x1 = sx[kbase + 32u + l];
+            s0 += q0 * x0; xsum0 += x0;
+            s1 += q1 * x1; xsum1 += x1;
+        }
+        acc += d0 * s0 - mn0 * xsum0 + d1 * s1 - mn1 * xsum1;
+    }
+    return acc;
+}
+
+float dot1_q4_k(uint64_t row_addr, uint lane) {
+    uint n_sp = K >> 6u;
+    float acc = 0.0;
+    for (uint sp = lane; sp < n_sp; sp += 8u) {
+        uint ib = sp >> 2u;
+        uint j  = sp & 3u;
+        uint64_t baddr = row_addr + uint64_t(ib) * 144ul;
+        float d    = float(F16s(baddr).h[0]);
+        float dmin = float(F16s(baddr + 2ul).h[0]);
+        Bytes sc_b = Bytes(baddr + 4ul);
+        Bytes qs_b = Bytes(baddr + 16ul);
+        uint is0 = 2u * j, is1 = 2u * j + 1u;
+        uint sc0, m0, sc1, m1;
+        if (is0 < 4u) {
+            sc0 = uint(sc_b.b[is0]) & 63u;
+            m0  = uint(sc_b.b[is0 + 4u]) & 63u;
+            sc1 = uint(sc_b.b[is1]) & 63u;
+            m1  = uint(sc_b.b[is1 + 4u]) & 63u;
+        } else {
+            sc0 = (uint(sc_b.b[is0 + 4u]) & 0xFu) | ((uint(sc_b.b[is0 - 4u]) >> 6u) << 4u);
+            m0  = (uint(sc_b.b[is0 + 4u]) >> 4u)  | ((uint(sc_b.b[is0])      >> 6u) << 4u);
+            sc1 = (uint(sc_b.b[is1 + 4u]) & 0xFu) | ((uint(sc_b.b[is1 - 4u]) >> 6u) << 4u);
+            m1  = (uint(sc_b.b[is1 + 4u]) >> 4u)  | ((uint(sc_b.b[is1])      >> 6u) << 4u);
+        }
+        float d0 = d * float(sc0), mn0 = dmin * float(m0);
+        float d1 = d * float(sc1), mn1 = dmin * float(m1);
+        uint qbase = j * 32u;
+        uint kbase = sp << 6u;
+        float s0 = 0.0, s1 = 0.0, xsum0 = 0.0, xsum1 = 0.0;
+        for (uint l = 0u; l < 32u; l++) {
+            uint q = uint(qs_b.b[qbase + l]);
+            float x0 = sx[kbase + l];
+            float x1 = sx[kbase + 32u + l];
+            s0 += float(q & 0xFu) * x0; xsum0 += x0;
+            s1 += float(q >> 4u)  * x1; xsum1 += x1;
+        }
+        acc += d0 * s0 - mn0 * xsum0 + d1 * s1 - mn1 * xsum1;
+    }
+    return acc;
+}
+
+float dot1(uint64_t row_addr, uint lane) {
+    if (w_type == 40u) return dot1_nvfp4(row_addr, lane);
+    if (w_type == 8u)  return dot1_q8_0(row_addr, lane);
+    if (w_type == 13u) return dot1_q5_k(row_addr, lane);
+    return dot1_q4_k(row_addr, lane);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (op == 2u) {
+        uint gid = gl_GlobalInvocationID.x;
+        uint tot = M * N;
+        if (gid >= tot) return;
+        uint t = gid / N;
+        uint r = gid - t * N;
+        float acc = 0.0;
+        for (uint k = 0u; k < top_k; k++) {
+            acc += act[x_off + (t * top_k + k) * N + r];
+        }
+        act[y_off + gid] = acc;
+        return;
+    }
+
+    uint k_slot = gl_WorkGroupID.y;
+    uint t      = gl_WorkGroupID.z;
+    uint xbase  = (op == 0u) ? (x_off + t * K) : (x_off + (t * top_k + k_slot) * K);
+    for (uint i = tid; i < K; i += 64u) sx[i] = act[xbase + i];
+    barrier();
+
+    uint row_in_wg = tid >> 3u;   // 0..7
+    uint lane      = tid & 7u;    // 0..7
+    uint r = gl_WorkGroupID.x * 8u + row_in_wg;
+    if (r >= N) return;
+
+    uint eid = act_u[ids_off + t * top_k + k_slot];
+    float sc2 = (scale_off != 0xFFFFFFFFu) ? w_f32[scale_off + eid] : 1.0;
+    uint64_t base_addr = (uint64_t(addr_hi) << 32) | uint64_t(addr_lo);
+    uint64_t exp_addr  = base_addr + uint64_t(eid) * uint64_t(exp_bytes);
+    uint rb = row_bytes_fn();
+
+    if (op == 0u) {
+        float g, u;
+        if (w_type == 40u) {
+            vec2 gu = dot2_nvfp4(exp_addr + uint64_t(r) * uint64_t(rb), exp_addr + uint64_t(N + r) * uint64_t(rb), lane);
+            g = reduce8(gu.x);
+            u = reduce8(gu.y);
+        } else {
+            g = reduce8(dot1(exp_addr + uint64_t(r) * uint64_t(rb), lane));
+            u = reduce8(dot1(exp_addr + uint64_t(N + r) * uint64_t(rb), lane));
+        }
+        if (lane == 0u) {
+            g *= sc2;
+            u *= sc2;
+            float act_g = beta * tanh(g / beta) * sigmoid_f(g);
+            float act_u = (lb > 0.0) ? (lb * tanh(u / lb)) : u;
+            act[y_off + (t * top_k + k_slot) * N + r] = act_g * act_u;
+        }
+    } else {
+        float d = reduce8(dot1(exp_addr + uint64_t(r) * uint64_t(rb), lane));
+        if (lane == 0u) {
+            float rw = act[wts_off + t * top_k + k_slot];
+            act[y_off + (t * top_k + k_slot) * N + r] = d * sc2 * rw;
+        }
+    }
+}

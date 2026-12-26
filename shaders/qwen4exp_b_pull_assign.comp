@@ -1,27 +1,40 @@
 #version 450
-// Qwen4 prefill, GPU-driven expert staging, step 1 (one workgroup, thread = expert): once the layer's routing counts
+// Qwen4 prefill, GPU-driven expert staging, step 1 (one workgroup of 256 threads, thread t = the QNE / 256 consecutive experts t * R ..): once the layer's routing counts
 // are known, every used non-resident expert (src != 0) gets the next staging-ring slot; the prefill address table
 // entry points at that slot (or keeps the zero-copy host address when the ring is full); jobs[slot] = expert,
-// jobs[256] = number of staged experts.
+// jobs[QNE] = number of staged experts.
 #include "common.glsl"
 #include "moe_common.glsl"
+#include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform PC { uint cnt_off, src_tbl, ptbl, ring_tbl; uint n_stage, jobs_off, pad0, pad1; } pc;
 layout(binding = 3, std430) buffer PQW { uint64_t pqw[]; };
+const uint R = QNE / 256u;
 shared uint tot[8];
 void main() {
-    const uint e = gl_LocalInvocationID.x;
-    const uint64_t src = pqw[pc.src_tbl + e];
-    const uint used = (act_u[pc.cnt_off + e] > 0u && src != 0ul) ? 1u : 0u;
-    const uint inc = subgroupInclusiveAdd(used);
+    const uint t = gl_LocalInvocationID.x;
+    uint64_t src[R];
+    uint used[R];
+    uint us = 0u;
+    [[unroll]] for (uint i = 0; i < R; i++) {
+        const uint e = t * R + i;
+        src[i] = pqw[pc.src_tbl + e];
+        used[i] = (act_u[pc.cnt_off + e] > 0u && src[i] != 0ul) ? 1u : 0u;
+        us += used[i];
+    }
+    const uint inc = subgroupInclusiveAdd(us);
     if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) tot[gl_SubgroupID] = inc;
     barrier();
     uint base = 0, all = 0;
     for (uint w = 0; w < gl_NumSubgroups; w++) { if (w < gl_SubgroupID) base += tot[w]; all += tot[w]; }
-    const uint idx = base + inc - used;
-    if (used == 1u) {
-        if (idx < pc.n_stage) { pqw[pc.ptbl + e] = pqw[pc.ring_tbl + idx]; act_u[pc.jobs_off + idx] = e; }
-        else pqw[pc.ptbl + e] = src;
+    uint idx = base + inc - us;
+    [[unroll]] for (uint i = 0; i < R; i++) {
+        const uint e = t * R + i;
+        if (used[i] == 1u) {
+            if (idx < pc.n_stage) { pqw[pc.ptbl + e] = pqw[pc.ring_tbl + idx]; act_u[pc.jobs_off + idx] = e; }
+            else pqw[pc.ptbl + e] = src[i];
+            idx++;
+        }
     }
-    if (e == 0u) act_u[pc.jobs_off + 256u] = min(all, pc.n_stage);
+    if (t == 0u) act_u[pc.jobs_off + QNE] = min(all, pc.n_stage);
 }

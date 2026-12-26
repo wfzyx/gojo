@@ -138,9 +138,15 @@ Every specialized backend **must** integrate `FreeWeights` (`src/freeweights.odi
 4. Call `freeweights_apply(&m.fw, cb, ctx, il, residual_off, residual_stride, n_rows)` at the end of layer `il` in both decode/verify and prefill.
    - Emits **0 dispatches** when no `.gguf` direction map is present; applies exact FP64-orthonormalized subspace projection automatically when one is present.
 
+#### Step 4.8: Vendor-Recommended Sampling Defaults & Chat Template
+Every specialized backend **must** ship with verified vendor-recommended sampling defaults (and chat/tool-calling template support in `src/core/serve.odin`):
+1. Wire `prefill_logits` and `decode_logits` on `ServeBackend` so `gojo serve` runs the full stochastic sampler (`src/core/sampler.odin`) rather than falling back to greedy argmax.
+2. Document and wire the vendor's official recommended sampling defaults (both Thinking and Non-thinking profiles when the model supports a thinking toggle: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repeat_penalty`) — falling back to GGUF `general.sampling.*` keys when present, and arch-specific vendor defaults when the GGUF omits them (never silently defaulting to `temperature = 0` for models that degrade at greedy).
+3. Include a machine-readable sampling metadata entry (ready for CI validation) so publishing/CI can verify every registered architecture declares vendor-recommended sampling defaults.
+
 ---
 
-## 3. Pre-Commit Verification Checklist
+## 3. Pre-Commit & CI/CD Verification Checklist
 
 Before finalizing a new `<arch>` backend, run and record all of the following:
 
@@ -149,4 +155,5 @@ Before finalizing a new `<arch>` backend, run and record all of the following:
 - [ ] `./build/gojo gen -m <model> --tokens ...` matches `./build/gojo gen --generic -m <model> --tokens ...` on greedy tokens.
 - [ ] `./build/gojo kld -m <model> -f <base.kld>` matches `--generic` and llama.cpp KLD (both prefill and decode).
 - [ ] `GOJO_SPEC_CHECK` passes with `mean KL 0.000000` (for backends with multi-token verify).
+- [ ] **Vendor-recommended sampling defaults** are wired (`prefill_logits`/`decode_logits` exposed on `ServeBackend`, GGUF `general.sampling.*` respected, and arch-specific Thinking/Non-thinking defaults documented and tested in CI).
 - [ ] Performance measured on AC power (laptop) with no competing GPU processes (`nvidia-smi` clean), compared against bandwidth floor and `llama.cpp`.

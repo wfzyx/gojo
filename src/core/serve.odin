@@ -5,7 +5,9 @@ package gojo_core
 //
 // Endpoints: /health, /props, /v1/models, /v1/chat/completions (tools, streaming, reasoning_content),
 //            /v1/completions, /completion, /tokenize, /detokenize.
-// Decoding is greedy (the backends only expose argmax); sampling params are accepted and ignored.
+// Decoding: backends that expose host logits (prefill_logits/decode_logits) use the stochastic sampler in sampler.odin
+// (temperature, top_p, top_k, min_p, presence/frequency/repeat penalties, seed); the others stay greedy (GPU argmax).
+// Omitted params fall back to the GGUF `general.sampling.*` keys when present, else vendor_sampling_defaults(arch, thinking), else greedy.
 // Multimodal (--mmproj): image_url / image / input_audio / audio_url content parts are encoded through the
 // ServeMM callbacks and injected as continuous embeddings (MM_Embed_Span). Without a ServeMM, image parts
 // are replaced by "[image]".
@@ -14,8 +16,10 @@ import "core:encoding/base64"
 import "core:encoding/json"
 import "core:os"
 import "core:fmt"
+import "core:math"
 import "core:net"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:time"
 
@@ -43,6 +47,10 @@ ServeBackend :: struct {
 	decode:   proc(ud: rawptr, tok: i32) -> i32,
 	// Prefill with some positions' embeddings replaced (multimodal); nil if unsupported.
 	prefill_embeds: proc(ud: rawptr, toks: []i32, spans: []MM_Embed_Span) -> i32,
+	// Optional host-logit variants (return the full vocab row, valid until the next call); enable stochastic sampling.
+	prefill_logits:        proc(ud: rawptr, toks: []i32) -> []f32,
+	decode_logits:         proc(ud: rawptr, tok: i32) -> []f32,
+	prefill_embeds_logits: proc(ud: rawptr, toks: []i32, spans: []MM_Embed_Span) -> []f32,
 	mm:       ServeMM,
 	n_embd:   int, // embedding width expected by prefill_embeds (validates encoder output)
 }
@@ -66,6 +74,9 @@ MM_Req :: struct {
 mm_req: ^MM_Req // set only during handle_chat (server is single-threaded)
 
 @(private = "file")
+prefix_cache: [dynamic]i32 // exact tokens currently loaded in the single slot's KV/GDN state (heap-allocated)
+
+@(private = "file")
 MM_SENT_OPEN :: "\x01MM"
 @(private = "file")
 MM_SENT_CLOSE :: "\x02"
@@ -76,6 +87,8 @@ Tool_Style :: enum {
 	Hermes,   // <tool_call>{"name":..,"arguments":{..}}</tool_call>          (Qwen2.5 / Qwen3)
 	Qwen_XML, // <tool_call><function=n><parameter=k>v</parameter></function></tool_call> (Qwen3.5)
 	LFM,      // <|tool_call_start|>[fn(a=1, b="x")]<|tool_call_end|>          (LFM2.x)
+	Atem,     // <atem:function_calls><atem:invoke name="n"><atem:parameter name="k">v</atem:parameter></atem:invoke></atem:function_calls> (Muse Glimmer)
+	Inkling,  // <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|> (Inkling 2)
 }
 
 @(private = "file")
@@ -93,6 +106,13 @@ Serve_Cfg :: struct {
 	think_open:       string, // appended to the generation prompt when thinking is on
 	think_closed:     string, // appended when enable_thinking=false (empty: nothing)
 	lfm3:             bool,   // LFM3 template flavour (tool role, <think></think> in history, \n\n between calls)
+	qwen4:            bool,   // Qwen4 template flavour (preserve <think>...</think> in assistant history for prefix cache hits)
+	muse:             bool,   // Muse Glimmer template flavour (<|start|>role<|message|>...<|eot|>/<|eom|>)
+	inkling:          bool,   // Inkling 2 template flavour (<|message_user|><|content_text|>...<|end_message|>)
+	sampling:         Sampling_Params, // GGUF general.sampling.* values (greedy base; only used when gguf_has_sampling)
+	arch:             string, // GGUF general.architecture (keys vendor_sampling_defaults)
+	gguf_has_sampling: bool,  // at least one general.sampling.* key is present
+	has_logits:       bool,   // backend exposes host logits (stochastic sampling possible); else decoding is greedy
 }
 
 @(private = "file")
@@ -140,7 +160,7 @@ jarr :: proc(v: json.Value) -> json.Array {
 
 @(private = "file")
 jmarshal :: proc(v: json.Value) -> string {
-	data, err := json.marshal(v, {}, context.temp_allocator)
+	data, err := json.marshal(v, {sort_maps_by_key = true}, context.temp_allocator)
 	if err != nil do return "null"
 	return string(data)
 }
@@ -392,6 +412,19 @@ call_args :: proc(fn: json.Value) -> json.Object {
 	return nil
 }
 
+// Deterministic sorted keys for json.Object iteration (preserves KV prefix cache across turns).
+@(private = "file")
+sorted_keys :: proc(m: json.Object) -> []string {
+	keys := make([]string, len(m), context.temp_allocator)
+	i := 0
+	for k in m {
+		keys[i] = k
+		i += 1
+	}
+	slice.sort(keys)
+	return keys
+}
+
 @(private = "file")
 render_tool_call :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, fn: json.Value) {
 	name, _ := jstr(jget(fn, "name"))
@@ -400,7 +433,8 @@ render_tool_call :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, fn: json.Value) {
 	case .LFM:
 		fmt.sbprintf(b, "%s[%s(", cfg.tool_start, name)
 		first := true
-		for k, v in args {
+		for k in sorted_keys(args) {
+			v := args[k]
 			if !first do strings.write_string(b, ", ")
 			first = false
 			fmt.sbprintf(b, "%s=", k)
@@ -409,12 +443,13 @@ render_tool_call :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, fn: json.Value) {
 		fmt.sbprintf(b, ")]%s", cfg.tool_end)
 	case .Qwen_XML:
 		fmt.sbprintf(b, "<tool_call>\n<function=%s>\n", name)
-		for k, v in args {
+		for k in sorted_keys(args) {
+			v := args[k]
 			s, is_s := jstr(v)
 			fmt.sbprintf(b, "<parameter=%s>\n%s\n</parameter>\n", k, is_s ? s : jmarshal(v))
 		}
 		strings.write_string(b, "</function>\n</tool_call>")
-	case .Hermes, .None:
+	case .Hermes, .Atem, .Inkling, .None:
 		obj := make(json.Object, allocator = context.temp_allocator)
 		obj["name"] = json.String(name)
 		obj["arguments"] = args == nil ? json.Object{} : json.Value(args)
@@ -453,7 +488,7 @@ tools_system_block :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, tools: json.Arr
 			"- Required parameters MUST be specified\n" +
 			"- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n" +
 			"- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
-	case .Hermes, .None:
+	case .Hermes, .Atem, .Inkling, .None:
 		strings.write_string(b, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" +
 			"You are provided with function signatures within <tools></tools> XML tags:\n<tools>")
 		for t in tools do fmt.sbprintf(b, "\n%s", jmarshal(t))
@@ -463,8 +498,299 @@ tools_system_block :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, tools: json.Arr
 }
 
 @(private = "file")
-render_chat :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array, enable_thinking: bool) -> string {
+muse_esc :: proc(s: string) -> string {
+	r := s
+	if strings.contains(r, "<|") do r, _ = strings.replace_all(r, "<|", "< |", context.temp_allocator)
+	return r
+}
+
+@(private = "file")
+muse_esc_header :: proc(s: string) -> string {
+	r := muse_esc(s)
+	if strings.contains_any(r, "\r\n") {
+		r, _ = strings.replace_all(r, "\r", " ", context.temp_allocator)
+		r, _ = strings.replace_all(r, "\n", " ", context.temp_allocator)
+	}
+	return r
+}
+
+@(private = "file")
+muse_esc_attr :: proc(s: string) -> string {
+	r := muse_esc_header(s)
+	if strings.contains_any(r, `&"'<>`) {
+		r, _ = strings.replace_all(r, "&", "&amp;", context.temp_allocator)
+		r, _ = strings.replace_all(r, `"`, "&quot;", context.temp_allocator)
+		r, _ = strings.replace_all(r, "'", "&#39;", context.temp_allocator)
+		r, _ = strings.replace_all(r, "<", "&lt;", context.temp_allocator)
+		r, _ = strings.replace_all(r, ">", "&gt;", context.temp_allocator)
+	}
+	return r
+}
+
+@(private = "file")
+muse_fn_line :: proc(b: ^strings.Builder, name: string, fn: json.Value) {
+	desc, _ := jstr(jget(fn, "description"))
+	p := jget(fn, "parameters")
+	p_json: string
+	if po, ok := p.(json.Object); ok {
+		if len(po) == 0 {
+			p_json = `{"type": "object", "properties": {}, "additionalProperties": false}`
+		} else if _, has_ap := po["additionalProperties"]; !has_ap {
+			raw := jmarshal(po)
+			if len(raw) > 0 && raw[len(raw) - 1] == '}' {
+				p_json = fmt.tprintf(`%s, "additionalProperties": false}`, raw[:len(raw) - 1])
+			} else {
+				p_json = raw
+			}
+		} else {
+			p_json = jmarshal(po)
+		}
+	} else {
+		p_json = `{"type": "object", "properties": {}, "additionalProperties": false}`
+	}
+	fmt.sbprintf(b, "\n{\"name\": \"%s\", \"description\": \"%s\", \"parameters\": %s}",
+		json_escape(muse_esc(name)), json_escape(muse_esc(desc)), muse_esc(p_json))
+}
+
+@(private = "file")
+muse_lookup_tool_name :: proc(msgs: json.Array, m: json.Value) -> string {
+	if name, ok := jstr(jget(m, "name")); ok && name != "" do return name
+	tcid, _ := jstr(jget(m, "tool_call_id"))
+	if tcid == "" do return ""
+	for msg in msgs {
+		calls := jarr(jget(msg, "tool_calls"))
+		for tc in calls {
+			if id, ok := jstr(jget(tc, "id")); ok && id == tcid {
+				fn := jget(tc, "function")
+				if fn == nil do fn = tc
+				if name, ok2 := jstr(jget(fn, "name")); ok2 && name != "" do return name
+			}
+		}
+	}
+	return tcid
+}
+
+@(private = "file")
+render_chat_muse :: proc(cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array, enable_thinking: bool, reasoning_effort: string) -> string {
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	strings.write_string(&b, cfg.bos)
+
+	start := 0
+	sys := ""
+	if len(msgs) > 0 {
+		r, _ := jstr(jget(msgs[0], "role"))
+		if r == "system" || r == "developer" {
+			sys = muse_esc(content_text(jget(msgs[0], "content")))
+			start = 1
+		}
+	}
+
+	strings.write_string(&b, "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.")
+	if sys != "" do fmt.sbprintf(&b, "\n\n%s", sys)
+
+	first_tool := ""
+	if len(tools) > 0 {
+		strings.write_string(&b, "\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\n" +
+			"You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n" +
+			"<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n" +
+			"<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n" +
+			"</atem:invoke>\n</atem:function_calls>\n\n" +
+			"String and scalar parameters should be specified as is, while lists and objects should use JSON format. " +
+			"Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n" +
+			"Here are the functions available in JSONSchema format:\n" +
+			"// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas")
+		for t in tools {
+			fn := jget(t, "function")
+			if fn == nil do fn = t
+			name, _ := jstr(jget(fn, "name"))
+			if first_tool == "" && name != "" do first_tool = name
+			muse_fn_line(&b, name, fn)
+		}
+		strings.write_string(&b, "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n" +
+			"(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n" +
+			"to=example_tool_name_1.example_function_name_1\n\n" +
+			"<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n" +
+			"<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n" +
+			"</atem:invoke>\n</atem:function_calls>\n\n" +
+			"to=example_tool_name_2.example_function_name_2\n\n" +
+			"<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n" +
+			"<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n" +
+			"<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n" +
+			"</atem:invoke>\n</atem:function_calls>\n\n" +
+			"Tool Use Constraints:\n" +
+			"You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.")
+	}
+
+	if !strings.contains(strings.to_lower(sys, context.temp_allocator), "reasoning strength:") {
+		strength := enable_thinking ? "32" : "8"
+		switch strings.to_lower(reasoning_effort, context.temp_allocator) {
+		case "low":    strength = "8"
+		case "medium": strength = "32"
+		case "high":   strength = "256"
+		case "xhigh":  strength = "512"
+		}
+		fmt.sbprintf(&b, "\n\nReasoning strength: %s.", strength)
+	}
+
+	strings.write_string(&b, "\n\nUse the appropriate recipient for each message:\n\n" +
+		"- \"self\": private reasoning and tool planning.\n" +
+		"- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n")
+	if len(tools) > 0 {
+		strings.write_string(&b, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n")
+	}
+	strings.write_string(&b, "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n")
+	if len(tools) > 0 && first_tool != "" {
+		fmt.sbprintf(&b, "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., %s)\", \"user\".<|eot|>", muse_esc_header(first_tool))
+	} else {
+		strings.write_string(&b, "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>")
+	}
+
+	for i in start ..< len(msgs) {
+		m := msgs[i]
+		role, _ := jstr(jget(m, "role"))
+		content := muse_esc(content_text(jget(m, "content")))
+		next_same := false
+		if i + 1 < len(msgs) {
+			nr, _ := jstr(jget(msgs[i + 1], "role"))
+			next_same = nr == role
+		}
+		end_tok := next_same ? "<|eom|>" : "<|eot|>"
+
+		switch role {
+		case "assistant":
+			reasoning, _ := jstr(jget(m, "reasoning_content"))
+			if reasoning == "" do reasoning, _ = jstr(jget(m, "reasoning"))
+			if reasoning != "" {
+				fmt.sbprintf(&b, "<|start|>assistant to=self<|message|>%s<|eom|>", muse_esc(reasoning))
+			}
+			calls := jarr(jget(m, "tool_calls"))
+			if len(calls) > 0 {
+				if content != "" {
+					fmt.sbprintf(&b, "<|start|>assistant to=commentary<|message|>%s<|eom|>", content)
+				}
+				for c, ci in calls {
+					fn := jget(c, "function")
+					if fn == nil do fn = c
+					name, _ := jstr(jget(fn, "name"))
+					args := call_args(fn)
+					fmt.sbprintf(&b, "<|start|>assistant to=%s<|message|><atem:function_calls>\n<atem:invoke name=\"%s\">\n",
+						muse_esc_header(name), muse_esc_attr(name))
+					for k in sorted_keys(args) {
+						v := args[k]
+						val_str: string
+						#partial switch x in v {
+						case json.Boolean: val_str = bool(x) ? "true" : "false"
+						case json.Null, nil: val_str = "null"
+						case json.String:  val_str = muse_esc(string(x))
+						case:              val_str = muse_esc(jmarshal(v))
+						}
+						fmt.sbprintf(&b, "<atem:parameter name=\"%s\">%s</atem:parameter>\n", muse_esc_attr(k), val_str)
+					}
+					fmt.sbprintf(&b, "</atem:invoke>\n</atem:function_calls>%s", ci + 1 < len(calls) ? "<|eom|>" : end_tok)
+				}
+			} else if content != "" || reasoning == "" {
+				fmt.sbprintf(&b, "<|start|>assistant to=user<|message|>%s<|eot|>", content)
+			}
+		case "tool":
+			name := muse_lookup_tool_name(msgs, m)
+			fmt.sbprintf(&b, "<|start|>tool %s<|message|><tool_output name=\"%s\">\n%s\n</tool_output><|eot|>",
+				muse_esc_header(name), muse_esc_attr(name), content)
+		case "system", "developer":
+			fmt.sbprintf(&b, "<|start|>%s<|message|>%s<|eot|>", role, content)
+		case:
+			fmt.sbprintf(&b, "<|start|>user<|message|>%s<|eot|>", content)
+		}
+	}
+	strings.write_string(&b, "<|start|>assistant")
+	return strings.to_string(b)
+}
+
+@(private = "file")
+render_chat_inkling :: proc(cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array, enable_thinking: bool, reasoning_effort: string) -> string {
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+
+	if len(tools) > 0 {
+		specs := make(json.Array, 0, len(tools), context.temp_allocator)
+		for t in tools {
+			fn := jget(t, "function")
+			if fn == nil do fn = t
+			spec := make(json.Object, allocator = context.temp_allocator)
+			desc, _ := jstr(jget(fn, "description"))
+			name, _ := jstr(jget(fn, "name"))
+			params := jget(fn, "parameters")
+			if params == nil do params = json.Object{}
+			ty, _ := jstr(jget(t, "type"))
+			if ty == "" do ty = "function"
+			spec["description"] = json.String(desc)
+			spec["name"] = json.String(name)
+			spec["parameters"] = params
+			spec["type"] = json.String(ty)
+			append(&specs, spec)
+		}
+		fmt.sbprintf(&b, "<|message_system|>tool_declare<|content_xml|>%s<|end_message|>", jmarshal(specs))
+	}
+
+	emit_effort :: proc(b: ^strings.Builder, enable_thinking: bool, reasoning_effort: string) {
+		eff := enable_thinking ? "0.7" : "0"
+		switch strings.to_lower(strings.trim_space(reasoning_effort), context.temp_allocator) {
+		case "none":    eff = "0"
+		case "minimal": eff = "0.1"
+		case "low":     eff = "0.2"
+		case "medium":  eff = "0.7"
+		case "high":    eff = "0.9"
+		case "max", "xhigh": eff = "0.99"
+		}
+		fmt.sbprintf(b, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>", eff)
+	}
+
+	effort_emitted := false
+	for m in msgs {
+		role, _ := jstr(jget(m, "role"))
+		if role == "developer" do role = "system"
+		if !effort_emitted && role != "system" {
+			emit_effort(&b, enable_thinking, reasoning_effort)
+			effort_emitted = true
+		}
+		content := content_text(jget(m, "content"))
+		switch role {
+		case "system":
+			fmt.sbprintf(&b, "<|message_system|><|content_text|>%s<|end_message|>", content)
+		case "user":
+			fmt.sbprintf(&b, "<|message_user|><|content_text|>%s<|end_message|>", content)
+		case "tool":
+			tname := muse_lookup_tool_name(msgs, m)
+			fmt.sbprintf(&b, "<|message_tool|>%s<|content_text|>%s<|end_message|>", tname, content)
+		case "assistant":
+			if r, ok := jstr(jget(m, "reasoning_content")); ok && r != "" {
+				fmt.sbprintf(&b, "<|message_model|><|content_thinking|>%s<|end_message|>", r)
+			}
+			if content != "" {
+				fmt.sbprintf(&b, "<|message_model|><|content_text|>%s<|end_message|>", content)
+			}
+			for tc in jarr(jget(m, "tool_calls")) {
+				fn := jget(tc, "function")
+				if fn == nil do fn = tc
+				name, _ := jstr(jget(fn, "name"))
+				args := call_args(fn)
+				args_str := args == nil ? "{}" : jmarshal(args)
+				fmt.sbprintf(&b, "<|message_model|>%s<|content_invoke_tool_json|>{{\"name\":\"%s\",\"args\":%s}}<|end_message|>",
+					name, json_escape(name), args_str)
+			}
+			strings.write_string(&b, "<|content_model_end_sampling|>")
+		}
+	}
+	if !effort_emitted do emit_effort(&b, enable_thinking, reasoning_effort)
+	strings.write_string(&b, "<|message_model|>")
+	return strings.to_string(b)
+}
+
+@(private = "file")
+render_chat :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array, enable_thinking: bool, reasoning_effort: string = "") -> string {
 	use_tools := len(tools) > 0 && cfg.style != .None
+	if cfg.inkling do return render_chat_inkling(cfg, msgs, tools, enable_thinking, reasoning_effort)
+	if cfg.muse do return render_chat_muse(cfg, msgs, tools, enable_thinking, reasoning_effort)
 	if !cfg.chatml {
 		// Non-ChatML templates: plain role/content through the tokenizer's built-in formats.
 		flat := make([]ChatMessage, len(msgs), context.temp_allocator)
@@ -534,16 +860,16 @@ render_chat :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, msgs: json.Array, tools: j
 		in_tool_run = false
 
 		calls := jarr(jget(m, "tool_calls"))
-		if cfg.lfm3 && role == "assistant" {
+		if (cfg.lfm3 || cfg.qwen4) && role == "assistant" {
 			strings.write_string(&b, "<|im_start|>assistant\n<think>")
-			if i > last_user {
+			if cfg.qwen4 || i > last_user {
 				if r, ok := jstr(jget(m, "reasoning_content")); ok do strings.write_string(&b, r)
 			}
 			strings.write_string(&b, "</think>")
 			if idx := strings.last_index(content, "</think>"); idx >= 0 do content = strings.trim_space(content[idx + len("</think>"):])
 			strings.write_string(&b, content)
 			for c, ci in calls {
-				if ci > 0 do strings.write_string(&b, "\n\n")
+				if ci > 0 && cfg.lfm3 do strings.write_string(&b, "\n\n")
 				fn := jget(c, "function")
 				render_tool_call(&b, cfg, fn == nil ? c : fn)
 			}
@@ -827,6 +1153,94 @@ parse_xml_call :: proc(text: string, tools: json.Array, out: ^[dynamic]Tool_Call
 	return true
 }
 
+// <atem:invoke name="f"><atem:parameter name="k">v</atem:parameter></atem:invoke>
+// Also accepts missing <atem:invoke> when `fallback_name` (from `to=<tool>` header) is set.
+@(private = "file")
+parse_atem_params :: proc(body, name: string, tools: json.Array, out: ^[dynamic]Tool_Call) {
+	ab: strings.Builder
+	strings.builder_init(&ab, context.temp_allocator)
+	strings.write_byte(&ab, '{')
+	first := true
+	rest := body
+	for {
+		pi := strings.index(rest, "<atem:parameter")
+		if pi < 0 do break
+		rest = rest[pi + len("<atem:parameter"):]
+		ni := strings.index(rest, "name=")
+		if ni < 0 do break
+		rest = rest[ni + len("name="):]
+		if len(rest) == 0 do break
+		q := rest[0]
+		if q != '"' && q != '\'' do break
+		rest = rest[1:]
+		kq := strings.index_byte(rest, q)
+		if kq < 0 do break
+		key := rest[:kq]
+		rest = rest[kq + 1:]
+		gt := strings.index_byte(rest, '>')
+		if gt < 0 do break
+		rest = rest[gt + 1:]
+		val := rest
+		if pe := strings.index(rest, "</atem:parameter>"); pe >= 0 {
+			val = rest[:pe]
+			rest = rest[pe + len("</atem:parameter>"):]
+		} else do rest = ""
+		if !first do strings.write_byte(&ab, ',')
+		first = false
+		fmt.sbprintf(&ab, `"%s":`, json_escape(key))
+		if param_type(tools, name, key) != "string" {
+			if pv, err := json.parse(transmute([]u8)val, parse_integers = true, allocator = context.temp_allocator); err == nil && !is_json_string(pv) {
+				strings.write_string(&ab, jmarshal(pv))
+				continue
+			}
+		}
+		fmt.sbprintf(&ab, `"%s"`, json_escape(val))
+	}
+	strings.write_byte(&ab, '}')
+	append(out, Tool_Call{name = name, args = strings.to_string(ab)})
+}
+
+@(private = "file")
+parse_atem_call :: proc(text, fallback_name: string, tools: json.Array, out: ^[dynamic]Tool_Call) -> bool {
+	n0 := len(out)
+	rem := text
+	for {
+		fi := strings.index(rem, "<atem:invoke")
+		if fi < 0 do break
+		rem = rem[fi + len("<atem:invoke"):]
+		ni := strings.index(rem, "name=")
+		if ni < 0 do break
+		rem = rem[ni + len("name="):]
+		if len(rem) == 0 do break
+		q := rem[0]
+		if q != '"' && q != '\'' do break
+		rem = rem[1:]
+		eq := strings.index_byte(rem, q)
+		if eq < 0 do break
+		name := rem[:eq]
+		rem = rem[eq + 1:]
+		gt := strings.index_byte(rem, '>')
+		if gt < 0 do break
+		rem = rem[gt + 1:]
+		body := rem
+		if e := strings.index(rem, "</atem:invoke>"); e >= 0 {
+			body = rem[:e]
+			rem = rem[e + len("</atem:invoke>"):]
+		} else do rem = ""
+		if name == "" do name = fallback_name
+		if name != "" do parse_atem_params(body, name, tools, out)
+	}
+	if len(out) > n0 do return true
+	// Fallback: model omitted <atem:invoke> when `to=<tool>` was already in the header.
+	if fallback_name != "" && (strings.contains(text, "<atem:parameter") || strings.contains(text, "</atem:invoke>")) {
+		body := text
+		if e := strings.index(body, "</atem:invoke>"); e >= 0 do body = body[:e]
+		parse_atem_params(body, fallback_name, tools, out)
+		return len(out) > n0
+	}
+	return false
+}
+
 @(private = "file")
 is_json_string :: proc(v: json.Value) -> bool {
 	_, ok := v.(json.String)
@@ -834,9 +1248,33 @@ is_json_string :: proc(v: json.Value) -> bool {
 }
 
 @(private = "file")
-parse_tool_block :: proc(cfg: ^Serve_Cfg, text: string, tools: json.Array, out: ^[dynamic]Tool_Call) -> bool {
+Tool_Block :: struct {
+	text:      string,
+	recipient: string,
+}
+
+@(private = "file")
+parse_inkling_call :: proc(blk: Tool_Block, out: ^[dynamic]Tool_Call) -> bool {
+	val, err := json.parse(transmute([]u8)strings.trim_space(blk.text), parse_integers = true, allocator = context.temp_allocator)
+	if err != nil do return false
+	name, _ := jstr(jget(val, "name"))
+	if name == "" do name = strings.trim_space(blk.recipient)
+	if name == "" do return false
+	args := jget(val, "args")
+	if args == nil do args = jget(val, "arguments")
+	append(out, Tool_Call{name = name, args = args_json(args)})
+	return true
+}
+
+@(private = "file")
+parse_tool_block :: proc(cfg: ^Serve_Cfg, blk: Tool_Block, tools: json.Array, out: ^[dynamic]Tool_Call) -> bool {
+	if cfg.inkling do return parse_inkling_call(blk, out)
+	if cfg.muse do return parse_atem_call(blk.text, blk.recipient, tools, out)
+	text := blk.text
 	switch cfg.style {
 	case .LFM: return parse_lfm_calls(text, out)
+	case .Atem: return parse_atem_call(text, blk.recipient, tools, out)
+	case .Inkling: return parse_inkling_call(blk, out)
 	case .Qwen_XML:
 		if parse_xml_call(text, tools, out) do return true
 		fallthrough
@@ -855,7 +1293,7 @@ parse_tool_block :: proc(cfg: ^Serve_Cfg, text: string, tools: json.Array, out: 
 // ───────────────────────────── generation ─────────────────────────────
 
 @(private = "file")
-Mode :: enum {Content, Reasoning, Tool}
+Mode :: enum {Content, Reasoning, Tool, Header}
 
 @(private = "file")
 Splitter :: struct {
@@ -869,10 +1307,11 @@ Splitter :: struct {
 	mode:        Mode,
 	pend:        string,
 	stops:       []string,
-	content:     strings.Builder,
-	reasoning:   strings.Builder,
-	tool_blocks: [dynamic]string,
-	client:      net.TCP_Socket,
+	content:        strings.Builder,
+	reasoning:      strings.Builder,
+	tool_recipient: string,
+	tool_blocks:    [dynamic]Tool_Block,
+	client:         net.TCP_Socket,
 	id:          string,
 	created:     i64,
 }
@@ -937,15 +1376,149 @@ partial_suffix :: proc(s: string, pats: []string) -> int {
 process :: proc(sp: ^Splitter, final: bool) {
 	cfg := sp.cfg
 	for sp.pend != "" && !sp.stopped {
+		if cfg.inkling && !sp.raw {
+			if sp.mode == .Header {
+				hp := [4]string{"<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", "<|content_model_end_sampling|>"}
+				best, which := -1, -1
+				for k in 0 ..< 4 {
+					if i := strings.index(sp.pend, hp[k]); i >= 0 && (best < 0 || i < best) {best = i; which = k}
+				}
+				if best < 0 {
+					if final do sp.pend = ""
+					return
+				}
+				hdr := sp.pend[:best]
+				sp.pend = sp.pend[best + len(hp[which]):]
+				sp.tool_recipient = ""
+				switch which {
+				case 0: sp.mode = .Reasoning
+				case 1: sp.mode = .Content
+				case 2:
+					r := hdr
+					if mi := strings.last_index(r, "<|message_model|>"); mi >= 0 {
+						r = r[mi + len("<|message_model|>"):]
+					}
+					sp.tool_recipient = strings.trim_space(r)
+					sp.mode = sp.tools_on ? .Tool : .Content
+				case 3: sp.stopped = true
+				}
+				continue
+			}
+			mp := [2]string{"<|end_message|>", "<|content_model_end_sampling|>"}
+			best, which := -1, -1
+			for k in 0 ..< 2 {
+				if i := strings.index(sp.pend, mp[k]); i >= 0 && (best < 0 || i < best) {best = i; which = k}
+			}
+			if best >= 0 {
+				if sp.mode == .Tool do append(&sp.tool_blocks, Tool_Block{text = sp.pend[:best], recipient = sp.tool_recipient})
+				else do emit(sp, sp.mode, sp.pend[:best])
+				sp.pend = sp.pend[best + len(mp[which]):]
+				if which == 0 do sp.mode = .Header
+				else do sp.stopped = true
+				continue
+			}
+			cut := len(sp.pend)
+			if !final {
+				cut -= partial_suffix(sp.pend, mp[:])
+				cut -= utf8_tail_incomplete(sp.pend[:cut])
+			}
+			if cut <= 0 do return
+			if sp.mode == .Tool {
+				if final {
+					append(&sp.tool_blocks, Tool_Block{text = sp.pend, recipient = sp.tool_recipient})
+					sp.pend = ""
+				}
+				return
+			}
+			emit(sp, sp.mode, sp.pend[:cut])
+			sp.pend = sp.pend[cut:]
+			continue
+		}
+		if cfg.muse && !sp.raw {
+			if sp.mode == .Header {
+				i := strings.index(sp.pend, "<|message|>")
+				if i < 0 {
+					if final do sp.pend = ""
+					return
+				}
+				hdr := sp.pend[:i]
+				sp.pend = sp.pend[i + len("<|message|>"):]
+				sp.tool_recipient = ""
+				recipient := ""
+				if ti := strings.index(hdr, "to="); ti >= 0 {
+					r := strings.trim_space(hdr[ti + 3:])
+					if ws := strings.index_any(r, " \t\r\n"); ws >= 0 do r = r[:ws]
+					recipient = r
+				}
+				switch {
+				case recipient == "self":
+					sp.mode = .Reasoning
+				case recipient == "user", recipient == "commentary":
+					sp.mode = .Content
+				case sp.tools_on && recipient != "":
+					sp.mode = .Tool
+					sp.tool_recipient = recipient
+				case:
+					sp.mode = .Content
+				}
+				continue
+			}
+			mp: [5]string
+			n_mp := 2
+			mp[0] = "<|eom|>"
+			mp[1] = "<|eot|>"
+			if sp.mode == .Content && sp.tools_on {
+				mp[2] = "<atem:function_calls>"
+				mp[3] = "<atem:invoke"
+				mp[4] = "<atem:parameter"
+				n_mp = 5
+			}
+			best, which := -1, -1
+			for k in 0 ..< n_mp {
+				if i := strings.index(sp.pend, mp[k]); i >= 0 && (best < 0 || i < best) {best = i; which = k}
+			}
+			if best >= 0 {
+				if which >= 2 {
+					emit(sp, sp.mode, sp.pend[:best])
+					sp.pend = sp.pend[best:]
+					sp.mode = .Tool
+					sp.tool_recipient = ""
+					continue
+				}
+				if sp.mode == .Tool do append(&sp.tool_blocks, Tool_Block{text = sp.pend[:best], recipient = sp.tool_recipient})
+				else do emit(sp, sp.mode, sp.pend[:best])
+				sp.pend = sp.pend[best + len(mp[which]):]
+				if which == 0 do sp.mode = .Header
+				else do sp.stopped = true
+				continue
+			}
+			cut := len(sp.pend)
+			if !final {
+				cut -= partial_suffix(sp.pend, mp[:n_mp])
+				cut -= utf8_tail_incomplete(sp.pend[:cut])
+			}
+			if cut <= 0 do return
+			if sp.mode == .Tool {
+				// Hold tool text until its terminator; flush at end of generation.
+				if final {
+					append(&sp.tool_blocks, Tool_Block{text = sp.pend, recipient = sp.tool_recipient})
+					sp.pend = ""
+				}
+				return
+			}
+			emit(sp, sp.mode, sp.pend[:cut])
+			sp.pend = sp.pend[cut:]
+			continue
+		}
 		if sp.mode == .Tool {
 			if i := strings.index(sp.pend, cfg.tool_end); i >= 0 {
-				append(&sp.tool_blocks, sp.pend[:i])
+				append(&sp.tool_blocks, Tool_Block{text = sp.pend[:i]})
 				sp.pend = sp.pend[i + len(cfg.tool_end):]
 				sp.mode = .Content
 				continue
 			}
 			if final {
-				append(&sp.tool_blocks, sp.pend)
+				append(&sp.tool_blocks, Tool_Block{text = sp.pend})
 				sp.pend = ""
 			}
 			return
@@ -996,6 +1569,9 @@ on_piece :: proc(sp: ^Splitter, piece: string) {
 }
 
 @(private = "file")
+sampler: Sampler_State // single-slot server: one request at a time
+
+@(private = "file")
 Gen_Req :: struct {
 	format:        Out_Format,
 	max_tok:       int,
@@ -1004,6 +1580,7 @@ Gen_Req :: struct {
 	include_usage: bool,
 	tools:         json.Array,
 	start_think:   bool,
+	sampling:      Sampling_Params,
 }
 
 @(private = "file")
@@ -1011,20 +1588,42 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 	req_counter += 1
 	sp := Splitter{
 		cfg = cfg, format = rq.format, raw = rq.format != .Chat, stream = rq.stream, client = client,
-		tools_on = len(rq.tools) > 0 && cfg.style != .None && rq.format == .Chat,
+		tools_on = len(rq.tools) > 0 && (cfg.style != .None || cfg.muse || cfg.inkling) && rq.format == .Chat,
 		stops = rq.stops, created = time.now()._nsec / 1_000_000_000,
 		mode = rq.start_think ? .Reasoning : .Content,
 	}
+	if (cfg.muse || cfg.inkling) && !sp.raw do sp.mode = .Header
 	sp.tool_blocks.allocator = context.temp_allocator
 	sp.id = fmt.tprintf("%s-%d", rq.format == .Chat ? "chatcmpl-gojo" : "cmpl-gojo", req_counter)
 	strings.builder_init(&sp.content, context.temp_allocator)
 	strings.builder_init(&sp.reasoning, context.temp_allocator)
 
 	t0 := time.tick_now()
-	be.reset(be.userdata)
 	next_id: i32
-	if len(spans) > 0 && be.prefill_embeds != nil do next_id = be.prefill_embeds(be.userdata, prompt_ids, spans)
-	else do next_id = be.prefill(be.userdata, prompt_ids)
+	cache_hit := 0
+	use_logits := be.prefill_logits != nil && be.decode_logits != nil
+	sampler_begin(&sampler, rq.sampling)
+	pick :: proc(tok: ^Tokenizer, logits: []f32, p: Sampling_Params) -> i32 {
+		lg := logits
+		if len(tok.tokens) > 0 && len(lg) > len(tok.tokens) do lg = lg[:len(tok.tokens)]
+		return sample_token(lg, &sampler, p)
+	}
+	if len(spans) == 0 && len(prefix_cache) > 0 && len(prompt_ids) > len(prefix_cache) && slice.equal(prompt_ids[:len(prefix_cache)], prefix_cache[:]) {
+		cache_hit = len(prefix_cache)
+		suffix := prompt_ids[cache_hit:]
+		if use_logits do next_id = pick(tok, be.prefill_logits(be.userdata, suffix), rq.sampling)
+		else do next_id = be.prefill(be.userdata, suffix)
+		append(&prefix_cache, ..suffix)
+	} else {
+		be.reset(be.userdata)
+		clear(&prefix_cache)
+		if len(spans) > 0 && be.prefill_embeds != nil {
+			if use_logits && be.prefill_embeds_logits != nil do next_id = pick(tok, be.prefill_embeds_logits(be.userdata, prompt_ids, spans), rq.sampling)
+			else do next_id = be.prefill_embeds(be.userdata, prompt_ids, spans)
+		} else if use_logits do next_id = pick(tok, be.prefill_logits(be.userdata, prompt_ids), rq.sampling)
+		else do next_id = be.prefill(be.userdata, prompt_ids)
+		if len(spans) == 0 do append(&prefix_cache, ..prompt_ids)
+	}
 	t_pf := time.tick_since(t0)
 
 	if rq.stream {
@@ -1042,9 +1641,14 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 		if tok_is_stop(tok, next_id) {finish = "stop"; break}
 		on_piece(&sp, tok_decode_piece(tok, next_id))
 		gen_n += 1
+		sampler_accept(&sampler, next_id)
 		if sp.stopped {finish = "stop"; break}
 		if sp.dead do break
-		if step + 1 < rq.max_tok do next_id = be.decode(be.userdata, next_id)
+		if step + 1 < rq.max_tok {
+			if len(spans) == 0 do append(&prefix_cache, next_id)
+			if use_logits do next_id = pick(tok, be.decode_logits(be.userdata, next_id), rq.sampling)
+			else do next_id = be.decode(be.userdata, next_id)
+		}
 	}
 	process(&sp, true)
 
@@ -1052,16 +1656,25 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 	calls.allocator = context.temp_allocator
 	for blk in sp.tool_blocks {
 		if !parse_tool_block(cfg, blk, rq.tools, &calls) {
-			fmt.eprintfln("serve: unparsable tool call block: %s", blk)
-			emit(&sp, .Content, blk)
+			fmt.eprintfln("serve: unparsable tool call block (to=%s): %s", blk.recipient, blk.text)
+			emit(&sp, .Content, blk.text)
 		}
 	}
 	if len(calls) > 0 do finish = "tool_calls"
+	// Small models with <think> opened in the prompt (e.g. LFM3) occasionally answer directly
+	// and hit EOS without emitting </think>, trapping the whole reply in reasoning_content.
+	if rq.format == .Chat && finish == "stop" && len(calls) == 0 &&
+	   strings.trim_space(strings.to_string(sp.content)) == "" {
+		if promoted := strings.trim_space(strings.to_string(sp.reasoning)); promoted != "" {
+			emit(&sp, .Content, promoted)
+			strings.builder_reset(&sp.reasoning)
+		}
+	}
 
 	dt := time.duration_seconds(time.tick_since(t0))
 	dt_pf := time.duration_seconds(t_pf)
-	defer fmt.eprintfln("serve%s: %d prompt (%.2fs) + %d gen tok in %.2fs (%.1f t/s) finish=%s calls=%d",
-		rq.stream ? " [stream]" : "", len(prompt_ids), dt_pf, gen_n, dt,
+	defer fmt.eprintfln("serve%s: %d prompt (hit=%d, %.2fs) + %d gen tok in %.2fs (%.1f t/s) finish=%s calls=%d",
+		rq.stream ? " [stream]" : "", len(prompt_ids), cache_hit, dt_pf, gen_n, dt,
 		dt > dt_pf ? f64(gen_n) / (dt - dt_pf) : 0, finish, len(calls))
 
 	n_prompt := len(prompt_ids)
@@ -1140,6 +1753,42 @@ parse_stops :: proc(v: json.Value) -> []string {
 }
 
 @(private = "file")
+jf32 :: proc(v: json.Value, def: f32) -> f32 {
+	#partial switch x in v {
+	case json.Integer: return f32(x)
+	case json.Float:   return f32(x)
+	}
+	return def
+}
+
+// Server-side defaults before request overrides: GGUF general.sampling.* > vendor defaults for the arch > greedy.
+// Backends without host logits always decode greedily, so they report and use the greedy defaults.
+@(private = "file")
+resolve_sampling_defaults :: proc(cfg: ^Serve_Cfg, thinking: bool) -> (p: Sampling_Params, source: string) {
+	if !cfg.has_logits do return sampling_defaults(), "greedy (backend has no host logits)"
+	if cfg.gguf_has_sampling do return cfg.sampling, "gguf"
+	if v, ok := vendor_sampling_defaults(cfg.arch, thinking); ok do return v, "vendor"
+	return sampling_defaults(), "greedy"
+}
+
+// Request sampling params over the resolved defaults (llama-server / OpenAI names).
+@(private = "file")
+parse_sampling :: proc(req: json.Value, cfg: ^Serve_Cfg, thinking: bool) -> Sampling_Params {
+	p, _ := resolve_sampling_defaults(cfg, thinking)
+	p.temperature       = jf32(jget(req, "temperature"), p.temperature)
+	p.top_p             = jf32(jget(req, "top_p"), p.top_p)
+	p.top_k             = jint(jget(req, "top_k"), p.top_k)
+	p.min_p             = jf32(jget(req, "min_p"), p.min_p)
+	p.presence_penalty  = jf32(jget(req, "presence_penalty"), p.presence_penalty)
+	p.frequency_penalty = jf32(jget(req, "frequency_penalty"), p.frequency_penalty)
+	p.repeat_penalty    = jf32(jget(req, "repetition_penalty"), p.repeat_penalty)
+	p.repeat_penalty    = jf32(jget(req, "repeat_penalty"), p.repeat_penalty)
+	p.repeat_last_n     = jint(jget(req, "repeat_last_n"), p.repeat_last_n)
+	p.seed              = i64(jint(jget(req, "seed"), int(p.seed)))
+	return p
+}
+
+@(private = "file")
 default_max_tokens :: proc(cfg: ^Serve_Cfg, n_prompt: int) -> int {
 	return cfg.n_ctx > 0 ? max(cfg.n_ctx - n_prompt, 0) : 4096
 }
@@ -1169,13 +1818,14 @@ handle_chat :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, c
 
 	kw := jget(req, "chat_template_kwargs")
 	enable_thinking := jbool(jget(kw, "enable_thinking"), true)
+	reasoning_effort, _ := jstr(jget(req, "reasoning_effort"))
 
 	be_local := be
 	mmr := MM_Req{be = &be_local}
 	mmr.items.allocator = context.temp_allocator
 	has_mm := be.mm.has_vision || be.mm.has_audio
 	if has_mm do mm_req = &mmr
-	prompt_str := render_chat(tok, cfg, msgs, tools, enable_thinking)
+	prompt_str := render_chat(tok, cfg, msgs, tools, enable_thinking, reasoning_effort)
 	mm_req = nil
 	defer for it in mmr.items do delete(it.embeds)
 	if mmr.err != "" {http_err(client, 400, "400 Bad Request", mmr.err); return}
@@ -1211,6 +1861,7 @@ handle_chat :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, c
 		include_usage = jbool(jget(jget(req, "stream_options"), "include_usage"), false),
 		tools = tools,
 		start_think = cfg.think_in_prompt && enable_thinking && cfg.has_think,
+		sampling = parse_sampling(req, cfg, enable_thinking),
 	}
 	generate(client, tok, be, cfg, rq, prompt_ids[:], spans[:])
 }
@@ -1235,6 +1886,7 @@ handle_completion :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBack
 		format = format, max_tok = max_tok, stops = parse_stops(jget(req, "stop")),
 		stream = jbool(jget(req, "stream"), false),
 		include_usage = jbool(jget(jget(req, "stream_options"), "include_usage"), false),
+		sampling = parse_sampling(req, cfg, jbool(jget(jget(req, "chat_template_kwargs"), "enable_thinking"), true)),
 	}
 	generate(client, tok, be, cfg, rq, prompt_ids[:])
 }
@@ -1271,30 +1923,57 @@ tok_text :: proc(tok: ^Tokenizer, id: i32) -> string {
 
 @(private = "file")
 props_json :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, model_path: string, mm: ServeMM) -> string {
+	// Defaults a request gets when it omits the sampling fields (thinking on, the chat default).
+	sp, source := resolve_sampling_defaults(cfg, true)
 	return fmt.tprintf(
-		`{{"default_generation_settings":{{"id":0,"id_task":-1,"n_ctx":%d,"speculative":false,"is_processing":false,"params":{{"n_predict":-1,"temperature":0,"top_k":1,"top_p":1,"min_p":0,"seed":-1,"stream":true}}}},` +
+		`{{"default_generation_settings":{{"id":0,"id_task":-1,"n_ctx":%d,"speculative":false,"is_processing":false,"params":{{"n_predict":-1,"temperature":%g,"top_k":%d,"top_p":%g,"min_p":%g,"presence_penalty":%g,"frequency_penalty":%g,"repeat_penalty":%g,"repeat_last_n":%d,"seed":%d,"stream":true,"sampling_source":"%s","arch":"%s"}}}},` +
 		`"total_slots":1,"model_path":"%s","model_alias":"%s","chat_template":"%s","chat_template_caps":{{"supports_preserve_reasoning":%v,"supports_reasoning_effort":%v}},` +
 		`"modalities":{{"vision":%v,"audio":%v}},"bos_token":"%s","eos_token":"%s","build_info":"gojo"}}`,
-		cfg.n_ctx > 0 ? cfg.n_ctx : 4096, json_escape(model_path), json_escape(cfg.model_name), json_escape(cfg.template),
+		cfg.n_ctx > 0 ? cfg.n_ctx : 4096,
+		sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.presence_penalty,
+		sp.frequency_penalty, sp.repeat_penalty, sp.repeat_last_n, sp.seed, source, json_escape(cfg.arch),
+		json_escape(model_path), json_escape(cfg.model_name), json_escape(cfg.template),
 		cfg.lfm3, strings.contains(cfg.template, "reasoning_effort"), mm.has_vision, mm.has_audio,
 		json_escape(tok_text(tok, tok.bos_id)), json_escape(tok_text(tok, tok.eos_id)))
 }
 
 @(private = "file")
 detect_cfg :: proc(tok: ^Tokenizer, model_path: string, n_ctx: int, alias: string = "") -> Serve_Cfg {
-	cfg := Serve_Cfg{model_name = strings.clone(filepath.base(model_path)), n_ctx = n_ctx}
+	cfg := Serve_Cfg{model_name = strings.clone(filepath.base(model_path)), n_ctx = n_ctx, sampling = sampling_defaults()}
 	if alias != "" do cfg.model_name = strings.clone(alias)
 	if g, ok := gguf_open(model_path); ok {
 		if v, has := g.kv["tokenizer.chat_template"]; has {
 			if s, is_s := v.(string); is_s do cfg.template = strings.clone(s)
 		}
+		cfg.sampling = sampling_defaults()
+		if v, has := g.kv["general.architecture"]; has {
+			if a, is_s := v.(string); is_s do cfg.arch = strings.clone(a)
+		}
+		gf :: proc(g: ^GGUF_File, key: string) -> (f32, bool) {
+			v, ok := g.kv[key]
+			if !ok do return 0, false
+			#partial switch x in v {
+			case f64: return f32(x), true
+			case u64: return f32(x), true
+			case i64: return f32(x), true
+			}
+			return 0, false
+		}
+		if x, ok := gf(&g, "general.sampling.temp"); ok {cfg.gguf_has_sampling = true; cfg.sampling.temperature = x}
+		if x, ok := gf(&g, "general.sampling.top_p"); ok {cfg.gguf_has_sampling = true; cfg.sampling.top_p = x}
+		if x, ok := gf(&g, "general.sampling.top_k"); ok {cfg.gguf_has_sampling = true; cfg.sampling.top_k = int(x)}
+		if x, ok := gf(&g, "general.sampling.min_p"); ok {cfg.gguf_has_sampling = true; cfg.sampling.min_p = x}
+		if x, ok := gf(&g, "general.sampling.presence_penalty"); ok {cfg.gguf_has_sampling = true; cfg.sampling.presence_penalty = x}
+		if x, ok := gf(&g, "general.sampling.repeat_penalty"); ok {cfg.gguf_has_sampling = true; cfg.sampling.repeat_penalty = x}
 		gguf_close(&g)
 	}
 	has :: proc(tok: ^Tokenizer, s: string) -> bool {_, ok := tok.token_to_id[s]; return ok}
 	cfg.chatml = has(tok, "<|im_start|>")
 	if has(tok, "<|startoftext|>") do cfg.bos = "<|startoftext|>"
 	t := cfg.template
-	cfg.lfm3 = strings.contains(t, "preserve_thinking")
+	is_qwen4 := strings.contains(t, "Qwen4") || strings.contains(t, "Reasoning effort is set to ")
+	cfg.qwen4 = is_qwen4
+	cfg.lfm3 = strings.contains(t, "preserve_thinking") && !is_qwen4
 	cfg.has_think = strings.contains(t, "<think>") || (has(tok, "<think>") && has(tok, "</think>"))
 	switch {
 	case strings.contains(t, "<function="):
@@ -1307,8 +1986,23 @@ detect_cfg :: proc(tok: ^Tokenizer, model_path: string, n_ctx: int, alias: strin
 		cfg.style = .Hermes
 		cfg.tool_start, cfg.tool_end = "<tool_call>", "</tool_call>"
 	}
+	if has(tok, "<|message_user|>") && has(tok, "<|message_model|>") && has(tok, "<|end_message|>") {
+		cfg.inkling = true
+		cfg.style = .Inkling
+		cfg.bos = ""
+		cfg.has_think = true
+		cfg.think_in_prompt = false
+	} else if has(tok, "<|start|>") && has(tok, "<|message|>") && has(tok, "<|eot|>") {
+		cfg.muse = true
+		cfg.style = .Atem
+		cfg.bos = has(tok, "<|begin_of_text|>") ? "<|begin_of_text|>" : ""
+		cfg.has_think = true
+		cfg.think_in_prompt = false
+	}
 	switch {
-	case cfg.lfm3:
+	case cfg.muse || cfg.inkling:
+		// Reasoning and answer are split by channel headers, not <think> tags.
+	case cfg.lfm3 || is_qwen4:
 		cfg.think_in_prompt = true
 		cfg.think_open, cfg.think_closed = "<think>", "<think></think>"
 	case strings.contains(t, `assistant\n<think>\n`):
@@ -1321,6 +2015,54 @@ detect_cfg :: proc(tok: ^Tokenizer, model_path: string, n_ctx: int, alias: strin
 	return cfg
 }
 
+@(private = "file")
+handle_nll :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, req: json.Value) {
+	if be.prefill_logits == nil || be.decode_logits == nil {
+		http_err(client, 501, "501 Not Implemented", "backend does not expose logits")
+		return
+	}
+	obj, is_obj := req.(json.Object)
+	if !is_obj {
+		http_err(client, 400, "400 Bad Request", "expected json object")
+		return
+	}
+	text, _ := obj["text"].(string)
+	if len(text) == 0 {
+		http_err(client, 400, "400 Bad Request", "missing text")
+		return
+	}
+	toks := tok_encode(tok, text, add_bos = true)
+	defer delete(toks)
+	if len(toks) < 2 {
+		http_send(client, "200 OK", "application/json", `{"n_tokens":0,"mean_nll":0,"ppl":1}`)
+		return
+	}
+	be.reset(be.userdata)
+	sum_nll: f64 = 0
+	n_eval := len(toks) - 1
+	for i in 0 ..< n_eval {
+		logits: []f32
+		if i == 0 {
+			t0 := [1]i32{toks[0]}
+			logits = be.prefill_logits(be.userdata, t0[:])
+		} else {
+			logits = be.decode_logits(be.userdata, toks[i])
+		}
+		target := int(toks[i + 1])
+		mx: f32 = logits[0]
+		for v in logits do if v > mx do mx = v
+		se: f64 = 0
+		for v in logits do se += math.exp(f64(v - mx))
+		lse := f64(mx) + math.ln(se)
+		nll := lse - f64(logits[target])
+		sum_nll += nll
+	}
+	mean_nll := sum_nll / f64(n_eval)
+	ppl := math.exp(mean_nll)
+	http_send(client, "200 OK", "application/json", fmt.tprintf(
+		`{{"n_tokens":%d,"mean_nll":%.6f,"ppl":%.4f}}`, n_eval, mean_nll, ppl))
+}
+
 serve_run :: proc(tok: ^Tokenizer, be: ServeBackend, model_path, host: string, port: int, n_ctx: int = 0, alias: string = "") {
 	ip, _ := net.parse_ip4_address(host == "" ? "127.0.0.1" : host)
 	ep := net.Endpoint{address = ip, port = port > 0 ? port : 8080}
@@ -1331,8 +2073,10 @@ serve_run :: proc(tok: ^Tokenizer, be: ServeBackend, model_path, host: string, p
 	}
 	defer net.close(lsock)
 	cfg := detect_cfg(tok, model_path, n_ctx, alias)
-	fmt.eprintfln("gojo serve: listening on http://%s:%d (model=%s, vocab=%d, n_ctx=%d, tools=%v, think=%v)",
-		host == "" ? "127.0.0.1" : host, ep.port, cfg.model_name, len(tok.tokens), n_ctx, cfg.style, cfg.has_think)
+	cfg.has_logits = be.prefill_logits != nil && be.decode_logits != nil
+	_, samp_src := resolve_sampling_defaults(&cfg, true)
+	fmt.eprintfln("gojo serve: listening on http://%s:%d (model=%s, vocab=%d, n_ctx=%d, tools=%v, think=%v, arch=%s, sampling=%s)",
+		host == "" ? "127.0.0.1" : host, ep.port, cfg.model_name, len(tok.tokens), n_ctx, cfg.style, cfg.has_think, cfg.arch, samp_src)
 
 	for {
 		client, _, aerr := net.accept_tcp(lsock)
@@ -1377,6 +2121,8 @@ serve_run :: proc(tok: ^Tokenizer, be: ServeBackend, model_path, host: string, p
 			handle_tokenize(client, tok, &cfg, req)
 		case method == "POST" && path == "/detokenize":
 			handle_detokenize(client, tok, req)
+		case method == "POST" && path == "/nll":
+			handle_nll(client, tok, be, req)
 		case:
 			http_err(client, 404, "404 Not Found", "not found")
 		}

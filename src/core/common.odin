@@ -20,6 +20,10 @@ Args :: struct {
 	alias:          string,
 	chunks:         int,
 	tokens:         string,
+	prompt:         string, // specgen: text prompt (--prompt) or file (--prompt-file) encoded with the model's tokenizer
+	prompt_file:    string,
+	no_tree:        bool,   // specgen: DFlash 2 linear-chain verify instead of the 15-node draft tree (--no-tree)
+	chat:           bool,   // specgen: wrap the prompt in the model's chat template (--chat)
 	device:         int,
 	decode_prefill: bool,
 	chunk:          int,
@@ -30,6 +34,7 @@ Args :: struct {
 	gpu_layers:     int,    // generic dense layer-split (-ngl / --gpu-layers, -1 = auto-fit VRAM)
 	draft_model:    string, // DFlash / DFlash 2 / DSpark draft GGUF (-md / --draft-model)
 	draft_p_min:    f32,    // DSpark confidence truncation threshold (default 0.5)
+	draft_vocab:    string, // DFlash 2: file of sorted i32 token ids the drafter proposes from (--draft-vocab)
 	max_kld:        f64,    // verify-arch: max allowed mean KLD vs --generic (default 0.005)
 	min_speedup:    f64,    // verify-arch: min allowed speedup vs --generic (default 1.0)
 	port:           int,    // serve: HTTP port (default 8080)
@@ -59,6 +64,7 @@ Q4Mat :: struct {
 	qs_off: u32, // uvec4 units
 	d_off:  u32, // f16 units
 	N, K:   u32,
+	fq_off, fd_off: u32, // optional copy in tensor-core A-fragment order (lfm3 spec verify, mmv_tcf); 0 = none
 }
 
 Q6Mat :: struct {

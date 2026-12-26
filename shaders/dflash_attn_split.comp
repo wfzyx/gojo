@@ -1,0 +1,248 @@
+#version 460
+// Split-KV block attention for DFlash / DFlash 2 / DSpark drafters (hd == 128, B <= 16).
+//
+// Partial pass (mode 0): dispatch (n_head, n_split). Each 64-thread workgroup owns one query head and every
+// n_split-th 64-key chunk of the key list [context s_start .. n_ctx_kv) ++ [block 0 .. B). Per chunk:
+//   - scores: thread t = key; dot of its K row with all B queries (Q staged in shared, broadcast reads)
+//   - softmax: 4 lanes per query reduce the chunk max / sum (online softmax state in shared)
+//   - PV: thread t = output dims 2t, 2t+1 for all B queries, V rows read coalesced
+// and writes (m, l, o[128]) per (head, split, query) to act[part_off ..].
+// Combine pass (mode 1): dispatch (n_head, B); merges the n_split partials into the output rows.
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint  q_off;      // f32 offset of block Q in act[] [B, n_head * 128]
+    uint  bk_off;     // f32 offset of block K in act[] [B, n_kv * 128]
+    uint  bv_off;     // f32 offset of block V in act[] [B, n_kv * 128]
+    uint  ck_off;     // f16 offset of context K cache in kv[] [kv_cap, n_kv * 128]
+    uint  cv_off;     // f16 offset of context V cache in kv[] [kv_cap, n_kv * 128]
+    uint  out_off;    // f32 offset of output in act[] [B, n_head * 128]
+    uint  n_head;
+    uint  n_kv;
+    uint  part_off;   // f32 offset of partials in act[] [n_head][n_split][16][130]
+    uint  n_ctx_kv;   // context KV positions end (exclusive)
+    uint  B;          // draft block size (<= 16)
+    uint  kv_cap;     // context KV ring capacity
+    float scale;      // 1 / sqrt(hd)
+    uint  s_start;    // first context KV position
+    uint  n_split;
+    uint  mode;       // 0 = partial, 1 = combine
+    uint  xh_off;     // combine: f16 offset of a fused f16 copy of the output rows (0 = off)
+};
+
+const uint QB = 16u;   // partial-buffer row stride (queries per block)
+#ifndef QG
+#define QG 4
+#endif
+const uint CH = 64u;
+const uint LPQ = 64u / QG;   // softmax lanes per query
+const uint KPL = CH / LPQ;   // keys per softmax lane
+
+shared vec4  Qs[QG * 32u];
+shared float S[QG * CH];
+shared float m_s[QG];
+shared float l_s[QG];
+shared float a_s[QG];
+shared uint  rowi[CH];     // per key of the chunk: context ring slot, or 0x80000000 | block row
+shared float red[3u * QG * 128u]; // cross key-group reduction of the PV partials
+shared float cm_s[16];     // combine: partial maxima
+shared float cl_s[16];     // combine: partial sums
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint q_stride = n_head * 128u;
+
+    if (mode == 1u) {
+        uint b = gl_WorkGroupID.y;
+        // partial headers (m, l) are read by one lane per split, so the o[] loads below issue back to back
+        if (t < n_split) {
+            uint hb = part_off + ((h * n_split + t) * QB + b) * 130u;
+            cm_s[t] = act[hb];
+            cl_s[t] = act[hb + 1u];
+        }
+        barrier();
+        float M = -1e30;
+        for (uint sp = 0u; sp < n_split; sp++) M = max(M, cm_s[sp]);
+        float L = 0.0;
+        vec2 o = vec2(0.0);
+        for (uint s0 = 0u; s0 < n_split; s0 += 4u) {
+            vec2 ov[4];
+            [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                uint sp = min(s0 + u, n_split - 1u);
+                uint base = part_off + ((h * n_split + sp) * QB + b) * 130u;
+                ov[u] = vec2(act[base + 2u + 2u * t], act[base + 3u + 2u * t]);
+            }
+            [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                if (s0 + u < n_split) {
+                    float w = exp(cm_s[s0 + u] - M);
+                    L += w * cl_s[s0 + u];
+                    o += w * ov[u];
+                }
+            }
+        }
+        float inv = L > 0.0 ? 1.0 / L : 0.0;
+        uint ob = out_off + b * q_stride + h * 128u + 2u * t;
+        act[ob] = o.x * inv;
+        act[ob + 1u] = o.y * inv;
+        if (xh_off != 0u) {
+            act_h[xh_off + b * q_stride + h * 128u + 2u * t] = float16_t(clamp(o.x * inv, -65504.0, 65504.0));
+            act_h[xh_off + b * q_stride + h * 128u + 2u * t + 1u] = float16_t(clamp(o.y * inv, -65504.0, 65504.0));
+        }
+        return;
+    }
+
+    uint sp = gl_WorkGroupID.y;
+    uint kvh = h * n_kv / n_head;
+    uint row = n_kv * 128u;
+    uint n_ctx = n_ctx_kv - s_start;
+    uint nkeys = n_ctx + B;
+
+    uint qg0 = gl_WorkGroupID.z * QG;   // first query of this workgroup's group
+    if (qg0 >= B) return;
+    for (uint i = t; i < QG * 32u; i += 64u) {
+        uint b = qg0 + (i >> 5u);
+        Qs[i] = b < B ? act4[(q_off + b * q_stride + h * 128u) / 4u + (i & 31u)] * scale : vec4(0.0);
+    }
+    if (t < QG) {
+        m_s[t] = -1e30;
+        l_s[t] = 0.0;
+    }
+    barrier();
+
+    // PV mapping: thread = (key group kq = t / 16, 8 output dims ds * 8 ..); 16-byte V loads, 4 keys per step
+    uint kq = t >> 4u;
+    uint ds = t & 15u;
+    vec4 accl[QG], acch[QG];
+    [[unroll]] for (uint q = 0u; q < QG; q++) {
+        accl[q] = vec4(0.0);
+        acch[q] = vec4(0.0);
+    }
+
+    for (uint c = sp; c * CH < nkeys; c += n_split) {
+        uint j = c * CH + t;
+        float sc[QG];
+        [[unroll]] for (uint q = 0u; q < QG; q++) sc[q] = 0.0;
+        uint ri = 0u;
+        if (j < nkeys) {
+            if (j < n_ctx) {
+                ri = (s_start + j) % kv_cap;
+                uint kb = (ck_off + ri * row + kvh * 128u) / 4u;
+                for (uint i0 = 0u; i0 < 32u; i0 += 8u) {
+                    vec4 kk[8];
+                    [[unroll]] for (uint u = 0u; u < 8u; u++) kk[u] = vec4(kv4[kb + i0 + u]);
+                    [[unroll]] for (uint u = 0u; u < 8u; u++) {
+                        [[unroll]] for (uint q = 0u; q < QG; q++) sc[q] += dot(Qs[q * 32u + i0 + u], kk[u]);
+                    }
+                }
+            } else {
+                ri = 0x80000000u | (j - n_ctx);
+                uint kb = (bk_off + (j - n_ctx) * row + kvh * 128u) / 4u;
+                for (uint i0 = 0u; i0 < 32u; i0 += 8u) {
+                    vec4 kk[8];
+                    [[unroll]] for (uint u = 0u; u < 8u; u++) kk[u] = act4[kb + i0 + u];
+                    [[unroll]] for (uint u = 0u; u < 8u; u++) {
+                        [[unroll]] for (uint q = 0u; q < QG; q++) sc[q] += dot(Qs[q * 32u + i0 + u], kk[u]);
+                    }
+                }
+            }
+        } else {
+            [[unroll]] for (uint q = 0u; q < QG; q++) sc[q] = -1e30;
+        }
+        rowi[t] = ri;
+        [[unroll]] for (uint q = 0u; q < QG; q++) S[q * CH + t] = sc[q];
+        barrier();
+
+        // online softmax: LPQ lanes per query, KPL keys each
+        {
+            uint q = t / LPQ;
+            uint sub = t % LPQ;
+            float mx = -1e30;
+            for (uint k = 0u; k < KPL; k++) mx = max(mx, S[q * CH + sub * KPL + k]);
+            for (uint o = 1u; o < LPQ; o <<= 1u) mx = max(mx, subgroupShuffleXor(mx, o));
+            float m_old = m_s[q];
+            float m_new = max(m_old, mx);
+            float sum = 0.0;
+            for (uint k = 0u; k < KPL; k++) {
+                uint idx = q * CH + sub * KPL + k;
+                float p = exp(S[idx] - m_new);
+                S[idx] = p;
+                sum += p;
+            }
+            for (uint o = 1u; o < LPQ; o <<= 1u) sum += subgroupShuffleXor(sum, o);
+            barrier(); // everyone has read m_s before it is updated
+            if (sub == 0u) {
+                float a = exp(m_old - m_new);
+                a_s[q] = a;
+                l_s[q] = l_s[q] * a + sum;
+                m_s[q] = m_new;
+            }
+        }
+        barrier();
+
+        [[unroll]] for (uint q = 0u; q < QG; q++) {
+            accl[q] *= a_s[q];
+            acch[q] *= a_s[q];
+        }
+        uint jn = min(CH, nkeys - c * CH);
+        for (uint s0 = 0u; s0 < 16u; s0 += 8u) {
+            vec4 vl[8], vh[8];
+            [[unroll]] for (uint u = 0u; u < 8u; u++) {
+                uint jj = kq + 4u * (s0 + u);
+                vl[u] = vec4(0.0);
+                vh[u] = vec4(0.0);
+                if (jj < jn) {
+                    uint r = rowi[jj];
+                    if ((r & 0x80000000u) == 0u) {
+                        uint vb = (cv_off + r * row + kvh * 128u + ds * 8u) / 4u;
+                        vl[u] = vec4(kv4[vb]);
+                        vh[u] = vec4(kv4[vb + 1u]);
+                    } else {
+                        uint vb = (bv_off + (r & 0x7FFFFFFFu) * row + kvh * 128u + ds * 8u) / 4u;
+                        vl[u] = act4[vb];
+                        vh[u] = act4[vb + 1u];
+                    }
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < 8u; u++) {
+                uint jj = kq + 4u * (s0 + u);
+                if (jj < jn) {
+                    [[unroll]] for (uint q = 0u; q < QG; q++) {
+                        float p = S[q * CH + jj];
+                        accl[q] += p * vl[u];
+                        acch[q] += p * vh[u];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (kq != 0u) {
+        [[unroll]] for (uint q = 0u; q < QG; q++) {
+            uint rb = ((kq - 1u) * QG + q) * 128u + ds * 8u;
+            red[rb] = accl[q].x; red[rb + 1u] = accl[q].y; red[rb + 2u] = accl[q].z; red[rb + 3u] = accl[q].w;
+            red[rb + 4u] = acch[q].x; red[rb + 5u] = acch[q].y; red[rb + 6u] = acch[q].z; red[rb + 7u] = acch[q].w;
+        }
+    }
+    barrier();
+    if (kq == 0u) {
+        [[unroll]] for (uint q = 0u; q < QG; q++) {
+            float o[8] = float[8](accl[q].x, accl[q].y, accl[q].z, accl[q].w, acch[q].x, acch[q].y, acch[q].z, acch[q].w);
+            [[unroll]] for (uint g = 0u; g < 3u; g++) {
+                uint rb = (g * QG + q) * 128u + ds * 8u;
+                [[unroll]] for (uint d = 0u; d < 8u; d++) o[d] += red[rb + d];
+            }
+            if (qg0 + q < B) {
+                uint base = part_off + ((h * n_split + sp) * QB + qg0 + q) * 130u;
+                if (ds == 0u) {
+                    act[base] = m_s[q];
+                    act[base + 1u] = l_s[q];
+                }
+                [[unroll]] for (uint d = 0u; d < 8u; d++) act[base + 2u + ds * 8u + d] = o[d];
+            }
+        }
+    }
+}

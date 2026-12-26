@@ -74,6 +74,7 @@ Dory2Model :: struct {
 	phys:                                   []D2PhysGPU,
 	virt:                                   []D2VirtGPU,
 	fw:                                     core.FreeWeights,
+	engram:                                 core.EngramSidecar,
 	weights, acts, kvbuf, params, io:       core.Buffer,
 	w_chunks:                               [dynamic]core.Buffer,
 	act:                                    D2Act,
@@ -458,6 +459,7 @@ dory2_load :: proc(m: ^Dory2Model, ctx: ^core.VkCtx, path: string, n_ctx, ubatch
 	m.p_gconv = core.pipeline_create(ctx, "dory2_gdp_conv", SPV_DORY2_GDP_CONV)
 	m.p_gdp = core.pipeline_create(ctx, "dory2_gdp", SPV_DORY2_GDP)
 	core.freeweights_pipeline(&m.fw, ctx)
+	core.engram_maybe_init(&m.engram, ctx, path, m.n_embd, ubatch)
 	core.gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true)
 	m.work_cb = core.cmd_alloc(ctx)
 	dory2_reset(m)
@@ -470,6 +472,7 @@ dory2_load :: proc(m: ^Dory2Model, ctx: ^core.VkCtx, path: string, n_ctx, ubatch
 }
 
 dory2_reset :: proc(m: ^Dory2Model) {
+	core.engram_reset(&m.engram)
 	m.pos = 0
 	cb := m.work_cb
 	core.cmd_begin(m.ctx, cb, true)
@@ -480,6 +483,7 @@ dory2_reset :: proc(m: ^Dory2Model) {
 }
 
 dory2_destroy :: proc(m: ^Dory2Model) {
+	core.engram_destroy(&m.engram)
 	core.buffer_destroy(m.ctx, &m.weights)
 	for &ch in m.w_chunks do core.buffer_destroy(m.ctx, &ch)
 	delete(m.w_chunks)
@@ -620,8 +624,17 @@ dory2_forward :: proc(m: ^Dory2Model, toks: []i32, all_logits, gpu_argmax: bool)
 	core.cmd_dispatch(cb, c, m.p_mv, 1, M, 1, pe[:])
 	core.cmd_barrier(cb)
 
+	core.engram_prepare(&m.engram, toks)
 	il := 0
-	for _ in 0 ..< int(m.n_in) {d2g_layer(m, cb, il, M); il += 1}
+	for _ in 0 ..< int(m.n_in) {
+		if m.engram.enabled && il == m.engram.inj_layer do core.engram_record_dump(&m.engram, cb, a.x, M, 0)
+		d2g_layer(m, cb, il, M)
+		if m.engram.enabled && il == m.engram.inj_layer {
+			core.engram_record_dump(&m.engram, cb, a.x, M, 1)
+			core.engram_record_inject(&m.engram, cb, a.x, M)
+		}
+		il += 1
+	}
 	d2g_op(m, cb, 8, a.x, 0, a.input_h, 0, 0, 0, M * D, 1, gxMD, 1)
 	d2g_op(m, cb, 8, a.x, 0, a.state, 0, 0, 0, M * D, 1, gxMD, 1)
 
@@ -663,6 +676,7 @@ dory2_forward :: proc(m: ^Dory2Model, toks: []i32, all_logits, gpu_argmax: bool)
 	}
 	core.cmd_end(cb)
 	core.submit_wait(c, cb)
+	core.engram_flush_dump(&m.engram, M)
 	m.pos += M
 
 	if gpu_argmax do return nil, slice.reinterpret([]i32, m.io.mapped[:int(n_out) * 4])
@@ -672,6 +686,20 @@ dory2_forward :: proc(m: ^Dory2Model, toks: []i32, all_logits, gpu_argmax: bool)
 dory2_forward_tokens :: proc(m: ^Dory2Model, toks: []i32, all_logits := false) -> []i32 {
 	_, ids := dory2_forward(m, toks, all_logits, true)
 	return ids
+}
+
+// Host logits of the last position (full vocab row, valid until the next call); enables stochastic sampling.
+dory2_prefill_logits :: proc(m: ^Dory2Model, toks: []i32) -> (logits: []f32) {
+	for off := 0; off < len(toks); off += int(m.ubatch) {
+		logits, _ = dory2_forward(m, toks[off:min(off + int(m.ubatch), len(toks))], false, false)
+	}
+	return
+}
+
+dory2_decode_logits :: proc(m: ^Dory2Model, tok: i32) -> []f32 {
+	tk := [1]i32{tok}
+	logits, _ := dory2_forward(m, tk[:], false, false)
+	return logits
 }
 
 cmd_dory2_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
@@ -778,6 +806,8 @@ cmd_dory2_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 			tk := [1]i32{id}
 			return dory2_forward_tokens((^Dory2Model)(u), tk[:])[0]
 		},
+		prefill_logits = proc(u: rawptr, toks: []i32) -> []f32 {return dory2_prefill_logits((^Dory2Model)(u), toks)},
+		decode_logits  = proc(u: rawptr, id: i32) -> []f32 {return dory2_decode_logits((^Dory2Model)(u), id)},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

@@ -299,3 +299,8 @@ void gen_cpu_matmul(
     gen_cpu_worker(&jobs[0]);
     for (int t = 1; t < launched; t++) pthread_join(th[t], NULL);
 }
+
+// Exported row dequantizer (used by the dory2 CPU path for token-embedding lookup).
+void gen_cpu_dequant_row(uint32_t ty, const uint8_t *row, float *out, uint32_t K) {
+    dequant_row_f32(ty, row, out, K);
+}

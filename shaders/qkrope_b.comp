@@ -2,11 +2,13 @@
 // Batched q/k RMS norm + NEOX rope + KV-cache write. Workgroup (token, head): heads 0..15 = q, 16..19 = k, 20..23 = v.
 // q is stored f16 pre-scaled by 1/sqrt(d) into q_out [M, 16, 128].
 #include "common.glsl"
+#include "lfm3_tree.glsl"
 layout(local_size_x = 128) in;
 layout(push_constant) uniform PC {
     uint qkv_off, qn_off, kn_off, ff_off;
     uint k_off, v_off, cap, q_out;
-    float base, eps, scale, pad;
+    float base, eps, scale;
+    uint tree;          // 1: verify rows are a draft tree: RoPE position = p_pos + depth, KV slot = p_pos + row
 } pc;
 #include "rope.glsl"
 shared float v_sh[128];
@@ -30,7 +32,8 @@ void main() {
     const float n = x * inversesqrt(ss / 128.0 + pc.eps) * w_f32[(isq ? pc.qn_off : pc.kn_off) + t];
     v_sh[t] = n;
     barrier();
-    const float r = rope_apply(n, v_sh[t ^ 64u], t, pos, pc.base, pc.ff_off);
+    const uint rpos = pc.tree != 0u ? p_pos + TREE_DEPTH(tok) : pos;
+    const float r = rope_apply(n, v_sh[t ^ 64u], t, rpos, pc.base, pc.ff_off);
     if (isq) act_h[pc.q_out + (tok * 16 + hd) * 128 + t] = float16_t(r * pc.scale);
     else kv[pc.k_off + (slot * 4 + (hd - 16)) * 128 + t] = float16_t(r);
 }

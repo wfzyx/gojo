@@ -37,6 +37,10 @@ GGML_Type :: enum u32 {
 	I64    = 27,
 	IQ1_M  = 29,
 	BF16   = 30,
+	MXFP4  = 39,
+	NVFP4  = 40,
+	Q1_0   = 41,
+	Q2_0   = 42,
 }
 
 ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
@@ -67,6 +71,10 @@ ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
 	case .I16:    return 1, 2
 	case .I32:    return 1, 4
 	case .I64:    return 1, 8
+	case .MXFP4:  return 32, 17
+	case .NVFP4:  return 64, 36
+	case .Q1_0:   return 128, 18
+	case .Q2_0:   return 64, 18
 	}
 	fmt.panicf("unsupported ggml type %v", t)
 }

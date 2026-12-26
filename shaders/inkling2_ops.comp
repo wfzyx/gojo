@@ -1,0 +1,423 @@
+#version 460
+// Core elementwise, norm, clip, shortconv, block-res mix, loop controller, router,
+// small F32 matmul, KV store, softcap+argmax, and Q8_0 embedding ops for Inkling 2 (inkling2_loop).
+#include "common.glsl"
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer Bytes { uint8_t b[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16s  { float16_t h[]; };
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint  op;
+    uint  a_off;    // act[] primary input (or BDA lo for op==11)
+    uint  b_off;    // act[] secondary input (or BDA hi for op==11)
+    uint  c_off;    // act[] output
+    uint  w0_off;   // w_f32[] primary weight (0xFFFFFFFF = none)
+    uint  w1_off;   // w_f32[] secondary weight (0xFFFFFFFF = none)
+    uint  d_off;    // act[] extra buffer (e.g. conv state, dynamic taps, router weights)
+    uint  D;        // row dim / channels / K / vocab_unpadded
+    uint  M;        // batch tokens / rows
+    uint  N;        // heads / N / n_blocks / top_k
+    float f0;       // eps / clip threshold / scale / softcap
+    float f1;       // log_scale_alpha / extra
+    uint  u0;       // log_scale_floor / n_conv / blk_stride / kv_cap
+    uint  u1;       // flags / kv_off_k
+    uint  u2;       // kv_off_v / n_heads_kv
+    uint  u3;       // extra
+};
+
+shared float s_red[8];
+shared float s_vals[256];
+shared uint  s_idxs[256];
+
+float wg_sum(float v) {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint n_sg = 256u / gl_SubgroupSize;
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_red[sg] = v;
+    barrier();
+    float tot = 0.0;
+    if (sg == 0u) {
+        tot = (gl_SubgroupInvocationID < n_sg) ? s_red[gl_SubgroupInvocationID] : 0.0;
+        tot = subgroupAdd(tot);
+        if (tid == 0u) s_red[0] = tot;
+    }
+    barrier();
+    return s_red[0];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+
+    if (op == 0u) {
+        // RMSNorm: dispatch (M * N_rows, 1, 1), row width D.
+        // a_off -> c_off, optional weight w0_off (0xFFFFFFFF = weightless).
+        uint row = gl_WorkGroupID.x;
+        uint base = row * D;
+        float ss = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            float x = act[a_off + base + i];
+            ss += x * x;
+        }
+        float inv = inversesqrt(wg_sum(ss) / float(D) + f0);
+        if (w0_off == 0xFFFFFFFFu) {
+            for (uint i = tid; i < D; i += 256u) {
+                act[c_off + base + i] = act[a_off + base + i] * inv;
+            }
+        } else {
+            for (uint i = tid; i < D; i += 256u) {
+                act[c_off + base + i] = act[a_off + base + i] * inv * w_f32[w0_off + i];
+            }
+        }
+    } else if (op == 1u) {
+        // Per-head L2-norm clip with optional per-channel scale w0_off [N, D] and optional full-attn tau (u1 != 0).
+        // Dispatch (N, M, 1). In-place or a_off -> c_off.
+        // f0 = threshold, f1 = log_scale_alpha, u0 = log_scale_floor.
+        uint h = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        uint base = (t * N + h) * D;
+        float ss = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            float v = act[a_off + base + i];
+            if (w0_off != 0xFFFFFFFFu) v *= w_f32[w0_off + h * D + i];
+            ss += v * v;
+        }
+        float norm = sqrt(wg_sum(ss)) + 1e-6;
+        float fac = clamp(f0 / norm, 0.0, 1.0);
+        if (u1 != 0u) {
+            float pos1 = float(p_pos + t + 1u);
+            float tau = 1.0 + f1 * log(max(1.0, pos1 / float(u0)));
+            fac *= tau;
+        }
+        for (uint i = tid; i < D; i += 256u) {
+            float v = act[a_off + base + i];
+            if (w0_off != 0xFFFFFFFFu) v *= w_f32[w0_off + h * D + i];
+            act[c_off + base + i] = v * fac;
+        }
+    } else if (op == 2u) {
+        // Causal ShortConv1d + residual + optional dynamic taps + 1/sqrt(...) scale.
+        // Dispatch (ceil(D / 256), 1, 1). Each thread owns 1 channel c and loops sequentially over t = 0..M-1.
+        // a_off: input [M, D], c_off: output [M, D] (may alias a_off).
+        // d_off: conv_state [D, n_conv-1] in act[] (oldest at 0, newest at n_conv-2).
+        // w0_off: static conv weight [D, n_conv] in w_f32[] (GGUF dims {n_conv, D} -> w[c*n_conv + k]).
+        // b_off: optional dynamic taps [M, n_heads, n_conv] in act[] (0xFFFFFFFF = none).
+        // u0 = n_conv (4), u2 = n_heads (for dynamic), f0 = 1/sqrt((dyn?2:1)*n_conv + 1).
+        uint c = gid;
+        if (c >= D) return;
+        uint n_conv = u0; // 4
+        uint st_base = d_off + c * (n_conv - 1u);
+        float s0 = act[st_base + 0u];
+        float s1 = act[st_base + 1u];
+        float s2 = act[st_base + 2u];
+        float w0 = w_f32[w0_off + c * 4u + 0u];
+        float w1 = w_f32[w0_off + c * 4u + 1u];
+        float w2 = w_f32[w0_off + c * 4u + 2u];
+        float w3 = w_f32[w0_off + c * 4u + 3u];
+        bool has_dyn = (b_off != 0xFFFFFFFFu);
+        uint head = has_dyn ? (c / (D / u2)) : 0u;
+        for (uint t = 0u; t < M; t++) {
+            float x = act[a_off + t * D + c];
+            float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+            if (has_dyn) {
+                uint tb = b_off + (t * u2 + head) * 4u;
+                // lag=0 -> newest (x), lag=1 -> s2, lag=2 -> s1, lag=3 -> s0
+                y += x * act[tb + 0u] + s2 * act[tb + 1u] + s1 * act[tb + 2u] + s0 * act[tb + 3u];
+            }
+            act[c_off + t * D + c] = (x + y) * f0;
+            s0 = s1;
+            s1 = s2;
+            s2 = x;
+        }
+        act[st_base + 0u] = s0;
+        act[st_base + 1u] = s1;
+        act[st_base + 2u] = s2;
+    } else if (op == 3u) {
+        // Block Attention Residuals: mix(blocks[0..n_blk-1], cur, query[0..n_q-1]).
+        // Dispatch (n_q, M, 1).
+        // a_off: blocks base in act[], stride u0 per block (each block is [M, D] or [ubatch, D]).
+        // b_off: cur in act[] [M, D].
+        // c_off: output in act[] [n_q, M, D] (query q at c_off + q * u1 + t * D, where u1 = out_q_stride).
+        // w0_off: query weights [n_q, D] in w_f32[].
+        // N = n_blocks (0..4), total states S = N + 1 (last state is cur).
+        // f0 = 1e-6 (rms eps), f1 = 1/sqrt(D).
+        uint q = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        uint n_blk = N;
+        uint S = n_blk + 1u;
+        float inv_rms[6];
+        float scores[6];
+        float max_s = -1e30;
+        for (uint s = 0u; s < S; s++) {
+            uint soff = (s < n_blk) ? (a_off + s * u0 + t * D) : (b_off + t * D);
+            float ss = 0.0;
+            float dot = 0.0;
+            for (uint i = tid; i < D; i += 256u) {
+                float x = act[soff + i];
+                ss += x * x;
+                dot += x * w_f32[w0_off + q * D + i];
+            }
+            float inv = inversesqrt(wg_sum(ss) / float(D) + f0);
+            float sc = wg_sum(dot) * inv * f1;
+            inv_rms[s] = inv;
+            scores[s] = sc;
+            max_s = max(max_s, sc);
+        }
+        float sum_e = 0.0;
+        for (uint s = 0u; s < S; s++) {
+            scores[s] = exp(scores[s] - max_s);
+            sum_e += scores[s];
+        }
+        float inv_sum = 1.0 / sum_e;
+        for (uint s = 0u; s < S; s++) scores[s] *= inv_sum * inv_rms[s];
+        uint dst = c_off + q * u1 + t * D;
+        for (uint i = tid; i < D; i += 256u) {
+            float acc = 0.0;
+            for (uint s = 0u; s < S; s++) {
+                uint soff = (s < n_blk) ? (a_off + s * u0 + t * D) : (b_off + t * D);
+                acc += act[soff + i] * scores[s];
+            }
+            act[dst + i] = acc;
+        }
+    } else if (op == 4u) {
+        // Loop controller gate input: concat(rms_norm(cur, 1e-6), rms_norm(msg, 1e-6)) -> [M, 2*D].
+        // Dispatch (M, 1, 1). a_off = cur [M, D], b_off = msg [M, D], c_off = out [M, 2*D].
+        uint t = gl_WorkGroupID.x;
+        float ss0 = 0.0, ss1 = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            float x0 = act[a_off + t * D + i];
+            float x1 = act[b_off + t * D + i];
+            ss0 += x0 * x0;
+            ss1 += x1 * x1;
+        }
+        float inv0 = inversesqrt(wg_sum(ss0) / float(D) + 1e-6);
+        float inv1 = inversesqrt(wg_sum(ss1) / float(D) + 1e-6);
+        uint dst = c_off + t * (2u * D);
+        for (uint i = tid; i < D; i += 256u) {
+            act[dst + i]     = act[a_off + t * D + i] * inv0;
+            act[dst + D + i] = act[b_off + t * D + i] * inv1;
+        }
+    } else if (op == 5u) {
+        // Loop controller apply: out = cur - tanh(forget)*cur + tanh(gain)*msg.
+        // Dispatch (ceil(M*D/256), 1, 1).
+        // a_off = cur, b_off = msg, c_off = gain (also output when u1==1 or separate), d_off = forget, u0 = out_off.
+        uint tot = M * D;
+        if (gid >= tot) return;
+        float cur = act[a_off + gid];
+        float msg = act[b_off + gid];
+        float g   = tanh(act[c_off + gid]);
+        float fg  = tanh(act[d_off + gid]);
+        act[u0 + gid] = cur - fg * cur + g * msg;
+    } else if (op == 6u) {
+        // Small F32 matmul: Y[M, N] = X[M, D] @ W[N, D]^T.
+        // Fast path when D <= 256 (e.g. ctrl_gain/forget D=64): 1 thread per (n, t), X[t, 0..D-1] staged in s_vals!
+        // Dispatch (ceil(N / 256), M, 1) when u0 == 1 (D <= 256), else (N, M, 1).
+        uint t = gl_WorkGroupID.y;
+        if (u0 == 1u) {
+            uint xbase = a_off + t * D;
+            if (tid < D) s_vals[tid] = act[xbase + tid];
+            barrier();
+            uint n = gl_WorkGroupID.x * 256u + tid;
+            if (n >= N) return;
+            uint wbase = w0_off + n * D;
+            float acc = 0.0;
+            for (uint i = 0u; i < D; i++) acc += s_vals[i] * w_f32[wbase + i];
+            act[c_off + t * N + n] = acc;
+        } else {
+            uint n = gl_WorkGroupID.x;
+            uint xbase = a_off + t * D;
+            uint wbase = w0_off + n * D;
+            float acc = 0.0;
+            for (uint i = tid; i < D; i += 256u) {
+                acc += act[xbase + i] * w_f32[wbase + i];
+            }
+            float tot = wg_sum(acc);
+            if (tid == 0u) act[c_off + t * N + n] = tot;
+        }
+    } else if (op == 7u) {
+        // MoE Router Top-K: sigmoid(logits) + exp_probs_b -> top-K indices, normalize sigmoid probs, multiply scale.
+        // Dispatch (M, 1, 1). D = n_expert (<= 256), N = top_k (8).
+        // a_off = router logits [M, D], w0_off = exp_probs_b [D] (or 0xFFFFFFFF),
+        // c_off = topk_ids [M, N] (written as uint via act_u[]), d_off = topk_weights [M, N] (f32), f0 = expert_weights_scale.
+        uint t = gl_WorkGroupID.x;
+        float p = 0.0;
+        float sel = -1e30;
+        if (tid < D) {
+            p = sigmoid_f(act[a_off + t * D + tid]);
+            float b = (w0_off != 0xFFFFFFFFu) ? w_f32[w0_off + tid] : 0.0;
+            sel = p + b;
+        }
+        s_vals[tid] = sel;
+        s_idxs[tid] = tid;
+        barrier();
+        // Serial top-K selection in thread 0 (D=128, K=8 -> tiny, deterministic tie-breaking).
+        if (tid == 0u) {
+            float wsum = 0.0;
+            uint chosen[16];
+            float probs[16];
+            for (uint k = 0u; k < N; k++) {
+                float best_v = -1e30;
+                uint best_i = 0u;
+                for (uint e = 0u; e < D; e++) {
+                    float v = s_vals[e];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_i = e;
+                    }
+                }
+                s_vals[best_i] = -1e30;
+                chosen[k] = best_i;
+                float pk = sigmoid_f(act[a_off + t * D + best_i]);
+                probs[k] = pk;
+                wsum += pk;
+            }
+            float inv = f0 / (wsum + 1e-20);
+            for (uint k = 0u; k < N; k++) {
+                act_u[c_off + t * N + k] = chosen[k];
+                act[d_off + t * N + k]   = probs[k] * inv;
+            }
+        }
+    } else if (op == 8u) {
+        // Add or Copy: c = a + b (if b_off != 0xFFFFFFFF) else c = a. Dispatch (ceil(M*D/256), 1, 1).
+        uint tot = M * D;
+        if (gid >= tot) return;
+        float v = act[a_off + gid];
+        if (b_off != 0xFFFFFFFFu) v += act[b_off + gid];
+        act[c_off + gid] = v;
+    } else if (op == 9u) {
+        // Final logit softcap (f0 > 0) on [0..D) + Argmax -> io_f[0] = uintBitsToFloat(best_id).
+        // Dispatch (1, 1, 1). a_off = logits [D].
+        float best_v = -1e30;
+        uint best_i = 0u;
+        for (uint i = tid; i < D; i += 256u) {
+            float v = act[a_off + i];
+            if (f0 > 0.0) {
+                v = f0 * tanh(v / f0);
+                act[a_off + i] = v;
+            }
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        s_vals[tid] = best_v;
+        s_idxs[tid] = best_i;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                if (s_vals[tid + s] > s_vals[tid] || (s_vals[tid + s] == s_vals[tid] && s_idxs[tid + s] < s_idxs[tid])) {
+                    s_vals[tid] = s_vals[tid + s];
+                    s_idxs[tid] = s_idxs[tid + s];
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) io_f[0] = uintBitsToFloat(s_idxs[0]);
+    } else if (op == 10u) {
+        // Store K and V into f16 KV cache. Dispatch (ceil(D/256), M, 1).
+        // a_off = K [M, D], b_off = V [M, D], u0 = kv_cap, u1 = k_off (f16), u2 = v_off (f16).
+        uint i = gid;
+        uint t = gl_WorkGroupID.y;
+        if (i >= D) return;
+        uint slot = (p_pos + t) % u0;
+        kv[u1 + slot * D + i] = float16_t(act[a_off + t * D + i]);
+        kv[u2 + slot * D + i] = float16_t(act[b_off + t * D + i]);
+    } else if (op == 11u) {
+        // Q8_0 Token Embedding Lookup + fused token_embd_norm RMSNorm.
+        // Dispatch (M, 1, 1). a_off/b_off = 64-bit BDA of token_embd.weight (Q8_0, row = D/32 * 34 bytes).
+        // w0_off = token_embd_norm.weight [D], c_off = out [M, D], f0 = eps.
+        uint t = gl_WorkGroupID.x;
+        uint tok = uint(p_tokens[t]);
+        uint64_t base_addr = (uint64_t(b_off) << 32) | uint64_t(a_off);
+        uint row_bytes = (D / 32u) * 34u;
+        uint64_t row_addr = base_addr + uint64_t(tok) * uint64_t(row_bytes);
+        float ss = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            uint blk = i >> 5u;
+            uint off = i & 31u;
+            uint64_t baddr = row_addr + uint64_t(blk) * 34ul;
+            float d = float(F16s(baddr).h[0]);
+            int q = int(int8_t(Bytes(baddr + 2ul).b[off]));
+            float v = d * float(q);
+            act[c_off + t * D + i] = v;
+            ss += v * v;
+        }
+        float inv = inversesqrt(wg_sum(ss) / float(D) + f0);
+        for (uint i = tid; i < D; i += 256u) {
+            act[c_off + t * D + i] = act[c_off + t * D + i] * inv * w_f32[w0_off + i];
+        }
+    } else if (op == 12u) {
+        // Fused MoE combine (top_k = N) + causal ffn_post_conv + residual add (b_off = ffn_inp) -> c_off (cur).
+        // Dispatch (ceil(D / 256), 1, 1). a_off = moe_out [M, N, D], d_off = conv_state [D, 3], w0_off = ffn_post_conv [D, 4].
+        uint c = gid;
+        if (c >= D) return;
+        uint st_base = d_off + c * 3u;
+        float s0 = act[st_base + 0u];
+        float s1 = act[st_base + 1u];
+        float s2 = act[st_base + 2u];
+        float w0 = w_f32[w0_off + c * 4u + 0u];
+        float w1 = w_f32[w0_off + c * 4u + 1u];
+        float w2 = w_f32[w0_off + c * 4u + 2u];
+        float w3 = w_f32[w0_off + c * 4u + 3u];
+        for (uint t = 0u; t < M; t++) {
+            float x = 0.0;
+            for (uint k = 0u; k < N; k++) x += act[a_off + (t * N + k) * D + c];
+            float y = (x + s0 * w0 + s1 * w1 + s2 * w2 + x * w3) * f0;
+            act[c_off + t * D + c] = act[b_off + t * D + c] + y;
+            s0 = s1; s1 = s2; s2 = x;
+        }
+        act[st_base + 0u] = s0;
+        act[st_base + 1u] = s1;
+        act[st_base + 2u] = s2;
+    } else if (op == 13u) {
+        // Fused attn_post_conv + (u1==1 ? save inpSA (b_off) to blocks[u2] and output conv to c_off : output inpSA + conv to c_off).
+        // Also copies final c_off to ffn_inp (u3) if u3 != 0xFFFFFFFF!
+        // Dispatch (ceil(D / 256), 1, 1). a_off = wo_out [M, D], b_off = inpSA [M, D], c_off = cur [M, D].
+        uint c = gid;
+        if (c >= D) return;
+        uint st_base = d_off + c * 3u;
+        float s0 = act[st_base + 0u];
+        float s1 = act[st_base + 1u];
+        float s2 = act[st_base + 2u];
+        float w0 = w_f32[w0_off + c * 4u + 0u];
+        float w1 = w_f32[w0_off + c * 4u + 1u];
+        float w2 = w_f32[w0_off + c * 4u + 2u];
+        float w3 = w_f32[w0_off + c * 4u + 3u];
+        for (uint t = 0u; t < M; t++) {
+            uint idx = t * D + c;
+            float x = act[a_off + idx];
+            float y = (x + s0 * w0 + s1 * w1 + s2 * w2 + x * w3) * f0;
+            float inp = act[b_off + idx];
+            float out_v;
+            if (u1 != 0u) {
+                act[u2 + idx] = inp;
+                out_v = y;
+            } else {
+                out_v = inp + y;
+            }
+            act[c_off + idx] = out_v;
+            if (u3 != 0xFFFFFFFFu) act[u3 + idx] = out_v;
+            s0 = s1; s1 = s2; s2 = x;
+        }
+        act[st_base + 0u] = s0;
+        act[st_base + 1u] = s1;
+        act[st_base + 2u] = s2;
+    } else if (op == 14u) {
+        // SITU activation for prefill MoE: a_off = moe_gu [M*top_k, 2*D], c_off = moe_mid [M*top_k, D].
+        // Dispatch (ceil(M * top_k * D / 256), 1, 1). f0 = situ_beta, f1 = situ_linear_beta.
+        uint tot = M * D;
+        if (gid >= tot) return;
+        uint row = gid / D;
+        uint col = gid - row * D;
+        float g = act[a_off + row * (2u * D) + col];
+        float u = act[a_off + row * (2u * D) + D + col];
+        float ag = f0 * tanh(g / f0) * sigmoid_f(g);
+        float au = (f1 > 0.0) ? (f1 * tanh(u / f1)) : u;
+        act[c_off + gid] = ag * au;
+    }
+}

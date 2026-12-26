@@ -1,0 +1,154 @@
+#version 460
+// Muse Glimmer split-K, GQA-grouped flash attention (decode / verify / prefill) with the output sigmoid gate fused in.
+// Requires hd == 128 and n_head % n_kv == 0 (the host falls back to generic_attn otherwise). local_size_x = 64.
+//
+//   op == 0: partial attention. Dispatch (n_kv * groups_per_kv, n_splits, M).
+//     Each WG handles Q_PER_WG (<= 4) Q heads of the SAME KV head, so K and V are read once per group of heads.
+//     Thread tid owns elements d0 = 2*tid, d1 = 2*tid + 1 of the 128-wide head (one 32-bit K load and one V load).
+//     n_splits == 1: writes act[out_off + ...] = acc / l * sigmoid(act[agate_off + ...]) directly (no combine pass).
+//     n_splits  > 1: writes (m, l, acc[128]) per (t, h, split) at act[part_off + ((t * n_head + h) * n_splits + split) * 130].
+//   op == 1: combine + fused sigmoid gate. Dispatch (n_head, M, 1).
+//
+// On Wave64 the whole WG is one subgroup (no barrier in the KV loop); on Wave32 it is two (one barrier per KV row).
+#include "common.glsl"
+
+layout(binding = 2, std430) buffer KVU32 { uint kv_u32[]; };
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint  q_off;      // f32 offset of Q in act[] [M, q_stride]
+    uint  q_stride;   // f32 stride of Q per token
+    uint  k_off;      // f16 offset of K cache in kv[] (even)
+    uint  v_off;      // f16 offset of V cache in kv[] (even)
+    uint  out_off;    // f32 offset of output in act[] [M, n_head * hd]
+    uint  agate_off;  // f32 offset of attention gate in act[] [M, n_head * hd]
+    uint  n_head;
+    uint  n_kv;
+    uint  kv_cap;
+    uint  swa_win;    // 0 = full causal, bit 31 = bidirectional (as in generic_attn)
+    float scale;      // 1 / sqrt(hd)
+    uint  n_splits;
+    uint  part_off;   // f32 offset of split partials in act[]
+    uint  op;
+};
+
+const uint HD = 128u;
+const uint Q_PER_WG = 4u;
+const uint PART_STRIDE = 130u;
+
+shared float s_red[2 * 8 * 4]; // [parity][subgroup][head]
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint d0 = tid * 2u;
+    const uint HQ = n_head * HD;
+
+    if (op == 1u) {
+        const uint h = gl_WorkGroupID.x;
+        const uint t = gl_WorkGroupID.y;
+        const uint pbase = part_off + (t * n_head + h) * n_splits * PART_STRIDE;
+        float m_max = -1e30;
+        for (uint s = 0u; s < n_splits; s++) m_max = max(m_max, act[pbase + s * PART_STRIDE]);
+        float l_tot = 0.0;
+        vec2 acc = vec2(0.0);
+        for (uint s = 0u; s < n_splits; s++) {
+            const uint b = pbase + s * PART_STRIDE;
+            const float w = exp(act[b] - m_max);
+            l_tot += act[b + 1u] * w;
+            acc += w * vec2(act[b + 2u + d0], act[b + 3u + d0]);
+        }
+        const float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+        const uint o = t * HQ + h * HD + d0;
+        act[out_off + o]      = acc.x * inv_l * sigmoid_f(act[agate_off + o]);
+        act[out_off + o + 1u] = acc.y * inv_l * sigmoid_f(act[agate_off + o + 1u]);
+        return;
+    }
+
+    const uint hpk = n_head / n_kv;                       // Q heads per KV head
+    const uint qpw = min(Q_PER_WG, hpk);
+    const uint groups_per_kv = (hpk + qpw - 1u) / qpw;
+    const uint kvh = gl_WorkGroupID.x / groups_per_kv;
+    const uint hg0 = (gl_WorkGroupID.x % groups_per_kv) * qpw; // first head (within the KV group) of this WG
+    const uint split = gl_WorkGroupID.y;
+    const uint t = gl_WorkGroupID.z;
+    const uint n_sg = 64u / gl_SubgroupSize;
+
+    vec2 q[4];
+    bool hv[4];
+    for (uint j = 0u; j < 4u; j++) {
+        hv[j] = (j < qpw) && (hg0 + j < hpk);
+        q[j] = vec2(0.0);
+        if (hv[j]) {
+            const uint h = kvh * hpk + hg0 + j;
+            const uint qb = q_off + t * q_stride + h * HD + d0;
+            q[j] = vec2(act[qb], act[qb + 1u]);
+        }
+    }
+
+    const uint cur_pos = p_pos + t;
+    const bool bidir = (swa_win & 0x80000000u) != 0u;
+    const uint swa = swa_win & 0x7FFFFFFFu;
+    const uint end_pos = bidir ? (p_pos + gl_NumWorkGroups.z - 1u) : cur_pos;
+    const uint start = (swa != 0u && end_pos >= swa) ? (end_pos - swa + 1u) : 0u;
+    const uint count = end_pos - start + 1u;
+    const uint per = (count + n_splits - 1u) / n_splits;
+    const uint s_beg = min(start + split * per, end_pos + 1u);
+    const uint s_end = min(s_beg + per, end_pos + 1u); // exclusive
+
+    const uint row_stride = n_kv * HD;
+    float m[4] = float[4](-1e30, -1e30, -1e30, -1e30);
+    float l[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    vec2 acc[4] = vec2[4](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
+
+    uint par = 0u;
+    for (uint s = s_beg; s < s_end; s++) {
+        const uint slot = s % kv_cap;
+        const uint kidx = ((k_off + slot * row_stride + kvh * HD) >> 1u) + tid;
+        const uint vidx = ((v_off + slot * row_stride + kvh * HD) >> 1u) + tid;
+        const vec2 kf = unpackHalf2x16(kv_u32[kidx]);
+        const vec2 vf = unpackHalf2x16(kv_u32[vidx]);
+
+        vec4 dots = vec4(dot(q[0], kf), dot(q[1], kf), dot(q[2], kf), dot(q[3], kf));
+        dots = subgroupAdd(dots);
+        if (n_sg > 1u) {
+            if (subgroupElect()) {
+                const uint sb = (par * 8u + gl_SubgroupID) * 4u;
+                s_red[sb] = dots.x; s_red[sb + 1u] = dots.y; s_red[sb + 2u] = dots.z; s_red[sb + 3u] = dots.w;
+            }
+            barrier();
+            dots = vec4(0.0);
+            for (uint g = 0u; g < n_sg; g++) {
+                const uint sb = (par * 8u + g) * 4u;
+                dots += vec4(s_red[sb], s_red[sb + 1u], s_red[sb + 2u], s_red[sb + 3u]);
+            }
+            par ^= 1u;
+        }
+
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            const float score = dots[j] * scale;
+            const float m_new = max(m[j], score);
+            const float alpha = exp(m[j] - m_new);
+            const float p = exp(score - m_new);
+            l[j] = l[j] * alpha + p;
+            m[j] = m_new;
+            acc[j] = acc[j] * alpha + p * vf;
+        }
+    }
+
+    for (uint j = 0u; j < 4u; j++) {
+        if (!hv[j]) continue;
+        const uint h = kvh * hpk + hg0 + j;
+        if (n_splits == 1u) {
+            const float inv_l = (l[j] > 0.0) ? (1.0 / l[j]) : 0.0;
+            const uint o = t * HQ + h * HD + d0;
+            act[out_off + o]      = acc[j].x * inv_l * sigmoid_f(act[agate_off + o]);
+            act[out_off + o + 1u] = acc[j].y * inv_l * sigmoid_f(act[agate_off + o + 1u]);
+        } else {
+            const uint b = part_off + ((t * n_head + h) * n_splits + split) * PART_STRIDE;
+            if (tid == 0u) { act[b] = m[j]; act[b + 1u] = l[j]; }
+            act[b + 2u + d0] = acc[j].x;
+            act[b + 3u + d0] = acc[j].y;
+        }
+    }
+}

@@ -1,0 +1,310 @@
+#version 460
+// nemochonk small ops (local_size_x = 256 for every op; `op` selects the kernel).
+//
+// Wide residual stream layout: streams[t][s][e], s in 0..2 (stream-major per token).
+//   0  HC_READ    c[t][e] = RMSNorm_e( sum_s w[s] * streams[t][s][e] ) * norm[e]              grid (M)
+//   1  HC_WRITE   streams[t][i][e] = sum_k mix[i*3+k] * streams[t][k][e] + wr[i] * upd[t][e]  grid (ceil(M*D/256))
+//   2  ACT        c[i] = relu_clamp(a[i])^2   for i < D                                       grid (ceil(D/256))
+//   3  LN         c = LayerNorm(a) * w + b, rows of D                                         grid (M)
+//   4  MV_F32     c[t][n] = sum_k W[n*D + k] * a[t][k]  (W f32 in weights[]; K=D)            grid (N, M)
+//   5  ROUTER     sigmoid + bias top-N + normalized weights                                   grid (M)
+//   6  COMBINE    c[t][:] = RMSNorm( sum_j wts[t][j] * dn[t][j][:] ) * w                      grid (M)
+//   7  CONV       GDP depthwise causal conv (k=4) + SiLU over the q|k|v channels              grid (ceil(C/256), M)
+//   8  CONV_STATE GDP conv history update (last 3 inputs)                                     grid (ceil(C/256))
+//   9  GDP_PREP   L2-normalize q and the 3 k, compute beta and decay g                        grid (heads, M)
+//  10  GDP_REC    gated delta-product recurrence (3 householder updates / token)              grid (heads)
+//  11  GDP_OUT    out * silu(gate), per-head RMSNorm * ssm_norm                               grid (heads, M)
+//  12  ADD        c[i] = a[i] + b[i]  for i < D                                               grid (ceil(D/256))
+//  13  RMSNORM    c[t*u0 + i] = RMSNorm(a[t*u1 + ..]) * w  (rows of D, f0 = eps)             grid (M)
+// Ops 8 / 10 optionally snapshot the GDP state after every prefix of the batch (u2 != 0: snapshot k lives at state + u0 + (k-1)*u1)
+// so that a speculative verify batch can roll back to any accepted prefix exactly.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint a, b, c, d, e;      // f32 offsets in act[] (uint words for ids)
+    uint w0, w1, w2;         // f32 offsets in w_f32[]
+    uint D, M, N;
+    float f0, f1;
+    uint u0, u1, u2, u3;
+};
+
+shared float s_red[32];
+shared float s_val[1024];    // router: selection score per expert
+shared float s_prob[1024];   // router: gating probability per expert
+shared float s_bv[256];      // router: block argmax value
+shared uint  s_bi[256];      // router: block argmax index
+shared float s_vec[128];     // gdp: key / query broadcast
+shared float s_q[128];
+shared uint  s_sel[16];      // router: chosen experts
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    uint nsg = (256u + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < nsg; i++) t += s_red[i];
+    barrier();
+    return t;
+}
+
+float relu_clamp_sq(float x, float l) {
+    if (l > 0.0) x = l * tanh(x / l);
+    x = max(x, 0.0);
+    return x * x;
+}
+
+// GDP geometry (fixed by the converter / loader checks): state 128, value head 64, 3 householder updates.
+const uint DS = 128u;
+const uint DV = 64u;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (op == 0u) { // HC_READ
+        uint t = gl_WorkGroupID.x;
+        float r0 = w_f32[w0], r1 = w_f32[w0 + 1u], r2 = w_f32[w0 + 2u];
+        uint sb = a + t * 3u * D;
+        float ss = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            float v = r0 * act[sb + i] + r1 * act[sb + D + i] + r2 * act[sb + 2u * D + i];
+            ss += v * v;
+        }
+        ss = wg_sum(ss);
+        float inv = inversesqrt(ss / float(D) + f0);
+        for (uint i = tid; i < D; i += 256u) {
+            float v = r0 * act[sb + i] + r1 * act[sb + D + i] + r2 * act[sb + 2u * D + i];
+            act[c + t * D + i] = v * inv * w_f32[w1 + i];
+        }
+    } else if (op == 1u) { // HC_WRITE
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= M * D) return;
+        uint t = i / D, e2 = i % D;
+        uint sb = a + t * 3u * D + e2;
+        float s0 = act[sb], s1 = act[sb + D], s2 = act[sb + 2u * D];
+        float u = act[b + t * D + e2];
+        act[sb]          = w_f32[w0 + 0u] * s0 + w_f32[w0 + 1u] * s1 + w_f32[w0 + 2u] * s2 + w_f32[w1 + 0u] * u;
+        act[sb + D]      = w_f32[w0 + 3u] * s0 + w_f32[w0 + 4u] * s1 + w_f32[w0 + 5u] * s2 + w_f32[w1 + 1u] * u;
+        act[sb + 2u * D] = w_f32[w0 + 6u] * s0 + w_f32[w0 + 7u] * s1 + w_f32[w0 + 8u] * s2 + w_f32[w1 + 2u] * u;
+    } else if (op == 2u) { // ACT
+        uint i = gl_GlobalInvocationID.x;
+        if (i < D) act[c + i] = relu_clamp_sq(act[a + i], f0);
+    } else if (op == 3u) { // LN
+        uint t = gl_WorkGroupID.x;
+        uint rb = a + t * D;
+        float s = 0.0;
+        for (uint i = tid; i < D; i += 256u) s += act[rb + i];
+        float mean = wg_sum(s) / float(D);
+        float v2 = 0.0;
+        for (uint i = tid; i < D; i += 256u) { float x = act[rb + i] - mean; v2 += x * x; }
+        float inv = inversesqrt(wg_sum(v2) / float(D) + f0);
+        for (uint i = tid; i < D; i += 256u) act[c + t * D + i] = (act[rb + i] - mean) * inv * w_f32[w0 + i] + w_f32[w1 + i];
+    } else if (op == 4u && u0 != 0u) { // MV_F32, all M <= 4 tokens in one workgroup (grid (N, 1)): each weight row is read once.
+        // Per-token accumulation order is identical to the one-token-per-workgroup variant below.
+        uint n = gl_WorkGroupID.x;
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (uint k = tid; k < D; k += 256u) {
+            float w = w_f32[w0 + n * D + k];
+            s0 += w * act[a + k];
+            if (M > 1u) s1 += w * act[a + D + k];
+            if (M > 2u) s2 += w * act[a + 2u * D + k];
+            if (M > 3u) s3 += w * act[a + 3u * D + k];
+        }
+        s0 = wg_sum(s0);
+        if (tid == 0u) act[c + n] = s0;
+        if (M > 1u) { s1 = wg_sum(s1); if (tid == 0u) act[c + N + n] = s1; }
+        if (M > 2u) { s2 = wg_sum(s2); if (tid == 0u) act[c + 2u * N + n] = s2; }
+        if (M > 3u) { s3 = wg_sum(s3); if (tid == 0u) act[c + 3u * N + n] = s3; }
+    } else if (op == 4u) { // MV_F32
+        uint n = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+        float s = 0.0;
+        for (uint k = tid; k < D; k += 256u) s += w_f32[w0 + n * D + k] * act[a + t * D + k];
+        s = wg_sum(s);
+        if (tid == 0u) act[c + t * N + n] = s;
+    } else if (op == 5u) { // ROUTER: D = n_expert (<= 1024), N = top_k (<= 16), f0 = weight scale, u0 = bias on logits, u1 = normalize
+        uint t = gl_WorkGroupID.x;
+        for (uint i = tid; i < D; i += 256u) {
+            float lg = act[a + t * D + i];
+            float p = 1.0 / (1.0 + exp(-lg));
+            s_prob[i] = p;
+            float bias = w_f32[w0 + i];
+            s_val[i] = (u0 != 0u) ? (lg + bias) : (p + bias);
+        }
+        barrier();
+        for (uint r = 0u; r < N; r++) {
+            float bv = -3.0e38;
+            uint bi = 0u;
+            for (uint i = tid; i < D; i += 256u) {
+                float v = s_val[i];
+                if (v > bv) { bv = v; bi = i; }
+            }
+            s_bv[tid] = bv;
+            s_bi[tid] = bi;
+            barrier();
+            for (uint st = 128u; st > 0u; st >>= 1u) {
+                if (tid < st) {
+                    float ov = s_bv[tid + st];
+                    uint oi = s_bi[tid + st];
+                    if (ov > s_bv[tid] || (ov == s_bv[tid] && oi < s_bi[tid])) { s_bv[tid] = ov; s_bi[tid] = oi; }
+                }
+                barrier();
+            }
+            if (tid == 0u) {
+                uint sel = s_bi[0];
+                s_sel[r] = sel;
+                s_val[sel] = -3.4e38;
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            float sum = 0.0;
+            for (uint r = 0u; r < N; r++) sum += s_prob[s_sel[r]];
+            float den = (u1 != 0u) ? max(sum, 6.103515625e-5) : 1.0;
+            for (uint r = 0u; r < N; r++) {
+                act_u[c + t * N + r] = s_sel[r];
+                act[d + t * N + r] = s_prob[s_sel[r]] / den * f0;
+            }
+        }
+    } else if (op == 6u) { // COMBINE: a = dn[M][N][D], b = wts[M][N], c = out[M][D], w0 = norm weight, f0 = eps
+        uint t = gl_WorkGroupID.x;
+        float ss = 0.0;
+        for (uint i = tid; i < D; i += 256u) {
+            float v = 0.0;
+            for (uint j = 0u; j < N; j++) v += act[b + t * N + j] * act[a + (t * N + j) * D + i];
+            ss += v * v;
+        }
+        ss = wg_sum(ss);
+        float inv = inversesqrt(ss / float(D) + f0);
+        for (uint i = tid; i < D; i += 256u) {
+            float v = 0.0;
+            for (uint j = 0u; j < N; j++) v += act[b + t * N + j] * act[a + (t * N + j) * D + i];
+            act[c + t * D + i] = v * inv * w_f32[w0 + i];
+        }
+    } else if (op == 7u) { // CONV: a = q[M][3072], b = k[M][9216], c = v[M][4608], d = out[M][C]; w0 = conv w [C][4]; e = state[C][3]; D = C
+        uint ch = gl_GlobalInvocationID.x;
+        uint t = gl_WorkGroupID.y;
+        if (ch >= D) return;
+        uint hdq = N * DS;                 // N = heads: q width
+        uint hdk = N * DS * 3u;            // k width
+        float acc = 0.0;
+        for (uint j = 0u; j < 4u; j++) {
+            int idx = int(t) + int(j) - 3;
+            float x;
+            if (idx >= 0) {
+                if (ch < hdq)            x = act[a + uint(idx) * hdq + ch];
+                else if (ch < hdq + hdk) x = act[b + uint(idx) * hdk + (ch - hdq)];
+                else                     x = act[c + uint(idx) * (N * DV * 3u) + (ch - hdq - hdk)];
+            } else {
+                x = act[e + ch * 3u + uint(idx + 3)];
+            }
+            acc += w_f32[w0 + ch * 4u + j] * x;
+        }
+        act[d + t * D + ch] = acc / (1.0 + exp(-acc));
+    } else if (op == 8u) { // CONV_STATE: same operands as CONV (M tokens); u2 != 0: also the state after every prefix k < M
+        uint ch = gl_GlobalInvocationID.x;
+        if (ch >= D) return;
+        uint hdq = N * DS, hdk = N * DS * 3u;
+        float old[3];
+        for (uint i = 0u; i < 3u; i++) old[i] = act[e + ch * 3u + i];
+        // prefixes 1 .. M-1 go to the snapshots, M is the live state
+        for (uint k = (u2 != 0u) ? 1u : M; k <= M; k++) {
+            for (uint i = 0u; i < 3u; i++) {
+                int idx = int(k) - 3 + int(i);
+                float x;
+                if (idx >= 0) {
+                    if (ch < hdq)            x = act[a + uint(idx) * hdq + ch];
+                    else if (ch < hdq + hdk) x = act[b + uint(idx) * hdk + (ch - hdq)];
+                    else                     x = act[c + uint(idx) * (N * DV * 3u) + (ch - hdq - hdk)];
+                } else {
+                    x = old[idx + 3];
+                }
+                if (k == M) act[e + ch * 3u + i] = x;
+                else        act[e + u0 + (k - 1u) * u1 + ch * 3u + i] = x;
+            }
+        }
+    } else if (op == 9u) { // GDP_PREP: a = mixed[M][C] (in place), b = alpha[M][H], c = beta_raw[M][3H], d = g_out[M][H], e = beta_out[M][3H]
+        uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+        uint H = N;
+        uint C = H * 704u;
+        for (uint vi = 0u; vi < 4u; vi++) {
+            uint off = (vi == 0u) ? h * DS : H * DS + (vi - 1u) * H * DS + h * DS;
+            float x = (tid < DS) ? act[a + t * C + off + tid] : 0.0;
+            float ss = wg_sum(x * x);
+            if (tid < DS) act[a + t * C + off + tid] = x / sqrt(ss + 1e-6);
+        }
+        if (tid < 3u) {
+            float br = act[c + t * 3u * H + tid * H + h];
+            act[e + t * 3u * H + tid * H + h] = 1.0 / (1.0 + exp(-br));
+        } else if (tid == 3u) {
+            float x = act[b + t * H + h] + w_f32[w0 + h];
+            float sp = (x > 20.0) ? x : log(1.0 + exp(x));
+            float g = sp * w_f32[w1 + h];
+            if (f0 < 0.0) g = clamp(g, f0, 0.0);
+            act[d + t * H + h] = g;
+        }
+    } else if (op == 10u) { // GDP_REC: a = mixed[M][C], b = beta[M][3H], c = g[M][H], d = out[M][H*64], e = state[H][64][128]
+        uint h = gl_WorkGroupID.x;
+        uint H = N;
+        uint C = H * 704u;
+        uint j = tid;                      // value row (threads 0..63 own a state row; 64..255 only help load)
+        float S[128];
+        if (tid < DV) {
+            [[unroll]] for (uint i = 0u; i < DS; i++) S[i] = act[e + (h * DV + j) * DS + i];
+        }
+        for (uint t = 0u; t < M; t++) {
+            for (uint u = 0u; u < 3u; u++) {
+                if (tid < DS) s_vec[tid] = act[a + t * C + H * DS + u * H * DS + h * DS + tid];
+                else if (u == 2u && tid < 2u * DS) s_q[tid - DS] = act[a + t * C + h * DS + (tid - DS)];
+                barrier();
+                if (tid < DV) {
+                    if (u == 0u) {
+                        float gd = exp(act[c + t * H + h]);
+                        [[unroll]] for (uint i = 0u; i < DS; i++) S[i] *= gd;
+                    }
+                    float dot = 0.0;
+                    [[unroll]] for (uint i = 0u; i < DS; i++) dot += S[i] * s_vec[i];
+                    float vj = act[a + t * C + H * DS * 4u + u * H * DV + h * DV + j];
+                    float dl = (vj - dot) * act[b + t * 3u * H + u * H + h];
+                    [[unroll]] for (uint i = 0u; i < DS; i++) S[i] += dl * s_vec[i];
+                    if (u == 2u) {
+                        float o = 0.0;
+                        [[unroll]] for (uint i = 0u; i < DS; i++) o += S[i] * s_q[i];
+                        act[d + t * H * DV + h * DV + j] = o * 0.08838834764831845; // 1/sqrt(128)
+                    }
+                }
+                barrier();
+            }
+            if (u2 != 0u && t + 1u < M && tid < DV) {
+                [[unroll]] for (uint i = 0u; i < DS; i++) act[e + u0 + t * u1 + (h * DV + j) * DS + i] = S[i];
+            }
+        }
+        if (tid < DV) {
+            [[unroll]] for (uint i = 0u; i < DS; i++) act[e + (h * DV + j) * DS + i] = S[i];
+        }
+    } else if (op == 11u) { // GDP_OUT: a = rec[M][H*64], b = gate[M][H*64], c = out[M][H*64], w0 = ssm_norm[H*64], f0 = eps
+        uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+        uint H = N;
+        uint o = t * H * DV + h * DV + tid;
+        float v = 0.0;
+        if (tid < DV) {
+            float g = act[b + o];
+            v = act[a + o] * (g / (1.0 + exp(-g)));
+        }
+        float ss = wg_sum(v * v);
+        if (tid < DV) act[c + o] = v * inversesqrt(ss / float(DV) + f0) * w_f32[w0 + h * DV + tid];
+    } else if (op == 12u) { // ADD
+        uint i = gl_GlobalInvocationID.x;
+        if (i < D) act[c + i] = act[a + i] + act[b + i];
+    } else if (op == 13u) { // RMSNORM: a = in rows (stride u1), c = out rows (stride u0), w0 = weight[D], f0 = eps; in place is fine
+        uint t = gl_WorkGroupID.x;
+        uint ib = a + t * u1;
+        float ss = 0.0;
+        for (uint i = tid; i < D; i += 256u) { float v = act[ib + i]; ss += v * v; }
+        ss = wg_sum(ss);
+        float inv = inversesqrt(ss / float(D) + f0);
+        for (uint i = tid; i < D; i += 256u) act[c + t * u0 + i] = act[ib + i] * inv * w_f32[w0 + i];
+    }
+}

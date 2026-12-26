@@ -4,7 +4,7 @@
 //   TYPE 1 F16, 30 BF16 (row-major), 8 Q8_0 (repacked: 32-byte qs blocks, f16 scales apart),
 //   12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS (field arrays, cpu/qx_kern.h);
 //   GSQ-RCO raw GGUF blocks (qwen4exp_gsq.glsl): 2 Q4_0, 10 Q2_K, 11 Q3_K, 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS, 20 IQ4_NL,
-//   21 IQ3_S, 22 IQ2_S. EPI 2: gate rows use TYPE, up rows TYPE1.
+//   21 IQ3_S, 22 IQ2_S, 42 Q2_0 (64-element blocks; K need only be a multiple of 64 for the raw types). EPI 2: gate rows use TYPE, up rows TYPE1.
 // MODE 0: dense, W at pc.addr.  MODE 1: expert groups; workgroup z = expert e, its rows are the gathered rows
 //   [off[e], off[e] + cnt[e]) (cnt at cnt_off, off at cnt_off + 256), W at the prefill table entry pq[tbl + e].
 // EPI 0: f32 out = scale * acc (silu on 16-column fragments below n_silu).  EPI 1: same, stored f16.
@@ -14,7 +14,12 @@
 #extension GL_KHR_memory_scope_semantics : require
 #include "common.glsl"
 #include "moe_common.glsl"
+#include "qwen4exp_common.glsl"
+#ifdef QX_GSQ
 #include "qwen4exp_gsq.glsl"
+#else
+bool gsq_is(uint ty) { return false; }
+#endif
 layout(local_size_x_id = 5) in;
 layout(constant_id = 0) const uint EPI = 0;
 layout(constant_id = 1) const uint ACC16 = 1;
@@ -64,15 +69,27 @@ uint ubyte(uvec4 q, uint j) { return (q[j >> 2] >> (8u * (j & 3u))) & 0xFFu; }
 Raw load_raw(uint ty, uint64_t base, uint fa, uint fb, uint fc, uint fd, uint row, uint ko) {
     Raw r;
     r.w0 = uvec4(0); r.w1 = uvec4(0); r.w2 = uvec4(0); r.d = 0.0;
+#ifdef QX_GSQ
     if (gsq_is(ty)) {
-        // GSQ-RCO raw GGUF types: decode the 16 values here (already f16 pairs in w0/w1, passed through by convert)
+        // GSQ-RCO raw GGUF types: decode the 16 values here (already f16 pairs in w0/w1, passed through by convert).
+        // Scalar assignments avoid dynamic array-index derefs on struct locals (which cause O(N^2) hangs in RADV NIR).
         GsqRef w = GsqRef(base + uint64_t(fa));
         const uint rb = row * gsq_rowbytes(ty, pc.K);
-        [[unroll]] for (uint i = 0; i < 4; i++) {
-            r.w0[i] = packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 2u * i), gsq_elem(w, ty, rb, ko + 2u * i + 1u)));
-            r.w1[i] = packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 8u + 2u * i), gsq_elem(w, ty, rb, ko + 9u + 2u * i)));
-        }
-    } else if (ty == 1 || ty == 30) {
+        r.w0 = uvec4(
+            packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 0u), gsq_elem(w, ty, rb, ko + 1u))),
+            packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 2u), gsq_elem(w, ty, rb, ko + 3u))),
+            packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 4u), gsq_elem(w, ty, rb, ko + 5u))),
+            packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 6u), gsq_elem(w, ty, rb, ko + 7u)))
+        );
+        r.w1 = uvec4(
+            packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 8u), gsq_elem(w, ty, rb, ko + 9u))),
+            packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 10u), gsq_elem(w, ty, rb, ko + 11u))),
+            packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 12u), gsq_elem(w, ty, rb, ko + 13u))),
+            packFloat2x16(f16vec2(gsq_elem(w, ty, rb, ko + 14u), gsq_elem(w, ty, rb, ko + 15u)))
+        );
+    } else
+#endif
+    if (ty == 1 || ty == 30) {
         const uint i = (row * pc.K + ko) / 8u;
         BU4 q = BU4(base + fa);
         r.w0 = q.v[i]; r.w1 = q.v[i + 1u];
@@ -160,7 +177,11 @@ void load_stage(inout Stage st, uint64_t base, uint m0, uint n0, uint k0) {
         const uint i = t + NT * e;
         st.a[e] = act_u4[(pc.a_off + (m0 + (i >> 2)) * pc.lda + k0) / 8 + (i & 3u)];
     }
+#ifdef QX_GSQ
+    [[dont_unroll]] for (uint e = 0; e < B_PER_T; e++) {
+#else
     [[unroll]] for (uint e = 0; e < B_PER_T; e++) {
+#endif
         const uint u = t + NT * e, r = u >> 1, h = u & 1u;
         if (EPI == 2) {
             const uint g = r >> 5, up = (r >> 4) & 1u, c = r & 15u;
@@ -179,7 +200,11 @@ void store_stage(in Stage st, uint buf, uint k0) {
         const uint i = t + NT * e;
         As[buf][(i >> 2) * LDS4 + (i & 3u)] = st.a[e];
     }
+#ifdef QX_GSQ
+    [[dont_unroll]] for (uint e = 0; e < B_PER_T; e++) {
+#else
     [[unroll]] for (uint e = 0; e < B_PER_T; e++) {
+#endif
         const uint u = t + NT * e, r = u >> 1, h = u & 1u;
         uvec4 o0, o1;
         // EPI 2: the rows of odd 16-row groups are the up matrix's (TYPE1 may differ from the gate's TYPE)
@@ -198,7 +223,7 @@ void main() {
         const uint e = gl_WorkGroupID.z;
         cnt = act_u[pc.cnt_off + e];
         if (m0 >= cnt) return;
-        seg = act_u[pc.cnt_off + 256u + e];
+        seg = act_u[pc.cnt_off + QNE + e];
         base = pq[pc.tbl + e];
     }
     if (TYPE == 23 || (EPI == 2 && TYPE1 == 23)) {

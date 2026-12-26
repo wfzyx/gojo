@@ -110,6 +110,7 @@ GemmCtx :: struct {
 	p_iq2xs_cm:      Pipeline,
 	p_iq2s_cm:       Pipeline,
 	p_iq3xxs_cm:     Pipeline,
+	p_bf16_cm:       Pipeline,
 	has_quant_cm:    bool,
 	p_mv:            Pipeline,
 	has_mv:          bool,
@@ -204,6 +205,7 @@ gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, 
 			g.p_iq2xs_cm = mk(ctx, "iq2xs_cm_f16", .IQ2_XS)
 			g.p_iq2s_cm = mk(ctx, "iq2s_cm_f16", .IQ2_S)
 			g.p_iq3xxs_cm = mk(ctx, "iq3xxs_cm_f16", .IQ3_XXS)
+			g.p_bf16_cm = mk(ctx, "bf16_cm_f16", .BF16)
 			g.has_quant_cm = true
 		}
 		g.p_mv = pipeline_create(ctx, "generic_mv", SPV_GEN_MV)
@@ -334,7 +336,7 @@ gemm_mat :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd
 		assert((x_stride == 0 || x_stride == W.K) && (y_stride == 0 || y_stride == W.N), "gemm_mat: Q4_K needs contiguous X/Y")
 		gemm_q4k(g, cb, W, x_off, xq_off, xd_off, xs_off, y_off, M)
 		return
-	case .Q5_K, .Q6_K, .IQ4_XS, .Q8_0, .IQ4_NL, .Q3_K, .IQ3_S, .Q2_K, .Q4_0, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS:
+	case .Q5_K, .Q6_K, .IQ4_XS, .Q8_0, .IQ4_NL, .Q3_K, .IQ3_S, .Q2_K, .Q4_0, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .BF16:
 		if g.has_quant_cm && M >= 1 && (W.K % 256) == 0 && W.bias_off == 0xFFFFFFFF {
 			p: Pipeline
 			#partial switch W.type {
@@ -351,6 +353,7 @@ gemm_mat :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd
 			case .IQ2_XS: p = g.p_iq2xs_cm
 			case .IQ2_S:  p = g.p_iq2s_cm
 			case .IQ3_XXS: p = g.p_iq3xxs_cm
+			case .BF16:   p = g.p_bf16_cm
 			}
 			addr := W.byte_off
 			pc := [12]u32{

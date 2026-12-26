@@ -16,6 +16,7 @@ usage:
   gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [--disable-freehands] [--gemm auto|portable|name] [-ngl N]
   gojo verify-arch -m model.gguf [--tokens 1,2,3 | -f prompt.ids] [-n 32] [--max-kld 0.005] [--min-speedup 1.0]
   gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [--pulsar] [--disable-pulsar] [-ngl N]
+  gojo specgen     -m target.gguf -md draft.gguf [--prompt TEXT | --prompt-file F [--chat] | --tokens 1,2,3] [-n 256]
   gojo bench       -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
   gojo mem         -m model.gguf [-c ctx]
   gojo fw-test      (verify freeweights orthogonal subspace projection kernel on GPU)
@@ -78,6 +79,10 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "-ub": a.ubatch = core.atoi(v); a.ubatch_set = true; i += 1
 		case "--chunks": a.chunks = core.atoi(v); i += 1
 		case "--tokens": a.tokens = v; i += 1
+		case "--prompt": a.prompt = v; i += 1
+		case "--prompt-file": a.prompt_file = v; i += 1
+		case "--chat": a.chat = true
+		case "--no-tree": a.no_tree = true
 		case "--device": a.device = core.atoi(v); i += 1
 		case "--decode-prefill": a.decode_prefill = true
 		case "--chunk": a.chunk = core.atoi(v); i += 1
@@ -89,6 +94,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--disable-freehands", "--disable-freeweights": a.disable_freehands = true
 		case "-ngl", "--gpu-layers": a.gpu_layers = core.atoi(v); i += 1
 		case "-md", "--draft-model": a.draft_model = v; i += 1
+		case "--draft-vocab": a.draft_vocab = v; i += 1
 		case "--draft-p-min":
 			if f, fok := strconv.parse_f32(v); fok do a.draft_p_min = f
 			i += 1
@@ -104,7 +110,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "pcieprobe"
+	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
 	return
 }
 
@@ -251,6 +257,9 @@ main :: proc() {
 			case "qwen35":       models.cmd_qwen35_serve(&ctx, a)
 			case "lfm3":          models.cmd_lfm3_serve(&ctx, a)
 			case "dory2":         models.cmd_dory2_serve(&ctx, a)
+			case "inkling2_loop", "inkling2": models.cmd_inkling2_serve(&ctx, a)
+			case "nemochonk":    models.cmd_nemochonk_serve(&ctx, a)
+			case "hy_v4_flash":  models.cmd_hy_v4_flash_serve(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}
@@ -266,6 +275,8 @@ main :: proc() {
 			case "qwen35":       models.cmd_qwen35_kld(&ctx, a)
 			case "lfm3":          models.cmd_kld(&ctx, a)
 			case "dory2":         models.cmd_dory2_kld(&ctx, a)
+			case "nemochonk":    models.cmd_nemochonk_kld(&ctx, a)
+			case "hy_v4_flash":  models.cmd_hy_v4_flash_kld(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}
@@ -281,6 +292,9 @@ main :: proc() {
 			case "qwen35":       models.cmd_qwen35_gen(&ctx, a)
 			case "lfm3":          models.cmd_gen(&ctx, a)
 			case "dory2":         models.cmd_dory2_gen(&ctx, a)
+			case "inkling2_loop", "inkling2": models.cmd_inkling2_gen(&ctx, a)
+			case "nemochonk":    models.cmd_nemochonk_gen(&ctx, a)
+			case "hy_v4_flash":  models.cmd_hy_v4_flash_gen(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}
@@ -289,6 +303,7 @@ main :: proc() {
 	case "generic-test": core.cmd_generic_test(&ctx)
 	case "pulsar-test":  core.cmd_pulsar_test(&ctx)
 	case "pcieprobe":  core.cmd_pcieprobe(&ctx)
+	case "cmprobe":    models.cmd_cmprobe(&ctx)
 	case "mem":        models.cmd_mem(&ctx, a)
 	case "dbg":        models.cmd_dbg(&ctx, a)
 	case "logits":     models.cmd_logits(&ctx, a)

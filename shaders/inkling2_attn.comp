@@ -1,0 +1,219 @@
+#version 460
+// Inkling 2 split-K, GQA-grouped Flash Attention (hd == 128, n_head % n_kv == 0)
+// with on-the-fly 16-dim relative-position bias, per-query sink logit, zero sink, and fused sigmoid gate.
+//
+//   op == 0: partial attention. Dispatch (n_kv * groups_per_kv, n_splits, M).
+//     Each WG handles Q_PER_WG (<= 3, exact match for Inkling-2-Mini 24/8 GQA!) Q heads of the same KV head.
+//     n_splits == 1: writes act[out_off + ...] = (acc * ef / l_s) * sigmoid(act[agate_off + ...]) directly.
+//     n_splits  > 1: writes (m, l, acc[128]) at act[part_off + ((t * n_head + h) * n_splits + split) * 130].
+//   op == 1: combine + zero sink + fused sigmoid gate. Dispatch (n_head, M, 1).
+#include "common.glsl"
+
+layout(binding = 2, std430) buffer KVU32 { uint kv_u32[]; };
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint  q_off;         // f32 offset of Q in act[] [M, n_head * 128]
+    uint  r_off;         // f32 offset of Rcur in act[] [M, n_head * 16]
+    uint  sink_off;      // f32 offset of sinks in act[] [M, n_head]
+    uint  rel_bias_off;  // f32 offset of attn_rel_bias in w_f32[] [rel_extent, 16]
+    uint  k_off;         // f16 offset of K cache in kv[] (even)
+    uint  v_off;         // f16 offset of V cache in kv[] (even)
+    uint  out_off;       // f32 offset of output in act[] [M, n_head * 128]
+    uint  agate_off;     // f32 offset of attention gate in act[] [M, n_head * 128]
+    uint  n_head;
+    uint  n_kv;
+    uint  kv_cap;
+    uint  swa_win;       // 0 = full causal, > 0 = SWA window
+    uint  rel_extent;    // 1024
+    float scale;         // 1 / sqrt(128)
+    uint  n_splits;
+    uint  part_off;      // f32 offset of split partials in act[]
+    uint  op;
+};
+
+const uint HD = 128u;
+const uint Q_PER_WG = 3u;
+const uint PART_STRIDE = 130u;
+
+shared float s_red[2 * 8 * 3]; // [parity][subgroup][q]
+shared float s_r[3][16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint d0 = tid * 2u;
+    const uint HQ = n_head * HD;
+
+    if (op == 1u) {
+        const uint h = gl_WorkGroupID.x;
+        const uint t = gl_WorkGroupID.y;
+        const uint pbase = part_off + (t * n_head + h) * n_splits * PART_STRIDE;
+
+        float m = -1e30;
+        for (uint s = 0u; s < n_splits; s++) {
+            m = max(m, act[pbase + s * PART_STRIDE + 0u]);
+        }
+        float l = 0.0;
+        vec2 acc = vec2(0.0);
+        for (uint s = 0u; s < n_splits; s++) {
+            uint so = pbase + s * PART_STRIDE;
+            float ms = act[so + 0u];
+            float ls = act[so + 1u];
+            if (ls <= 0.0) continue;
+            float w = exp(ms - m);
+            l += ls * w;
+            acc.x += act[so + 2u + d0]      * w;
+            acc.y += act[so + 2u + d0 + 1u] * w;
+        }
+        // Zero sink: exp(0) = 1 added to softmax denominator
+        float m_s = max(m, 0.0);
+        float ef = (l > 0.0) ? exp(m - m_s) : 0.0;
+        float l_s = l * ef + exp(-m_s);
+        float inv_l = (l_s > 0.0) ? (ef / l_s) : 0.0;
+        uint ob = t * HQ + h * HD + d0;
+        float g0 = sigmoid_f(act[agate_off + ob]);
+        float g1 = sigmoid_f(act[agate_off + ob + 1u]);
+        act[out_off + ob]      = acc.x * inv_l * g0;
+        act[out_off + ob + 1u] = acc.y * inv_l * g1;
+        return;
+    }
+
+    // op == 0: split-K partial attention
+    const uint gqa = n_head / n_kv;
+    const uint groups_per_kv = (gqa + Q_PER_WG - 1u) / Q_PER_WG;
+    const uint wg_x = gl_WorkGroupID.x;
+    const uint kvh  = wg_x / groups_per_kv;
+    const uint grp  = wg_x - kvh * groups_per_kv;
+    const uint h0   = kvh * gqa + grp * Q_PER_WG;
+    const uint nh   = min(Q_PER_WG, (kvh + 1u) * gqa - h0);
+    const uint split = gl_WorkGroupID.y;
+    const uint t     = gl_WorkGroupID.z;
+
+    const uint pos_t = p_pos + t;
+    const uint k_end = pos_t + 1u;
+    uint k_start = 0u;
+    if (swa_win > 0u && k_end > swa_win) k_start = k_end - swa_win;
+    const uint total_k = (k_end > k_start) ? (k_end - k_start) : 0u;
+    const uint chunk   = (total_k + n_splits - 1u) / n_splits;
+    const uint ks      = k_start + split * chunk;
+    const uint ke      = min(k_end, ks + chunk);
+
+    const uint n_sg = 64u / gl_SubgroupSize;
+    const uint sg   = gl_SubgroupID;
+
+    vec2 qv[Q_PER_WG];
+    float m[Q_PER_WG];
+    float l[Q_PER_WG];
+    vec2 acc[Q_PER_WG];
+    float sink_v[Q_PER_WG];
+
+    [[unroll]] for (uint q = 0u; q < Q_PER_WG; q++) {
+        m[q] = -1e30;
+        l[q] = 0.0;
+        acc[q] = vec2(0.0);
+        if (q < nh) {
+            uint h = h0 + q;
+            uint qb = q_off + t * HQ + h * HD + d0;
+            qv[q] = vec2(act[qb], act[qb + 1u]) * scale;
+            sink_v[q] = act[sink_off + t * n_head + h];
+            if (tid < 16u) s_r[q][tid] = act[r_off + (t * n_head + h) * 16u + tid];
+        } else {
+            qv[q] = vec2(0.0);
+            sink_v[q] = 0.0;
+        }
+    }
+    barrier();
+
+    const uint k_u32_base = k_off >> 1u;
+    const uint v_u32_base = v_off >> 1u;
+    const uint kv_u32_stride = n_kv * (HD >> 1u);
+    const uint kvh_u32_off   = kvh * (HD >> 1u) + tid;
+
+    uint parity = 0u;
+    for (uint k = ks; k < ke; k++) {
+        uint slot = k % kv_cap;
+        uint kv_idx = slot * kv_u32_stride + kvh_u32_off;
+        vec2 kv_k = unpackHalf2x16(kv_u32[k_u32_base + kv_idx]);
+        vec2 kv_v = unpackHalf2x16(kv_u32[v_u32_base + kv_idx]);
+
+        uint dist = pos_t - k;
+        vec4 b0 = vec4(0.0), b1 = vec4(0.0), b2 = vec4(0.0), b3 = vec4(0.0);
+        bool has_rel = (dist < rel_extent);
+        if (has_rel) {
+            uint rb = rel_bias_off + dist * 16u;
+            b0 = vec4(w_f32[rb + 0u],  w_f32[rb + 1u],  w_f32[rb + 2u],  w_f32[rb + 3u]);
+            b1 = vec4(w_f32[rb + 4u],  w_f32[rb + 5u],  w_f32[rb + 6u],  w_f32[rb + 7u]);
+            b2 = vec4(w_f32[rb + 8u],  w_f32[rb + 9u],  w_f32[rb + 10u], w_f32[rb + 11u]);
+            b3 = vec4(w_f32[rb + 12u], w_f32[rb + 13u], w_f32[rb + 14u], w_f32[rb + 15u]);
+        }
+
+        float dots[Q_PER_WG];
+        [[unroll]] for (uint q = 0u; q < Q_PER_WG; q++) {
+            dots[q] = subgroupAdd(dot(qv[q], kv_k));
+        }
+
+        if (n_sg > 1u) {
+            uint pbase = parity * 24u;
+            if (gl_SubgroupInvocationID == 0u) {
+                [[unroll]] for (uint q = 0u; q < Q_PER_WG; q++) {
+                    s_red[pbase + sg * Q_PER_WG + q] = dots[q];
+                }
+            }
+            barrier();
+            [[unroll]] for (uint q = 0u; q < Q_PER_WG; q++) {
+                float s = 0.0;
+                for (uint i = 0u; i < n_sg; i++) s += s_red[pbase + i * Q_PER_WG + q];
+                dots[q] = s;
+            }
+            parity ^= 1u;
+        }
+
+        [[unroll]] for (uint q = 0u; q < Q_PER_WG; q++) {
+            if (q < nh) {
+                float bias = -sink_v[q];
+                if (has_rel) {
+                    bias += s_r[q][0]  * b0.x + s_r[q][1]  * b0.y + s_r[q][2]  * b0.z + s_r[q][3]  * b0.w
+                          + s_r[q][4]  * b1.x + s_r[q][5]  * b1.y + s_r[q][6]  * b1.z + s_r[q][7]  * b1.w
+                          + s_r[q][8]  * b2.x + s_r[q][9]  * b2.y + s_r[q][10] * b2.z + s_r[q][11] * b2.w
+                          + s_r[q][12] * b3.x + s_r[q][13] * b3.y + s_r[q][14] * b3.z + s_r[q][15] * b3.w;
+                }
+                float sc = dots[q] + bias;
+                float m_new = max(m[q], sc);
+                float alpha = exp(m[q] - m_new);
+                float w = exp(sc - m_new);
+                l[q] = l[q] * alpha + w;
+                acc[q] = acc[q] * alpha + kv_v * w;
+                m[q] = m_new;
+            }
+        }
+    }
+
+    if (n_splits == 1u) {
+        [[unroll]] for (uint q = 0u; q < Q_PER_WG; q++) {
+            if (q < nh) {
+                float m_s = max(m[q], 0.0);
+                float ef = (l[q] > 0.0) ? exp(m[q] - m_s) : 0.0;
+                float l_s = l[q] * ef + exp(-m_s);
+                float inv_l = (l_s > 0.0) ? (ef / l_s) : 0.0;
+                uint ob = t * HQ + (h0 + q) * HD + d0;
+                float g0 = sigmoid_f(act[agate_off + ob]);
+                float g1 = sigmoid_f(act[agate_off + ob + 1u]);
+                act[out_off + ob]      = acc[q].x * inv_l * g0;
+                act[out_off + ob + 1u] = acc[q].y * inv_l * g1;
+            }
+        }
+    } else {
+        [[unroll]] for (uint q = 0u; q < Q_PER_WG; q++) {
+            if (q < nh) {
+                uint so = part_off + ((t * n_head + h0 + q) * n_splits + split) * PART_STRIDE;
+                if (tid == 0u) {
+                    act[so + 0u] = m[q];
+                    act[so + 1u] = l[q];
+                }
+                act[so + 2u + d0]      = acc[q].x;
+                act[so + 2u + d0 + 1u] = acc[q].y;
+            }
+        }
+    }
+}

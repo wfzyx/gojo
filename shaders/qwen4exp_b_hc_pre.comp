@@ -1,6 +1,6 @@
 #version 450
 // Qwen4 prefill: hyper-connection pre-mix step 1, xn[tok][s] = rmsnorm(R[tok][s]) * w[s] (f32 and f16 copies).
-// Grid (4 streams, n tokens).
+// Grid (QHC streams, n tokens).
 #include "common.glsl"
 #include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
@@ -8,20 +8,20 @@ layout(push_constant) uniform PC { uint r_off, w_off, xn_off, xnh_off; float eps
 shared float red[32];
 void main() {
     const uint s = gl_WorkGroupID.x, tok = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
-    const uint rb = pc.r_off + tok * 8192u + s * QE;
-    float v[8];
+    const uint rb = pc.r_off + tok * QHCE + s * QE;
+    float v[QE / 256u];
     float ss = 0.0;
-    [[unroll]] for (uint i = 0; i < 8; i++) { v[i] = act[rb + t + 256u * i]; ss += v[i] * v[i]; }
+    [[unroll]] for (uint i = 0; i < QE / 256u; i++) { v[i] = act[rb + t + 256u * i]; ss += v[i] * v[i]; }
     ss = subgroupAdd(ss);
     if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
     barrier();
     float tot = 0.0;
     for (uint i = 0; i < gl_NumSubgroups; i++) tot += red[i];
     const float sc = inversesqrt(tot / float(QE) + pc.eps);
-    [[unroll]] for (uint i = 0; i < 8; i++) {
+    [[unroll]] for (uint i = 0; i < QE / 256u; i++) {
         const uint e = s * QE + t + 256u * i;
         const float y = v[i] * sc * w_f32[pc.w_off + e];
-        act[pc.xn_off + tok * 8192u + e] = y;
-        act_h[pc.xnh_off + tok * 8192u + e] = float16_t(y);
+        act[pc.xn_off + tok * QHCE + e] = y;
+        act_h[pc.xnh_off + tok * QHCE + e] = float16_t(y);
     }
 }

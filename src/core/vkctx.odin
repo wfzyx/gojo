@@ -66,6 +66,7 @@ VkCtx :: struct {
 	pipe_layout:    vk.PipelineLayout,
 	desc_pool:      vk.DescriptorPool,
 	desc_set:       vk.DescriptorSet,
+	desc_set2:      vk.DescriptorSet, // second binding set (drafter buffers) for fused draft + verify submits
 	fence:          vk.Fence,
 	query_pool:     vk.QueryPool,
 	timestamp_ns:   f64,
@@ -216,7 +217,11 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 	if ctx.coopmat_f32acc do ctx.caps += {.CoopMat_F16}
 	if ctx.coopmat_i8 do ctx.caps += {.CoopMat_I8}
 	if ctx.is_rdna3 do ctx.caps += {.AMD_RDNA3}
+	// RDNA3 (wave32 WMMA, 16x16x16 only): the tensor-core verify kernels use the *w variants (mmv_tcw / lmh_tcw)
+	WMMA16 = ctx.is_rdna3 && ctx.coopmat && os.get_env("GOJO_NOWMMA", context.temp_allocator) == ""
 	if ctx.props.vendorID == 0x1002 && strings.contains(ctx.device_name, "NAVI4") do ctx.caps += {.AMD_RDNA4}
+	WMMA16 = (ctx.is_rdna3 || (.AMD_RDNA4 in ctx.caps)) && ctx.coopmat_f32acc
+	BARRIER_CC = WMMA16 && os.get_env("GOJO_BARRIER_CC", context.temp_allocator) != "0" // default on with WMMA16; GOJO_BARRIER_CC=0 opts out
 	if ctx.coopmat2 do ctx.caps += {.NV_CoopMat2}
 	if env := os.get_env("GOJO_GEMM", context.temp_allocator); env != "" {
 		ctx.gemm_mode = strings.clone(env)
@@ -288,10 +293,10 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 		pPushConstantRanges    = &pcr,
 	}
 	check(vk.CreatePipelineLayout(ctx.device, &pli, nil, &ctx.pipe_layout))
-	ps := vk.DescriptorPoolSize{type = .STORAGE_BUFFER, descriptorCount = NUM_BINDINGS}
+	ps := vk.DescriptorPoolSize{type = .STORAGE_BUFFER, descriptorCount = NUM_BINDINGS * 2}
 	dpi := vk.DescriptorPoolCreateInfo {
 		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
-		maxSets       = 1,
+		maxSets       = 2,
 		poolSizeCount = 1,
 		pPoolSizes    = &ps,
 	}
@@ -303,6 +308,7 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 		pSetLayouts        = &ctx.desc_layout,
 	}
 	check(vk.AllocateDescriptorSets(ctx.device, &dsai, &ctx.desc_set))
+	check(vk.AllocateDescriptorSets(ctx.device, &dsai, &ctx.desc_set2))
 
 	qpi := vk.QueryPoolCreateInfo{sType = .QUERY_POOL_CREATE_INFO, queryType = .TIMESTAMP, queryCount = 1024}
 	check(vk.CreateQueryPool(ctx.device, &qpi, nil, &ctx.query_pool))
@@ -406,6 +412,10 @@ buffer_destroy :: proc(ctx: ^VkCtx, b: ^Buffer) {
 }
 
 vk_bind_buffers :: proc(ctx: ^VkCtx, bufs: [NUM_BINDINGS]^Buffer) {
+	vk_bind_buffers_set(ctx, ctx.desc_set, bufs)
+}
+
+vk_bind_buffers_set :: proc(ctx: ^VkCtx, set: vk.DescriptorSet, bufs: [NUM_BINDINGS]^Buffer) {
 	infos: [NUM_BINDINGS]vk.DescriptorBufferInfo
 	writes: [NUM_BINDINGS]vk.WriteDescriptorSet
 	max_range := u64(ctx.props.limits.maxStorageBufferRange) & ~u64(255)
@@ -414,7 +424,7 @@ vk_bind_buffers :: proc(ctx: ^VkCtx, bufs: [NUM_BINDINGS]^Buffer) {
 		infos[i] = {buffer = bufs[i].buf, offset = 0, range = rng}
 		writes[i] = {
 			sType           = .WRITE_DESCRIPTOR_SET,
-			dstSet          = ctx.desc_set,
+			dstSet          = set,
 			dstBinding      = u32(i),
 			descriptorCount = 1,
 			descriptorType  = .STORAGE_BUFFER,
@@ -493,6 +503,9 @@ cmd_end :: proc(cb: vk.CommandBuffer) {
 	check(vk.EndCommandBuffer(cb))
 }
 
+
+BARRIER_CC := false // GOJO_BARRIER_CC=1: cmd_barrier_cs waits for compute only (no transfer in the destination stage)
+
 cmd_barrier :: proc(cb: vk.CommandBuffer) {
 	mb := vk.MemoryBarrier2 {
 		sType         = .MEMORY_BARRIER_2,
@@ -500,6 +513,28 @@ cmd_barrier :: proc(cb: vk.CommandBuffer) {
 		srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE},
 		dstStageMask  = {.COMPUTE_SHADER, .TRANSFER},
 		dstAccessMask = {.SHADER_READ, .SHADER_WRITE, .TRANSFER_READ},
+	}
+	di := vk.DependencyInfo {
+		sType              = .DEPENDENCY_INFO,
+		memoryBarrierCount = 1,
+		pMemoryBarriers    = &mb,
+	}
+	vk.CmdPipelineBarrier2(cb, &di)
+}
+
+// Barrier after compute dispatches only (no transfer writes since the last barrier): a compute-only source stage is
+// measurably cheaper on RADV than cmd_barrier's compute + transfer one. The destination keeps TRANSFER (copies may follow).
+cmd_barrier_cs :: proc(cb: vk.CommandBuffer) {
+	mb := vk.MemoryBarrier2 {
+		sType         = .MEMORY_BARRIER_2,
+		srcStageMask  = {.COMPUTE_SHADER},
+		srcAccessMask = {.SHADER_WRITE},
+		dstStageMask  = {.COMPUTE_SHADER, .TRANSFER},
+		dstAccessMask = {.SHADER_READ, .SHADER_WRITE, .TRANSFER_READ},
+	}
+	if BARRIER_CC {
+		mb.dstStageMask = {.COMPUTE_SHADER}
+		mb.dstAccessMask = {.SHADER_READ, .SHADER_WRITE}
 	}
 	di := vk.DependencyInfo {
 		sType              = .DEPENDENCY_INFO,
@@ -529,13 +564,19 @@ cmd_dispatch :: proc(cb: vk.CommandBuffer, ctx: ^VkCtx, p: Pipeline, gx, gy, gz:
 	vk.CmdDispatch(cb, gx, gy, gz)
 }
 
+WMMA16 := false // set by vk_init: RDNA3 cooperative-matrix layout (see shaders/mmv_tcw.comp)
 SPIN_WAIT := true
 submit_wait :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer) {
-	cbv := cb
+	cbs := [1]vk.CommandBuffer{cb}
+	submit_wait_n(ctx, cbs[:])
+}
+
+// One queue submit of several command buffers (executed in order; the caller puts the barriers between them).
+submit_wait_n :: proc(ctx: ^VkCtx, cbs: []vk.CommandBuffer) {
 	si := vk.SubmitInfo {
 		sType              = .SUBMIT_INFO,
-		commandBufferCount = 1,
-		pCommandBuffers    = &cbv,
+		commandBufferCount = u32(len(cbs)),
+		pCommandBuffers    = raw_data(cbs),
 	}
 	check(vk.QueueSubmit(ctx.queue, 1, &si, ctx.fence))
 	r := vk.Result.NOT_READY

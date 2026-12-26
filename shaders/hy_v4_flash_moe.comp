@@ -1,0 +1,231 @@
+#version 460
+// Hy4.1-flash routed latent experts on the GPU, straight from 64-bit buffer device addresses (VRAM cache slot or pinned
+// host RAM, the shader does not care which). One expert = one record [gate | up | down] (GGUF block bytes).
+//
+//   MODE 0  gate / up   h[p][r] = min(silu(gate_r . x), lim) * clamp(up_r . x, -lim, lim)        grid (F / 8, pairs)
+//   MODE 1  down        yp[p][r] = w[p] * (down_r . h[p])                                          grid (K / 8, pairs)
+//   MODE 2  combine     y[t][r] = sum_k yp[t * topk + k][r]  (+ the CPU part of the experts that are not GPU resident)
+//
+// A pair (token t, pick k) whose expert has address 0 in the per-layer expert table is skipped (the CPU computes it).
+// W_TYPE (spec constant 0) is the GGUF type of the matrices of the mode: IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ3_S 21, IQ2_S 22.
+// The IQ grids and sign table come from a small BDA buffer (NOT GLSL const arrays: those make ACO spill / compile for seconds).
+// One workgroup = 8 rows x 48 units; a unit is one 32-element quant group, so K and F must be 1536.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#include "common.glsl"
+
+layout(constant_id = 0) const uint W_TYPE = 16u;
+layout(constant_id = 1) const uint MODE = 0u;
+
+layout(local_size_x = 384) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer B16 { uint16_t h[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GridRef { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer TabRef { uint64_t a[]; };
+
+layout(push_constant) uniform PC {
+    uint etab_lo, etab_hi, grid_lo, grid_hi;
+    uint x_off, h_off, yp_off, y_off;
+    uint ids_off, wts_off, ycpu_off;
+    uint K, F, topk, T;
+    uint u_off, d_off; // byte offsets of up / down inside the expert record (gate is at 0)
+    float limit;
+    uint flags;        // combine: bit0 = add the CPU result (io yl)
+};
+
+// offsets (u32 words) inside the grid buffer, see hy_grid_fill in cpu/hy_v4_flash_cpu.c
+const uint G_IQ2XXS = 0u;
+const uint G_IQ2S   = 512u;
+const uint G_IQ3S   = 2560u;
+const uint G_IQ3XXS = 3072u;
+const uint G_KSIGNS = 3328u;
+const uint G_IQ2XS  = 3456u;
+
+const uint NU = 48u;     // 32-element units per row (1536 / 32)
+const uint ROWS = 8u;    // rows per workgroup
+
+shared float xs[1536 + 48];   // activation, padded one float per 32 (a unit reads 32 floats: avoids bank conflicts)
+shared float part[2 * 384];
+shared float red[16];
+
+uint ld16(uint64_t p, uint off) { return uint(B16(p).h[off >> 1]); }
+uint ld32(uint64_t p, uint off) { return ld16(p, off) | (ld16(p, off + 2u) << 16); }
+float ldh(uint64_t p, uint off) { return unpackHalf2x16(ld16(p, off)).x; }
+uint ldb(uint64_t p, uint off) { return (ld16(p, off & ~1u) >> ((off & 1u) * 8u)) & 255u; }
+
+float sgnx(uint sg, uint j, float x) { return ((sg >> j) & 1u) != 0u ? -x : x; }
+
+// dot of one 32-element quant group (`ib` of the block at p) with xs[xb .. xb + 31]
+float unit_dot(GridRef G, uint64_t p, uint ib, uint xb) {
+    float s = 0.0;
+    if (W_TYPE == 16u) { // IQ2_XXS, 66 B: d, then per group 2 x u32 (4 grid indices | 4 x 7-bit signs + 4-bit scale)
+        const float d = ldh(p, 0u);
+        const uint a0 = ld32(p, 2u + 8u * ib), a1 = ld32(p, 6u + 8u * ib);
+        const float db = d * (0.5 + float(a1 >> 28)) * 0.25;
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uint gi = (a0 >> (8u * l)) & 255u;
+            const uint sg = G.u[G_KSIGNS + ((a1 >> (7u * l)) & 127u)];
+            const uint g0 = G.u[G_IQ2XXS + 2u * gi], g1 = G.u[G_IQ2XXS + 2u * gi + 1u];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                s += sgnx(sg, j, float((g0 >> (8u * j)) & 255u) * xs[xb + 8u * l + j]);
+                s += sgnx(sg, j + 4u, float((g1 >> (8u * j)) & 255u) * xs[xb + 8u * l + 4u + j]);
+            }
+        }
+        return s * db;
+    } else if (W_TYPE == 17u) { // IQ2_XS, 74 B: d, u16 qs[32] (9-bit grid | 7-bit signs), scales[8]
+        const float d = ldh(p, 0u);
+        const uint sc = ldb(p, 66u + ib);
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uint q = ld16(p, 2u + 2u * (4u * ib + l));
+            const float db = d * (0.5 + float(l < 2u ? (sc & 15u) : (sc >> 4u))) * 0.25;
+            const uint sg = G.u[G_KSIGNS + (q >> 9u)];
+            const uint g0 = G.u[G_IQ2XS + 2u * (q & 511u)], g1 = G.u[G_IQ2XS + 2u * (q & 511u) + 1u];
+            float t = 0.0;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                t += sgnx(sg, j, float((g0 >> (8u * j)) & 255u) * xs[xb + 8u * l + j]);
+                t += sgnx(sg, j + 4u, float((g1 >> (8u * j)) & 255u) * xs[xb + 8u * l + 4u + j]);
+            }
+            s += t * db;
+        }
+        return s;
+    } else if (W_TYPE == 22u) { // IQ2_S, 82 B: d, qs[32], signs[32], qh[8], scales[8]
+        const float d = ldh(p, 0u);
+        const uint sc = ldb(p, 74u + ib), qh = ldb(p, 66u + ib);
+        const uint qs = ld32(p, 2u + 4u * ib), sgs = ld32(p, 34u + 4u * ib);
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const float db = d * (0.5 + float(l < 2u ? (sc & 15u) : (sc >> 4u))) * 0.25;
+            const uint gi = ((qs >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
+            const uint sg = (sgs >> (8u * l)) & 255u;
+            const uint g0 = G.u[G_IQ2S + 2u * gi], g1 = G.u[G_IQ2S + 2u * gi + 1u];
+            float t = 0.0;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                t += sgnx(sg, j, float((g0 >> (8u * j)) & 255u) * xs[xb + 8u * l + j]);
+                t += sgnx(sg, j + 4u, float((g1 >> (8u * j)) & 255u) * xs[xb + 8u * l + 4u + j]);
+            }
+            s += t * db;
+        }
+        return s;
+    } else if (W_TYPE == 18u) { // IQ3_XXS, 98 B: d, qs[64], u32 scales_and_signs[8]
+        const float d = ldh(p, 0u);
+        const uint aux = ld32(p, 66u + 4u * ib);
+        const float db = d * (0.5 + float(aux >> 28)) * 0.5;
+        const uint q0 = ld32(p, 2u + 8u * ib), q1 = ld32(p, 6u + 8u * ib);
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uint sg = G.u[G_KSIGNS + ((aux >> (7u * l)) & 127u)];
+            const uint qw = l < 2u ? q0 : q1;
+            const uint sh = 16u * (l & 1u);
+            const uint g0 = G.u[G_IQ3XXS + ((qw >> sh) & 255u)], g1 = G.u[G_IQ3XXS + ((qw >> (sh + 8u)) & 255u)];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                s += sgnx(sg, j, float((g0 >> (8u * j)) & 255u) * xs[xb + 8u * l + j]);
+                s += sgnx(sg, j + 4u, float((g1 >> (8u * j)) & 255u) * xs[xb + 8u * l + 4u + j]);
+            }
+        }
+        return s * db;
+    } else { // W_TYPE == 21: IQ3_S, 110 B: d, qs[64], qh[8], signs[32], scales[4]
+        const float d = ldh(p, 0u);
+        const uint scb = ldb(p, 106u + (ib >> 1));
+        const float db = d * (1.0 + 2.0 * float((ib & 1u) != 0u ? (scb >> 4u) : (scb & 15u)));
+        const uint qh = ldb(p, 66u + ib);
+        const uint q0 = ld32(p, 2u + 8u * ib), q1 = ld32(p, 6u + 8u * ib);
+        const uint sgs = ld32(p, 74u + 4u * ib);
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uint sg = (sgs >> (8u * l)) & 255u;
+            const uint qw = l < 2u ? q0 : q1;
+            const uint sh = 16u * (l & 1u);
+            const uint gi0 = ((qw >> sh) & 255u) | ((qh << (8u - 2u * l)) & 256u);
+            const uint gi1 = ((qw >> (sh + 8u)) & 255u) | ((qh << (7u - 2u * l)) & 256u);
+            const uint g0 = G.u[G_IQ3S + gi0], g1 = G.u[G_IQ3S + gi1];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                s += sgnx(sg, j, float((g0 >> (8u * j)) & 255u) * xs[xb + 8u * l + j]);
+                s += sgnx(sg, j + 4u, float((g1 >> (8u * j)) & 255u) * xs[xb + 8u * l + 4u + j]);
+            }
+        }
+        return s * db;
+    }
+}
+
+// bytes of a 1536-element row
+uint row_bytes_1536() {
+    if (W_TYPE == 16u) return 6u * 66u;
+    if (W_TYPE == 17u) return 6u * 74u;
+    if (W_TYPE == 22u) return 6u * 82u;
+    if (W_TYPE == 18u) return 6u * 98u;
+    return 6u * 110u;
+}
+uint block_bytes() {
+    if (W_TYPE == 16u) return 66u;
+    if (W_TYPE == 17u) return 74u;
+    if (W_TYPE == 22u) return 82u;
+    if (W_TYPE == 18u) return 98u;
+    return 110u;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (MODE == 2u) { // combine
+        const uint i = gl_GlobalInvocationID.x;
+        if (i >= T * K) return;
+        const uint t = i / K, r = i % K;
+        float s = 0.0;
+        for (uint k = 0u; k < topk; k++) s += act[yp_off + (t * topk + k) * K + r];
+        if ((flags & 1u) != 0u) s += io_f[ycpu_off + i];
+        act[y_off + i] = s;
+        return;
+    }
+
+    const uint p = gl_WorkGroupID.y, rg = gl_WorkGroupID.x;
+    const uint t = p / topk;
+    const uint e = floatBitsToUint(io_f[ids_off + p]);
+    const uint64_t addr = TabRef(uint64_t(etab_lo) | (uint64_t(etab_hi) << 32)).a[e];
+    const uint row_in = tid / NU, u = tid % NU;
+    const uint row = rg * ROWS + row_in;
+    if (addr == 0ul) { // not GPU resident: the CPU does this pair
+        if (MODE == 1u && tid < ROWS) act[yp_off + p * K + rg * ROWS + tid] = 0.0;
+        return;
+    }
+    GridRef G = GridRef(uint64_t(grid_lo) | (uint64_t(grid_hi) << 32));
+
+    const uint n_in = MODE == 0u ? K : F;
+    for (uint i = tid; i < n_in; i += 384u) xs[i + (i >> 5)] = MODE == 0u ? act[x_off + t * K + i] : act[h_off + p * F + i];
+    barrier();
+
+    const uint rb = row_bytes_1536(), bb = block_bytes();
+    const uint blk = u >> 3, ib = u & 7u, xb = u * 33u;
+    if (MODE == 0u) {
+        part[tid] = unit_dot(G, addr + uint64_t(row * rb + blk * bb), ib, xb);
+        part[384u + tid] = unit_dot(G, addr + uint64_t(u_off + row * rb + blk * bb), ib, xb);
+    } else {
+        part[tid] = unit_dot(G, addr + uint64_t(d_off + row * rb + blk * bb), ib, xb);
+    }
+    barrier();
+    if (MODE == 0u) {
+        if (tid < 16u) { // even: gate, odd: up of row tid / 2
+            const uint base = (tid & 1u) * 384u + (tid >> 1) * NU;
+            float s = 0.0;
+            for (uint i = 0u; i < NU; i++) s += part[base + i];
+            red[tid] = s;
+        }
+        barrier();
+        if (tid < ROWS) {
+            const float g = red[2u * tid];
+            float up = red[2u * tid + 1u];
+            const float a = g / (1.0 + exp(-g));
+            float h;
+            if (limit > 1e-6) {
+                up = clamp(up, -limit, limit);
+                h = min(a, limit) * up;
+            } else {
+                h = a * up;
+            }
+            act[h_off + p * F + rg * ROWS + tid] = h;
+        }
+    } else {
+        if (tid < ROWS) {
+            float s = 0.0;
+            for (uint i = 0u; i < NU; i++) s += part[tid * NU + i];
+            act[yp_off + p * K + rg * ROWS + tid] = io_f[wts_off + p] * s;
+        }
+    }
+}

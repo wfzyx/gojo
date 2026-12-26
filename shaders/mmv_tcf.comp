@@ -1,0 +1,246 @@
+#version 450
+// [mmv_tcf: weights pre-arranged in A-fragment order by pk_q4_frag: per (16-row tile, 128-k group) each lane
+//  loads two uvec4 of nibbles (word s = k-slice s, nibble e = fragment element e) + one uvec4 of its rows' scales
+//  [g: 4 blocks][g+8: 4 blocks]; qs_off / d_off are uvec4 offsets of those arrays. Same MMA order as mmv_tc.]
+// Chunk-verify matvec on tensor cores, register-direct with 16-byte loads and a quad transpose: C[t, r] = sum_k X[t, k] W[r, k], t < M <= 8 * NT (Q4_0, repacked).
+// No shared-memory staging: each lane dequantizes straight into its A-fragment registers, assuming NVIDIA's
+// mma.m16n8k16 layout (lane = 4g + c holds rows g, g+8 at k columns 2c, 2c+1, 2c+8, 2c+9 of each 16-k half;
+// element order a[0..7] = (g, 2c..2c+1), (g, 2c+8..2c+9), (g+8, 2c..2c+1), (g+8, 2c+8..2c+9), as measured by
+// `gojo cmprobe` on the RTX 3070 Ti). The verification
+// exactness test fails loudly if a driver orders fragment elements differently.
+// Q4_0 block (16 bytes): byte b holds element b (low nibble) and b + 16 (high nibble), so the k-half c16 of a
+// block is the low (c16 = 0) or high (c16 = 1) nibbles of the same bytes: lane c needs bytes 2c, 2c+1, 2c+8, 2c+9.
+// Lane c of a quad loads uint c of the row's block (bytes 4c..4c+3) and gets its bytes from quad lanes c/2 and
+// 2 + c/2 by shuffles.
+// Workgroup = 16 rows (pairs for swiglu) x 8 warps splitting K; partial sums reduced through shared memory.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "lfm3_tree.glsl"
+layout(local_size_x_id = 4) in;
+layout(constant_id = 0) const uint EPI = 0;    // 0: f32 store, 1: swiglu (rows r and r+N) -> f16,
+                                               // 2: LFM short conv over rows [b r | c r+N | x r+2N] -> f16
+layout(constant_id = 1) const uint U = 4;      // Q4 blocks per warp step
+layout(constant_id = 2) const uint NT = 1;     // 8-token column tiles (2: up to 16 tokens)
+
+layout(push_constant) uniform PC {
+    uint M, N, K, a_off;          // a_off in halves
+    uint lda, c_off, ldc, qs_off; // c_off: f32 elements (EPI 0) / halves (EPI 1); qs_off in uvec4 units
+    uint d_off, kc, pad0, pad1;
+    uint convw_off, state_off, hist_off, tree;   // EPI 2: conv weights [N][7], state [N][6], per-token post-states
+} pc;
+
+layout(constant_id = 3) const uint NW = 8; // warps splitting K (workgroup = 32 * NW threads, constant 4)
+layout(constant_id = 5) const uint RT = 1;
+layout(constant_id = 7) const bool ACC32 = false; // accumulate in f32 (inputs with large magnitudes, e.g. raw hidden states)
+layout(constant_id = 6) const uint QB = 4;  // weight bits: 4 (Q4_0: 2 uvec4 / lane / group) or 8 (Q8_0: 4 uvec4) // 16-row tiles per workgroup (x fragments reused across them)
+const uint NP = EPI == 1 ? 2 : (EPI == 2 ? 3 : 1);
+const uint TS = 16 * 8 * NT;               // floats per (tile, part) in red
+shared float red[NW][NP][RT * TS];
+
+#define FA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define FB coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseB>
+#define FC coopmat<float, gl_ScopeSubgroup, 16, 8, gl_MatrixUseAccumulator>
+#define FH coopmat<float16_t, gl_ScopeSubgroup, 16, 8, gl_MatrixUseAccumulator>
+
+// two biased bytes (q + 128) -> f16 pair q * d
+f16vec2 byte2(uint a, uint b, f16vec2 dd) {
+    return (unpackFloat2x16(a | (b << 16) | 0x64006400u) - f16vec2(float16_t(1152.0))) * dd;
+}
+
+// two nibbles -> f16 pair (x - 8) * d
+f16vec2 nib2(uint a, uint b, f16vec2 dd) {
+    return (unpackFloat2x16(a | (b << 16) | 0x64006400u) - f16vec2(float16_t(1032.0))) * dd;
+}
+
+void main() {
+    const uint warp = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint g = lane >> 2;
+    const uint r0 = gl_WorkGroupID.x * 16 * RT;
+    const uint ntile = (pc.N + 15) / 16;
+    const uint nb = pc.K / 32;
+    // K slices in whole steps of 4 blocks
+    const uint kb0 = (warp * (nb / 4) / NW) * 4, kb1 = ((warp + 1) * (nb / 4) / NW) * 4;
+    FC acc[NP][RT][NT];
+    [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) [[unroll]] for (uint nt = 0; nt < NT; nt++) acc[p][rt][nt] = FC(0.0);
+
+    const uint g0 = kb0 / 4, g1 = kb1 / 4;
+    if (EPI != 0) {
+    for (uint grp = g0; grp < g1; grp++) {
+        FB xb[NT][8];
+        [[unroll]] for (uint nt = 0; nt < NT; nt++)
+            [[unroll]] for (uint f = 0; f < 8; f++)
+                coopMatLoad(xb[nt][f], act_h, pc.a_off + nt * 8 * pc.lda + grp * 128 + f * 16, pc.lda, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) {
+            const uint tb = ((p * pc.N) / 16 + min(r0 / 16 + rt, ntile - 1)) * (nb / 4) + grp;
+            const uint qb = pc.qs_off + (tb * 32 + lane) * (QB / 2);
+            const uvec4 W0 = w_u4[qb], W1 = w_u4[qb + 1];
+            uvec4 W2 = uvec4(0), W3 = uvec4(0);
+            if (QB == 8) { W2 = w_u4[qb + 2]; W3 = w_u4[qb + 3]; }
+            const uvec4 S = w_u4[pc.d_off + tb * 8 + g];
+            [[unroll]] for (uint hb = 0; hb < 2; hb++) {
+                FH h16[NT];
+                [[unroll]] for (uint nt = 0; nt < NT; nt++) h16[nt] = FH(0.0);
+                [[unroll]] for (uint s4 = 0; s4 < 4; s4++) {
+                    const uint s = hb * 4 + s4;
+                    const uint b = s >> 1; // 32-block within the group
+                    const f16vec2 dl = f16vec2(unpackFloat2x16(S[b >> 1])[b & 1u]);
+                    const f16vec2 dh = f16vec2(unpackFloat2x16(S[2 + (b >> 1)])[b & 1u]);
+                    f16vec2 e0, e1, e2, e3;
+                    if (QB == 4) {
+                        const uint w = hb == 0 ? W0[s4] : W1[s4];
+                        e0 = nib2(w & 0xFu, (w >> 4) & 0xFu, dl);
+                        e2 = nib2((w >> 8) & 0xFu, (w >> 12) & 0xFu, dl);
+                        e1 = nib2((w >> 16) & 0xFu, (w >> 20) & 0xFu, dh);
+                        e3 = nib2((w >> 24) & 0xFu, w >> 28, dh);
+                    } else {
+                        // slice s: words 2s (elements 0..3) and 2s + 1 (4..7), int8 stored as q ^ 0x80
+                        const uvec4 Wa = hb == 0 ? (s4 < 2 ? W0 : W1) : (s4 < 2 ? W2 : W3);
+                        const uint lo = Wa[(s4 & 1u) * 2], hi = Wa[(s4 & 1u) * 2 + 1];
+                        e0 = byte2(lo & 0xFFu, (lo >> 8) & 0xFFu, dl);
+                        e2 = byte2((lo >> 16) & 0xFFu, lo >> 24, dl);
+                        e1 = byte2(hi & 0xFFu, (hi >> 8) & 0xFFu, dh);
+                        e3 = byte2((hi >> 16) & 0xFFu, hi >> 24, dh);
+                    }
+                    FA a;
+                    a[0] = e0.x; a[1] = e0.y; a[2] = e2.x; a[3] = e2.y;
+                    a[4] = e1.x; a[5] = e1.y; a[6] = e3.x; a[7] = e3.y;
+                    if (ACC32) { [[unroll]] for (uint nt = 0; nt < NT; nt++) acc[p][rt][nt] = coopMatMulAdd(a, xb[nt][s], acc[p][rt][nt]); }
+                    else { [[unroll]] for (uint nt = 0; nt < NT; nt++) h16[nt] = coopMatMulAdd(a, xb[nt][s], h16[nt]); }
+                }
+                if (!ACC32) [[unroll]] for (uint nt = 0; nt < NT; nt++) acc[p][rt][nt] = acc[p][rt][nt] + FC(h16[nt]);
+            }
+        }
+    }
+    } else {
+    // software prefetch: the weight words of group grp + 1 are in flight while group grp runs on the tensor cores
+    uvec4 PW0[NP][RT], PW1[NP][RT], PW2[NP][RT], PW3[NP][RT], PS[NP][RT];
+#define LOAD_W(grp_) \
+    [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) { \
+        const uint tb = ((p * pc.N) / 16 + min(r0 / 16 + rt, ntile - 1)) * (nb / 4) + (grp_); \
+        const uint qb = pc.qs_off + (tb * 32 + lane) * (QB / 2); \
+        PW0[p][rt] = w_u4[qb]; PW1[p][rt] = w_u4[qb + 1]; \
+        if (QB == 8) { PW2[p][rt] = w_u4[qb + 2]; PW3[p][rt] = w_u4[qb + 3]; } \
+        PS[p][rt] = w_u4[pc.d_off + tb * 8 + g]; \
+    }
+    [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) { PW2[p][rt] = uvec4(0); PW3[p][rt] = uvec4(0); }
+    const bool PF = NP == 1;
+    const uint PFN = 1; // PF implies NP == 1
+    if (PF && g0 < g1) { LOAD_W(g0) }
+
+    for (uint grp = g0; grp < g1; grp++) {
+        FB xb[NT][8];
+        [[unroll]] for (uint nt = 0; nt < NT; nt++)
+            [[unroll]] for (uint f = 0; f < 8; f++)
+                coopMatLoad(xb[nt][f], act_h, pc.a_off + nt * 8 * pc.lda + grp * 128 + f * 16, pc.lda, gl_CooperativeMatrixLayoutColumnMajor);
+        if (!PF) { LOAD_W(grp) }
+        uvec4 CW0[PFN][RT], CW1[PFN][RT], CW2[PFN][RT], CW3[PFN][RT], CS[PFN][RT];
+        if (PF) [[unroll]] for (uint p = 0; p < PFN; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) {
+            CW0[p][rt] = PW0[p][rt]; CW1[p][rt] = PW1[p][rt]; CW2[p][rt] = PW2[p][rt]; CW3[p][rt] = PW3[p][rt]; CS[p][rt] = PS[p][rt];
+        }
+        if (PF && grp + 1 < g1) { LOAD_W(grp + 1) }
+        [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++) {
+            const uvec4 W0 = PF ? CW0[p & (PFN - 1)][rt] : PW0[p][rt], W1 = PF ? CW1[p & (PFN - 1)][rt] : PW1[p][rt];
+            const uvec4 W2 = PF ? CW2[p & (PFN - 1)][rt] : PW2[p][rt], W3 = PF ? CW3[p & (PFN - 1)][rt] : PW3[p][rt];
+            const uvec4 S = PF ? CS[p & (PFN - 1)][rt] : PS[p][rt];
+            [[unroll]] for (uint hb = 0; hb < 2; hb++) {
+                FH h16[NT];
+                [[unroll]] for (uint nt = 0; nt < NT; nt++) h16[nt] = FH(0.0);
+                [[unroll]] for (uint s4 = 0; s4 < 4; s4++) {
+                    const uint s = hb * 4 + s4;
+                    const uint b = s >> 1; // 32-block within the group
+                    const f16vec2 dl = f16vec2(unpackFloat2x16(S[b >> 1])[b & 1u]);
+                    const f16vec2 dh = f16vec2(unpackFloat2x16(S[2 + (b >> 1)])[b & 1u]);
+                    f16vec2 e0, e1, e2, e3;
+                    if (QB == 4) {
+                        const uint w = hb == 0 ? W0[s4] : W1[s4];
+                        e0 = nib2(w & 0xFu, (w >> 4) & 0xFu, dl);
+                        e2 = nib2((w >> 8) & 0xFu, (w >> 12) & 0xFu, dl);
+                        e1 = nib2((w >> 16) & 0xFu, (w >> 20) & 0xFu, dh);
+                        e3 = nib2((w >> 24) & 0xFu, w >> 28, dh);
+                    } else {
+                        // slice s: words 2s (elements 0..3) and 2s + 1 (4..7), int8 stored as q ^ 0x80
+                        const uvec4 Wa = hb == 0 ? (s4 < 2 ? W0 : W1) : (s4 < 2 ? W2 : W3);
+                        const uint lo = Wa[(s4 & 1u) * 2], hi = Wa[(s4 & 1u) * 2 + 1];
+                        e0 = byte2(lo & 0xFFu, (lo >> 8) & 0xFFu, dl);
+                        e2 = byte2((lo >> 16) & 0xFFu, lo >> 24, dl);
+                        e1 = byte2(hi & 0xFFu, (hi >> 8) & 0xFFu, dh);
+                        e3 = byte2((hi >> 16) & 0xFFu, hi >> 24, dh);
+                    }
+                    FA a;
+                    a[0] = e0.x; a[1] = e0.y; a[2] = e2.x; a[3] = e2.y;
+                    a[4] = e1.x; a[5] = e1.y; a[6] = e3.x; a[7] = e3.y;
+                    if (ACC32) { [[unroll]] for (uint nt = 0; nt < NT; nt++) acc[p][rt][nt] = coopMatMulAdd(a, xb[nt][s], acc[p][rt][nt]); }
+                    else { [[unroll]] for (uint nt = 0; nt < NT; nt++) h16[nt] = coopMatMulAdd(a, xb[nt][s], h16[nt]); }
+                }
+                if (!ACC32) [[unroll]] for (uint nt = 0; nt < NT; nt++) acc[p][rt][nt] = acc[p][rt][nt] + FC(h16[nt]);
+            }
+        }
+    }
+    }
+    [[unroll]] for (uint p = 0; p < NP; p++) [[unroll]] for (uint rt = 0; rt < RT; rt++)
+        [[unroll]] for (uint nt = 0; nt < NT; nt++) coopMatStore(acc[p][rt][nt], red[warp][p], rt * TS + nt * 128, 8, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    if (EPI == 2) {
+        // one thread per channel: causal depthwise conv (L = 7) over [state(6), b*x of tokens 0..M-1]
+        const uint r = gl_LocalInvocationID.x, ch = r0 + r;
+        if (r < 16 * RT && ch < pc.N) {
+            float win[7], w7[7];
+            [[unroll]] for (uint k = 0; k < 6; k++) win[k] = act[pc.state_off + ch * 6 + k];
+            [[unroll]] for (uint k = 0; k < 7; k++) w7[k] = w_f32[pc.convw_off + ch * 7 + k];
+            if (pc.tree != 0u) {
+                // draft tree: row t's window is b*x of its 6 ancestors (the committed state past the root) + itself
+                float bxv[16], csv[16];
+                [[unroll]] for (uint t = 0; t < 16; t++) {
+                    bxv[t] = 0.0; csv[t] = 0.0;
+                    if (t < pc.M) {
+                        float bs = 0.0, cs = 0.0, xs = 0.0;
+                        const uint ri = (r >> 4) * TS + (t >> 3) * 128 + (r & 15u) * 8 + (t & 7u);
+                        [[unroll]] for (uint w = 0; w < NW; w++) {
+                            bs += red[w][0][ri]; cs += red[w][min(1u, NP - 1)][ri]; xs += red[w][NP - 1][ri];
+                        }
+                        bxv[t] = bs * xs; csv[t] = cs;
+                    }
+                }
+                const float st0[6] = float[6](win[0], win[1], win[2], win[3], win[4], win[5]);
+                for (uint t = 0; t < pc.M; t++) {
+                    const uint dp = TREE_DEPTH(t);
+                    float tw[7];
+                    [[unroll]] for (uint k = 0; k < 7; k++) {
+                        const uint d = 6u - k;
+                        const uint a = d <= dp ? dp - d : 0u, si = min(k + dp, 5u);
+                        tw[k] = d <= dp ? bxv[TREE_PATH(t, a)] : st0[si];
+                    }
+                    float conv = 0.0;
+                    [[unroll]] for (uint k = 0; k < 7; k++) conv += tw[k] * w7[k];
+                    act_h[pc.c_off + t * pc.ldc + ch] = float16_t(csv[t] * conv);
+                    [[unroll]] for (uint k = 0; k < 6; k++) act[pc.hist_off + t * 12288 + ch * 6 + k] = tw[k + 1];
+                }
+                return;
+            }
+            for (uint t = 0; t < pc.M; t++) {
+                float bs = 0.0, cs = 0.0, xs = 0.0;
+                const uint ri = (r >> 4) * TS + (t >> 3) * 128 + (r & 15u) * 8 + (t & 7u);
+                [[unroll]] for (uint w = 0; w < NW; w++) {
+                    bs += red[w][0][ri]; cs += red[w][min(1u, NP - 1)][ri]; xs += red[w][NP - 1][ri];
+                }
+                win[6] = bs * xs;
+                float conv = 0.0;
+                [[unroll]] for (uint k = 0; k < 7; k++) conv += win[k] * w7[k];
+                act_h[pc.c_off + t * pc.ldc + ch] = float16_t(cs * conv);
+                [[unroll]] for (uint k = 0; k < 6; k++) { win[k] = win[k + 1]; act[pc.hist_off + t * 12288 + ch * 6 + k] = win[k]; }
+            }
+        }
+        return;
+    }
+    for (uint e = gl_LocalInvocationID.x; e < RT * TS; e += 32 * NW) {
+        const uint el = e % TS, r = (e / TS) * 16 + ((el >> 3) & 15u), t = (el & 7u) + (el >> 7) * 8;
+        if (t < pc.M && r0 + r < pc.N) {
+            float gs = 0.0, us = 0.0;
+            [[unroll]] for (uint w = 0; w < NW; w++) { gs += red[w][0][e]; if (EPI == 1) us += red[w][NP - 1][e]; }
+            if (EPI == 0) act[pc.c_off + t * pc.ldc + r0 + r] = gs;
+            else act_h[pc.c_off + t * pc.ldc + r0 + r] = float16_t(silu(gs) * us);
+        }
+    }
+}

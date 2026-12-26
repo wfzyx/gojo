@@ -1,24 +1,24 @@
 #version 450
-// Gated DeltaNet input conv for one token: causal depthwise conv (kernel 4) over the 8192 qkv channels, silu.
+// Gated DeltaNet input conv for one token: causal depthwise conv (kernel 4) over the QGDN_CH qkv channels (8192 at 35B), silu.
 // State: the last 3 inputs per channel (oldest first).
 #include "common.glsl"
 #include "moe_common.glsl"
 #include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
-// state: the last 3 committed inputs per channel; pend: this layer's inputs of the previous step (8192 per token)
+// state: the last 3 committed inputs per channel; pend: this layer's inputs of the previous step (QGDN_CH per token)
 layout(push_constant) uniform PC { uint in_off, conv_w, state_off, out_off; uint fs, ntok, pend_off, pad; } pc;
 void main() {
     const uint ch = gl_GlobalInvocationID.x;
     const uint so = pc.state_off + ch * 3u;
     float s0 = act[so], s1 = act[so + 1u], s2 = act[so + 2u];
     const uint nc = qx_ncommit();
-    for (uint p = 0; p < nc; p++) { s0 = s1; s1 = s2; s2 = act[pc.pend_off + p * 8192u + ch]; }
+    for (uint p = 0; p < nc; p++) { s0 = s1; s1 = s2; s2 = act[pc.pend_off + p * QGDN_CH + ch]; }
     if (nc > 0u) { act[so] = s0; act[so + 1u] = s1; act[so + 2u] = s2; }
     const vec4 w = w_f4[pc.conv_w / 4u + ch];
     for (uint t = 0; t < pc.ntok; t++) {
         const float x = act[pc.in_off + t * pc.fs + ch];
         act[pc.out_off + t * pc.fs + ch] = silu(w.x * s0 + w.y * s1 + w.z * s2 + w.w * x);
-        act[pc.pend_off + t * 8192u + ch] = x;
+        act[pc.pend_off + t * QGDN_CH + ch] = x;
         s0 = s1; s1 = s2; s2 = x;
     }
 }

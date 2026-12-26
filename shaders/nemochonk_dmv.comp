@@ -1,0 +1,256 @@
+#version 460
+// nemochonk dense quantized matvec for small verify/decode batches (NT = 1..4 tokens), raw GGUF bytes over 64-bit BDA.
+//   y[t][n] = sum_k W[n][k] * x[t][k]      x, y live in act[] (f32), W is a K-quant / Q8_0 / IQ4_XS matrix.
+// One wave64 = 64 / LPR rows, LPR lanes per row. Each weight byte is read once and multiplied with all NT tokens' activations
+// (weight reuse), and a row's accumulation order depends only on (type, K, LPR) -- never on NT -- so a row's result is
+// bit-identical whether it is computed in a single-token decode or in a verify batch.
+//   256-element K-quant blocks: 8 lanes cover one block (each lane 32 elements: 16 weight bytes x 2 nibble planes);
+//   LPR / 8 blocks are in flight per row. Q8_0: one 32-element block per lane and step.
+// The activation is read straight from global memory as vec4 (L0-cached, shared by every row): no LDS => full occupancy.
+#include "common.glsl"
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer R16 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer R8  { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer R4  { uint u[]; };
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint W_TYPE = 12u;
+layout(constant_id = 1) const uint NT = 1u;
+layout(constant_id = 2) const uint LPR = 8u;   // lanes per row: 8, 16 or 32
+layout(constant_id = 3) const uint KC = 3072u; // K
+
+layout(push_constant) uniform PC {
+    uint addr_lo, addr_hi;
+    uint N;
+    uint x_off4;   // activation offset in vec4 units
+    uint x_tok4;   // token stride in vec4 units
+    uint y_off;    // output offset (floats)
+    uint y_tok;    // token stride (floats)
+};
+
+const uint RPW = 64u / LPR;
+
+uint sc_byte(uvec3 s, uint i) {
+    uint w = i < 4u ? s.x : (i < 8u ? s.y : s.z);
+    return (w >> ((i & 3u) * 8u)) & 255u;
+}
+
+void kscmn(uvec3 s, uint sb, out float sc, out float mn) {
+    if (sb < 4u) {
+        sc = float(sc_byte(s, sb) & 63u);
+        mn = float(sc_byte(s, sb + 4u) & 63u);
+    } else {
+        uint lo = sc_byte(s, sb + 4u);
+        sc = float((lo & 15u) | ((sc_byte(s, sb - 4u) >> 6u) << 4u));
+        mn = float((lo >> 4u) | ((sc_byte(s, sb) >> 6u) << 4u));
+    }
+}
+
+// IQ4_NL value table packed as int8 (little endian words)
+int iq4v(uint i) {
+    uint w = i < 8u ? (i < 4u ? 0xbfad9881u : 0xf6eaddcfu) : (i < 12u ? 0x26190d01u : 0x71594535u);
+    return bitfieldExtract(int(w), int(i & 3u) * 8, 8);
+}
+
+// dword at a 2-byte aligned address (aligned loads + funnel shift)
+uint ld32(uint64_t a) {
+    R4 r = R4(a & ~3ul);
+    uint w0 = r.u[0], w1 = r.u[1];
+    return (uint(a) & 2u) != 0u ? ((w0 >> 16u) | (w1 << 16u)) : w0;
+}
+
+// The dense GEMMs this kernel replaces (shaders/gemm/quant_cm_f16.comp, q4k_cm_f16.comp) multiply FP16 operands (weights rounded
+// once with packHalf2x16, activations rounded with packHalf2x16) and accumulate in FP32. Doing the same here keeps the logits
+// within f32 summation-order noise of that path, so greedy tokens do not change (pure-FP32 operands flip near-tied tokens).
+vec4 h4(vec4 v) {
+    return vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
+}
+
+vec4 xld(uint t, uint i4) { return h4(act4[x_off4 + t * x_tok4 + i4]); }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid % LPR;
+    uint rin = tid / LPR;
+    uint row_raw = gl_WorkGroupID.x * RPW + rin;
+    uint row = min(row_raw, N - 1u);
+    uint64_t wb = (uint64_t(addr_hi) << 32ul) | uint64_t(addr_lo);
+
+    float acc[NT];
+    [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
+
+    if (W_TYPE == 12u || W_TYPE == 13u) { // Q4_K (144 B) / Q5_K (176 B)
+        const uint BB = W_TYPE == 12u ? 144u : 176u;
+        const uint NB = KC / 256u;
+        const uint PH = LPR / 8u;            // blocks in flight per row
+        uint sbl = lane & 7u;
+        uint g = sbl >> 1u, h = sbl & 1u;
+        uint64_t rb = wb + uint64_t(row) * uint64_t(NB * BB);
+        for (uint b0 = 0u; b0 < NB; b0 += PH * 2u) {
+            [[unroll]] for (uint u2 = 0u; u2 < 2u; u2++) {
+                uint b = b0 + (lane >> 3u) + u2 * PH;
+                if (b < NB) {
+                    R16 hb = R16(rb + uint64_t(b) * uint64_t(BB));
+                    uvec4 hd = hb.v[0];
+                    uvec4 qv = hb.v[(W_TYPE == 12u ? 1u : 3u) + 2u * g + h];
+                    uvec4 hv = W_TYPE == 13u ? hb.v[1u + h] : uvec4(0u);
+                    vec2 dd = unpackHalf2x16(hd.x);
+                    float scA, mnA, scB, mnB;
+                    uvec3 s3 = uvec3(hd.y, hd.z, hd.w);
+                    kscmn(s3, 2u * g, scA, mnA);
+                    kscmn(s3, 2u * g + 1u, scB, mnB);
+                    float dlA = dd.x * scA, mlA = dd.y * mnA, dlB = dd.x * scB, mlB = dd.y * mnB;
+                    uint xb = (b * 256u + 2u * g * 32u + h * 16u) >> 2u; // vec4 index of sub-block A, positions h*16 ..
+                    uint hs = 2u * g;
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        uint wq = qv[j];
+                        uint wh = hv[j];
+                        vec4 vA, vB;
+                        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                            uint qa = (wq >> (8u * k)) & 15u;
+                            uint qb = (wq >> (8u * k + 4u)) & 15u;
+                            if (W_TYPE == 13u) {
+                                qa += ((wh >> (8u * k + hs)) & 1u) << 4u;
+                                qb += ((wh >> (8u * k + hs + 1u)) & 1u) << 4u;
+                            }
+                            vA[k] = dlA * float(qa) - mlA;
+                            vB[k] = dlB * float(qb) - mlB;
+                        }
+                        vA = h4(vA);
+                        vB = h4(vB);
+                        [[unroll]] for (uint t = 0u; t < NT; t++) {
+                            vec4 xa = xld(t, xb + j);
+                            vec4 xv = xld(t, xb + 8u + j);
+                            float a = acc[t];
+                            a = fma(vA.x, xa.x, a); a = fma(vA.y, xa.y, a); a = fma(vA.z, xa.z, a); a = fma(vA.w, xa.w, a);
+                            a = fma(vB.x, xv.x, a); a = fma(vB.y, xv.y, a); a = fma(vB.z, xv.z, a); a = fma(vB.w, xv.w, a);
+                            acc[t] = a;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (W_TYPE == 23u) { // IQ4_XS (136 B)
+        const uint NB = KC / 256u;
+        const uint PH = LPR / 8u;
+        uint sb = lane & 7u;
+        uint64_t rb = wb + uint64_t(row) * uint64_t(NB * 136u);
+        for (uint b0 = 0u; b0 < NB; b0 += PH * 2u) {
+            [[unroll]] for (uint u2 = 0u; u2 < 2u; u2++) {
+                uint b = b0 + (lane >> 3u) + u2 * PH;
+                if (b < NB) {
+                    R8 hb = R8(rb + uint64_t(b) * 136ul);
+                    uvec2 hd = hb.v[0];
+                    uvec2 q0 = hb.v[1u + 2u * sb];
+                    uvec2 q1 = hb.v[2u + 2u * sb];
+                    uint qw[4] = uint[4](q0.x, q0.y, q1.x, q1.y);
+                    float d = unpackHalf2x16(hd.x).x;
+                    uint sh = hd.x >> 16u;
+                    uint slb = (hd.y >> (8u * (sb >> 1u))) & 255u;
+                    uint sl4 = (sb & 1u) == 0u ? (slb & 15u) : (slb >> 4u);
+                    float dl = d * float(int(sl4 | (((sh >> (2u * sb)) & 3u) << 4u)) - 32);
+                    uint xb = (b * 256u + sb * 32u) >> 2u;
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        uint wq = qw[j];
+                        vec4 vL, vH;
+                        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                            vL[k] = dl * float(iq4v((wq >> (8u * k)) & 15u));
+                            vH[k] = dl * float(iq4v((wq >> (8u * k + 4u)) & 15u));
+                        }
+                        vL = h4(vL);
+                        vH = h4(vH);
+                        [[unroll]] for (uint t = 0u; t < NT; t++) {
+                            vec4 xl = xld(t, xb + j);
+                            vec4 xh = xld(t, xb + 4u + j);
+                            float a = acc[t];
+                            a = fma(vL.x, xl.x, a); a = fma(vL.y, xl.y, a); a = fma(vL.z, xl.z, a); a = fma(vL.w, xl.w, a);
+                            a = fma(vH.x, xh.x, a); a = fma(vH.y, xh.y, a); a = fma(vH.z, xh.z, a); a = fma(vH.w, xh.w, a);
+                            acc[t] = a;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (W_TYPE == 14u) { // Q6_K (210 B blocks, 2-byte aligned)
+        const uint NB = KC / 256u;
+        const uint PH = LPR / 8u;
+        uint sbl = lane & 7u;
+        uint n = sbl >> 1u >> 1u, ls = sbl & 3u;
+        uint64_t rb = wb + uint64_t(row) * uint64_t(NB * 210u);
+        for (uint b0 = 0u; b0 < NB; b0 += PH * 2u) {
+            [[unroll]] for (uint u2 = 0u; u2 < 2u; u2++) {
+                uint b = b0 + (lane >> 3u) + u2 * PH;
+                if (b < NB) {
+                    uint64_t ba = rb + uint64_t(b) * 210ul;
+                    uint64_t pl0 = ba + uint64_t(n * 64u + ls * 8u);
+                    uint64_t pq = ba + uint64_t(128u + n * 32u + ls * 8u);
+                    uint ql0[2] = uint[2](ld32(pl0), ld32(pl0 + 4ul));
+                    uint ql1[2] = uint[2](ld32(pl0 + 32ul), ld32(pl0 + 36ul));
+                    uint qhw[2] = uint[2](ld32(pq), ld32(pq + 4ul));
+                    uint64_t ps = ba + uint64_t(192u + n * 8u);
+                    uint scw[2] = uint[2](ld32(ps), ld32(ps + 4ul));
+                    float d = unpackHalf2x16(ld32(ba + 208ul) & 0xFFFFu).x;
+                    uint xb0 = (b * 256u + n * 128u + ls * 8u) >> 2u;
+                    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                        uint sbyte = (ls >> 1u) + 2u * q;
+                        float dq = d * float(bitfieldExtract(int(scw[sbyte >> 2u]), int(sbyte & 3u) * 8, 8));
+                        [[unroll]] for (uint jw = 0u; jw < 2u; jw++) {
+                            uint wl = ((q & 1u) == 0u ? ql0[jw] : ql1[jw]) >> (4u * (q >> 1u));
+                            uint wh = qhw[jw] >> (2u * q);
+                            vec4 v;
+                            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                                uint lo = ((wl >> (8u * k)) & 15u) | (((wh >> (8u * k)) & 3u) << 4u);
+                                v[k] = dq * float(int(lo) - 32);
+                            }
+                            v = h4(v);
+                            [[unroll]] for (uint t = 0u; t < NT; t++) {
+                                vec4 x = xld(t, xb0 + q * 8u + jw);
+                                float a = acc[t];
+                                a = fma(v.x, x.x, a); a = fma(v.y, x.y, a); a = fma(v.z, x.z, a); a = fma(v.w, x.w, a);
+                                acc[t] = a;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (W_TYPE == 8u) { // Q8_0 (34 B blocks: only 2-byte aligned -> aligned dword loads + funnel shift)
+        const uint NU = KC / 32u;
+        uint64_t rb = wb + uint64_t(row) * uint64_t(NU * 34u);
+        for (uint u0 = 0u; u0 < NU; u0 += LPR * 2u) {
+            [[unroll]] for (uint u2 = 0u; u2 < 2u; u2++) {
+                uint u = u0 + lane + u2 * LPR;
+                if (u < NU) {
+                    uint64_t a = rb + uint64_t(u) * 34ul;
+                    bool odd = (uint(a) & 2u) != 0u;
+                    R4 r = R4(a & ~3ul);
+                    uint raw[9];
+                    [[unroll]] for (uint i = 0u; i < 9u; i++) raw[i] = r.u[i];
+                    float d = unpackHalf2x16(odd ? (raw[0] >> 16u) : (raw[0] & 0xFFFFu)).x;
+                    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                        uint w = odd ? raw[i + 1u] : ((raw[i] >> 16u) | (raw[i + 1u] << 16u));
+                        vec4 q = h4(d * vec4(float(bitfieldExtract(int(w), 0, 8)), float(bitfieldExtract(int(w), 8, 8)),
+                                             float(bitfieldExtract(int(w), 16, 8)), float(bitfieldExtract(int(w), 24, 8))));
+                        [[unroll]] for (uint t = 0u; t < NT; t++) {
+                            vec4 x = xld(t, u * 8u + i);
+                            float a2 = acc[t];
+                            a2 = fma(q.x, x.x, a2); a2 = fma(q.y, x.y, a2); a2 = fma(q.z, x.z, a2); a2 = fma(q.w, x.w, a2);
+                            acc[t] = a2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        float a = acc[t];
+        if (LPR >= 32u) a += subgroupShuffleXor(a, 16u);
+        if (LPR >= 16u) a += subgroupShuffleXor(a, 8u);
+        a += subgroupShuffleXor(a, 4u);
+        a += subgroupShuffleXor(a, 2u);
+        a += subgroupShuffleXor(a, 1u);
+        if (lane == 0u && row_raw < N) act[y_off + t * y_tok + row_raw] = a;
+    }
+}

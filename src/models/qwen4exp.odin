@@ -13,6 +13,7 @@ package gojo_models
 // Experts keep their GGUF quantisation (IQ4_XS / Q4_K / Q5_K gate-up, Q5_K / Q6_K down) in field-split layout
 // (cpu/qx_kern.h), in pinned host memory; a VRAM cache with one slot pool per record size holds the hot ones.
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:math"
 import "core:mem"
@@ -57,29 +58,73 @@ foreign qxcpu {
 	qx_cpu_stop :: proc() ---
 	qx_cpu_stats :: proc(experts, layers, ns: ^u64) ---
 	qx_cpu_phases :: proc(ph: ^[5]u64) ---
+	qx_cpu_la_init :: proc(tbl_gpu: [^]u64) ---
+	qx_cpu_la_reset :: proc() ---
+	qx_cpu_la_post :: proc(l, n: u32, ids: [^]u32, addrs: [^]u64) -> i32 ---
+	qx_cpu_la_state :: proc(l: u32) -> u32 ---
 	qx_layout_c :: proc(t: u32, nb: u32, off: u32, m: ^Qx_Fields) -> u32 ---
 	qx_repack_c :: proc(t: u32, src: [^]u8, nb: u32, base: [^]u8, m: ^Qx_Fields) ---
 	qx_dequant_row :: proc(t: u32, src: [^]u8, y: [^]f32, n: i32) ---
 	qx_native_bytes_c :: proc(t: u32) -> u32 ---
 	qx_is_raw_c :: proc(t: u32) -> u32 ---
+	qx_iq1m_to_q4_0_c :: proc(src: [^]u8, dst: [^]u8, n_blocks: u32) ---
+	qx_copy_iq_grids_c :: proc(dst: [^]u32) ---
+	qx_copy_nc_grids_c :: proc(dst: [^]u32) ---
 }
 
-QX_E :: 2048
-QX_HC :: 4
-QX_NE :: 256
-QX_TOPK :: 8
-QX_FE :: 512
-QX_SEL :: 320 // router record (f32 units), see shaders/qx_common.glsl
-QX_MB :: 2112 // mailbox record stride (u32 units): header 32 + 2048
+// Model dimensions, set from the GGUF by qx_set_dims before anything is sized (defaults: Qwen4-35B-A3B).
+// Qwen3.8-Flash-Next: E 2560, NE 512, TOPK 10, FE 640, HCLR 320, NH 24, NV 48, PLED 160, 48 layers.
+QX_E: int = 2048 // embedding width
+QX_HC :: 4 // hyper-connection streams
+QX_NE: int = 256 // routed experts
+QX_TOPK: int = 8 // experts per token
+QX_FE: int = 512 // expert FFN width
+QX_HCLR: int = 256 // hyper-connection low rank
+QX_NH: int = 16 // attention query heads (head dim 256)
+QX_NKV: int = 2 // attention KV heads
+QX_NV: int = 32 // GDN value heads (head dim 128)
+QX_NK: int = 16 // GDN key heads (head dim 128)
+QX_PLED: int = 128 // PLE head width (E / 16 heads)
+QX_SEL: int = 320 // router record (f32 units): 32 + NE + 1 rounded up to 32, see shaders/qwen4exp_common.glsl
+QX_MB: int = 2112 // mailbox record stride (u32 units): header 32 + E
+QX_P_EMB :: 1024 // u32 index of the embedding row (E f32); token t's rows (emb, PLE) at + t * 2E
+QX_P_PLE: int = 3072 // u32 index of the PLE row of token 0
+QX_PEND_GDN: int = 8256 // GDN commit inputs per token (k per value head, v, ba)
+QX_LO_LD: int = 272 // row stride of the hyper-connection low-rank output (HCLR bottleneck + 4 inject)
+QX_SEL_LD: int = 28 // prefill per-token routing record: ids, weights, rows, shared gate
+QX_RLOG_LD: int = 272 // row stride of the prefill router logits (NE experts + the shared gate)
 QX_ATT_SPLITS :: 16
-// params buffer layout (bytes)
-QX_P_EMB :: 1024 // u32 index of the embedding row (2048 f32)
-QX_P_PLE :: 3072 // u32 index of the PLE row (2048 f32)
-QX_TBL_BYTE :: 1 << 17
-QX_NL_MAX :: 41 // trunk layers + the MTP block
-QX_RESP_BYTE :: QX_TBL_BYTE + QX_NL_MAX * QX_NE * 8
-QX_TMAX :: 4 // tokens per decode step (spec decode: the sampled token + up to 3 drafts)
-QX_PEND_GDN :: 8256 // GDN commit inputs per token (k per value head 4096, v 4096, ba 64)
+QX_E_MAX :: 4096
+QX_NE_MAX :: 512
+QX_GRID_BYTE :: 1 << 17 // params: the IQ lookup grids (17.4 KiB), after the embedding rows
+QX_TBL_BYTE :: 1 << 18 // params: the expert address tables
+QX_NL_MAX :: 64 // trunk layers + the MTP block
+QX_RESP_BYTE :: QX_TBL_BYTE + QX_NL_MAX * QX_NE_MAX * 8
+QX_T_Q8_0X :: 43 // expert type code for raw GGML Q8_0 blocks (cpu/qwen4exp_kern.h QX_Q8_0X, shaders/qwen4exp_gsq.glsl)
+QX_TMAX :: 5 // tokens per decode step (spec decode: the sampled token + up to 4 drafts)
+
+qx_set_dims :: proc(e, ne, topk, fe, hclr, nh, nkv, nv, nk: int) {
+	QX_E, QX_NE, QX_TOPK, QX_FE, QX_HCLR = e, ne, topk, fe, hclr
+	QX_NH, QX_NKV, QX_NV, QX_NK = nh, nkv, nv, nk
+	QX_PLED = e / 16
+	QX_SEL = (32 + ne + 1 + 31) / 32 * 32
+	QX_MB = 32 + e
+	QX_P_PLE = QX_P_EMB + e
+	QX_PEND_GDN = 2 * nv * 128 + 2 * nv
+	QX_LO_LD = (hclr + QX_HC + 15) / 16 * 16
+	QX_SEL_LD = (3 * topk + 4) / 4 * 4
+	QX_RLOG_LD = (ne + 1 + 15) / 16 * 16
+}
+
+// Spec constants shared by every qwen4exp shader (ids 32.., see shaders/qwen4exp_common.glsl).
+qx_pipe :: proc(ctx: ^core.VkCtx, name: string, spv: []u8, spec: []u32 = nil, sg: u32 = 32) -> core.Pipeline {
+	s: [43]u32
+	assert(len(spec) <= 32)
+	copy(s[:], spec)
+	s[32], s[33], s[34], s[35], s[36] = u32(QX_E), QX_HC, u32(QX_NE), u32(QX_TOPK), u32(QX_FE)
+	s[37], s[38], s[39], s[40], s[41], s[42] = u32(QX_HCLR), u32(QX_NH), u32(QX_NKV), u32(QX_NV), u32(QX_NK), u32(QX_PLED)
+	return core.pipeline_create(ctx, name, spv, s[:], sg)
+}
 
 // A weight matrix as qx_mv sees it.
 QMat :: struct {
@@ -91,6 +136,7 @@ QMat :: struct {
 
 QxLayer :: struct {
 	is_attn, is_ple:                  bool,
+	vram:                             bool, // experts live permanently in VRAM (the sidecar MTP block): no pinned copy, no cache slots
 	hc_attn_norm, hc_ffn_norm:        u32,
 	hc_attn_di, hc_attn_up:           QMat,
 	hc_ffn_di, hc_ffn_up:             QMat,
@@ -133,11 +179,28 @@ QxClass :: struct {
 	spare:  [dynamic]int,
 	bufs:   [dynamic]core.Buffer,
 	chunk:  int, // slots per buffer
+	la_addr: [dynamic]u64, // lookahead slots (la_sets x la_k), outside addr/owner: the cache planner and the ring never see them
+	la_buf: core.Buffer,
+}
+
+// Strata-style cross-layer expert lookahead (decode, one token): while layer L's experts run, the host predicts which
+// non-resident experts layer L + 1 will route to (online layer-to-layer co-activation counts), copies them over the
+// transfer queue into reserved VRAM slots, and the CPU workers publish their addresses just before answering layer L
+// (see cpu/qwen4exp_cpu.c). Reverted after the step. GOJO_LOOKAHEAD=0 turns it off.
+QX_LA_NCB :: 8 // copy command buffers in flight
+QX_LA_MAXK :: 16
+LaBatch :: struct {
+	layer, n: int,
+	ids:      [QX_LA_MAXK]u32,
+	addrs:    [QX_LA_MAXK]u64,
+	value:    u64, // la_sem value that signals the copy done
+	posted:   bool,
 }
 
 QxModel :: struct {
 	ctx:          ^core.VkCtx,
-	g1, g2:       core.GGUF_File,
+	g1:           core.GGUF_File,
+	gx:           [dynamic]core.GGUF_File, // shards 2.. (PLE table, and layers when split)
 	n_layer:      int,
 	n_moe:        int, // layers with experts: the trunk, then the MTP block if loaded
 	layers:       []QxLayer,
@@ -188,6 +251,21 @@ QxModel :: struct {
 	adapt:        bool,
 	decay, margin: f32,
 	lookups, hits: u64,
+	la_on, la_active: bool,
+	la_k, la_sets: int,
+	la_min:       f32, // least predicted probability worth a copy
+	la_sem:       vk.Semaphore,
+	la_cb:        [QX_LA_NCB]vk.CommandBuffer,
+	la_cb_val:    [QX_LA_NCB]u64,
+	la_val:       u64, // last submitted copy value
+	la_nsub:      int,
+	la_next:      int, // next layer whose request the host has not looked at yet
+	la_batches:   [dynamic]LaBatch,
+	la_trans:     []f32, // [layer][a][b]: decayed count of expert b at layer + 1 given a at layer
+	la_cnt:       []f32, // [layer][a]: decayed count of a
+	la_p:         []f32,
+	la_inc:       f32,
+	la_prefetched, la_hits, la_late, la_skipped, la_pred: u64,
 	cpu_threads:  int,
 	layers_c:     []Qx_Layer_C,
 	step:         u32,
@@ -210,12 +288,28 @@ qfail :: proc(msg: string, args: ..any) -> bool {
 @(private = "file")
 qt :: proc(m: ^QxModel, name: string) -> ^core.GGUF_Tensor {
 	if t, ok := &m.g1.tensors[name]; ok do return t
-	if t, ok := &m.g2.tensors[name]; ok do return t
+	for &g in m.gx do if t, ok := &g.tensors[name]; ok do return t
 	fmt.panicf("missing tensor %s", name)
 }
 
 @(private = "file")
 qn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
+
+// A tensor the converter may have merged ([a | b] rows): the merged tensor if the file has it, else the parts in order
+// (llama.cpp's create_merged).
+@(private = "file")
+qt_merged :: proc(m: ^QxModel, il: int, merged: string, parts: ..string) -> []^core.GGUF_Tensor {
+	has :: proc(m: ^QxModel, name: string) -> bool {
+		if name in m.g1.tensors do return true
+		for &g in m.gx do if name in g.tensors do return true
+		return false
+	}
+	out := make([dynamic]^core.GGUF_Tensor, context.temp_allocator)
+	if has(m, qn(il, merged)) {
+		append(&out, qt(m, qn(il, merged)))
+	} else do for part in parts do append(&out, qt(m, qn(il, part)))
+	return out[:]
+}
 
 // ---------------------------------------------------------------- dense packing
 
@@ -238,7 +332,7 @@ p_f32 :: proc(p: ^core.Packer, t: ^core.GGUF_Tensor, dry: bool) -> u32 {
 @(private = "file")
 qx_is_raw_type :: proc(t: core.GGML_Type) -> bool {
 	#partial switch t {
-	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S: return true
+	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .Q2_0: return true
 	}
 	return false
 }
@@ -247,7 +341,7 @@ qx_is_raw_type :: proc(t: core.GGML_Type) -> bool {
 @(private = "file")
 qx_deq_type_ok :: proc(t: core.GGML_Type) -> bool {
 	#partial switch t {
-	case .F32, .F16, .BF16, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K, .IQ4_NL, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S: return true
+	case .F32, .F16, .BF16, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K, .IQ4_NL, .IQ4_XS, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .Q2_0: return true
 	}
 	return false
 }
@@ -379,7 +473,7 @@ p_mat :: proc(p: ^core.Packer, base: u64, ts: []^core.GGUF_Tensor, dry: bool) ->
 				copy(core.uploader_alloc(p.ctx, &p.up, p.dst, o + s, n), tmp[s:][:n])
 			}
 		}
-	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S:
+	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .Q2_0:
 		// GSQ-RCO: native GGUF blocks, rows of the tensors concatenated (offset a from the base address)
 		size := 0
 		for t in ts do size += len(t.data)
@@ -404,14 +498,19 @@ p_mat :: proc(p: ^core.Packer, base: u64, ts: []^core.GGUF_Tensor, dry: bool) ->
 
 @(private = "file")
 qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
+	// the IQ2/IQ3 lookup grids go first (byte 0 of the weights): cached VRAM, read by shaders/qwen4exp_gsq.glsl via w_u32
+	grids: [4352]u32
+	qx_copy_iq_grids_c(raw_data(grids[:]))
+	g_off := p_raw(p, mem.slice_to_bytes(grids[:]), dry)
+	assert(g_off == 0)
 	for il in 0 ..< m.n_moe {
 		L := &m.layers[il]
 		T :: proc(m: ^QxModel, il: int, s: string) -> ^core.GGUF_Tensor {return qt(m, qn(il, s))}
 		L.hc_attn_norm = p_f32(p, T(m, il, "hc_attn_norm.weight"), dry)
 		L.hc_ffn_norm = p_f32(p, T(m, il, "hc_ffn_norm.weight"), dry)
-		L.hc_attn_di = p_mat(p, base, {T(m, il, "hc_attn_down_inject.weight")}, dry)
+		L.hc_attn_di = p_mat(p, base, qt_merged(m, il, "hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight"), dry)
 		L.hc_attn_up = p_mat(p, base, {T(m, il, "hc_attn_up.weight")}, dry)
-		L.hc_ffn_di = p_mat(p, base, {T(m, il, "hc_ffn_down_inject.weight")}, dry)
+		L.hc_ffn_di = p_mat(p, base, qt_merged(m, il, "hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight"), dry)
 		L.hc_ffn_up = p_mat(p, base, {T(m, il, "hc_ffn_up.weight")}, dry)
 		if L.is_attn {
 			L.qkv = p_mat(p, base, {T(m, il, "attn_q.weight"), T(m, il, "attn_k.weight"), T(m, il, "attn_v.weight")}, dry)
@@ -419,8 +518,8 @@ qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
 			L.q_norm = p_f32(p, T(m, il, "attn_q_norm.weight"), dry)
 			L.k_norm = p_f32(p, T(m, il, "attn_k_norm.weight"), dry)
 		} else {
-			L.qkvz = p_mat(p, base, {T(m, il, "attn_qkv_gate.weight")}, dry)
-			L.ba = p_mat(p, base, {T(m, il, "ssm_beta_alpha.weight")}, dry)
+			L.qkvz = p_mat(p, base, qt_merged(m, il, "attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight"), dry)
+			L.ba = p_mat(p, base, qt_merged(m, il, "ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight"), dry)
 			L.ssm_out = p_mat(p, base, {T(m, il, "ssm_out.weight")}, dry)
 			L.conv_w = p_f32(p, T(m, il, "ssm_conv1d.weight"), dry)
 			L.dt = p_f32(p, T(m, il, "ssm_dt.bias"), dry)
@@ -434,21 +533,39 @@ qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
 			L.ple_nq = p_f32(p, T(m, il, "ple_norm_query.weight"), dry)
 			L.ple_nc = p_f32(p, T(m, il, "ple_norm_conv.weight"), dry)
 			ct := T(m, il, "ple_conv1d.weight")
-			assert(ct.type == .F16)
-			L.ple_conv = u32(p_raw(p, ct.data, dry) / 2)
+			if ct.type == .F16 {
+				L.ple_conv = u32(p_raw(p, ct.data, dry) / 2)
+			} else {
+				n := ct.type == .F32 ? len(ct.data) / 4 : len(ct.data) / 2
+				o := core.pk_alloc(p, n * 2)
+				if !dry {
+					dst := ([^]f16)(raw_data(core.uploader_alloc(p.ctx, &p.up, p.dst, o, n * 2)))
+					#partial switch ct.type {
+					case .F32:
+						src := ([^]f32)(raw_data(ct.data))
+						for i in 0 ..< n do dst[i] = f16(src[i])
+					case .BF16:
+						src := ([^]u16)(raw_data(ct.data))
+						for i in 0 ..< n do dst[i] = f16(transmute(f32)(u32(src[i]) << 16))
+					case:
+						assert(false, fmt.tprintf("unsupported ple_conv1d type %v", ct.type))
+					}
+				}
+				L.ple_conv = u32(o / 2)
+			}
 		}
 		L.router = p_f32(p, T(m, il, "ffn_gate_inp.weight"), dry)
 		L.shexp_g = p_f32(p, T(m, il, "ffn_gate_inp_shexp.weight"), dry)
 		{
 			rt, st := T(m, il, "ffn_gate_inp.weight"), T(m, il, "ffn_gate_inp_shexp.weight")
-			o := core.pk_alloc(p, 257 * QX_E * 2)
-			L.router16 = QMat{addr = base + u64(o), type = 1, K = QX_E, N = 257}
+			o := core.pk_alloc(p, (QX_NE + 1) * QX_E * 2)
+			L.router16 = QMat{addr = base + u64(o), type = 1, K = u32(QX_E), N = u32(QX_NE + 1)}
 			if !dry {
-				dst := ([^]f16)(raw_data(core.uploader_alloc(p.ctx, &p.up, p.dst, o, 257 * QX_E * 2)))
+				dst := ([^]f16)(raw_data(core.uploader_alloc(p.ctx, &p.up, p.dst, o, (QX_NE + 1) * QX_E * 2)))
 				src := ([^]f32)(raw_data(rt.data))
-				for i in 0 ..< 256 * QX_E do dst[i] = f16(src[i])
+				for i in 0 ..< QX_NE * QX_E do dst[i] = f16(src[i])
 				src2 := ([^]f32)(raw_data(st.data))
-				for i in 0 ..< QX_E do dst[256 * QX_E + i] = f16(src2[i])
+				for i in 0 ..< QX_E do dst[QX_NE * QX_E + i] = f16(src2[i])
 			}
 		}
 		L.sh_gu = p_mat(p, base, {T(m, il, "ffn_gate_shexp.weight"), T(m, il, "ffn_up_shexp.weight")}, dry)
@@ -458,8 +575,8 @@ qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
 	m.hc_head_norm = p_f32(p, qt(m, "output_hc_norm.weight"), dry)
 	m.hc_head_down = p_mat(p, base, {qt(m, "output_hc_down.weight")}, dry)
 	m.hc_head_up = p_mat(p, base, {qt(m, "output_hc_up.weight")}, dry)
-	m.output = p_mat(p, base, {qt(m, "output.weight")}, dry)
 	if m.n_moe > m.n_layer {
+		// Pack MTP norms/matrices BEFORE m.output (~675 MiB) so every p_f32 offset stays below RADV's 4 GiB SSBO limit.
 		N :: proc(m: ^QxModel, s: string) -> ^core.GGUF_Tensor {return qt(m, qn(m.n_layer, s))}
 		m.nx.eh_proj = p_mat(p, base, {N(m, "nextn.eh_proj.weight")}, dry)
 		m.nx.enorm = p_f32(p, N(m, "nextn.enorm.weight"), dry)
@@ -468,6 +585,7 @@ qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
 		m.nx.head_down = p_mat(p, base, {N(m, "nextn.hc_head_down.weight")}, dry)
 		m.nx.head_up = p_mat(p, base, {N(m, "nextn.hc_head_up.weight")}, dry)
 	}
+	m.output = p_mat(p, base, {qt(m, "output.weight")}, dry)
 	core.freeweights_pack(&m.fw, p, dry)
 	if !dry do core.uploader_flush(m.ctx, &p.up)
 }
@@ -475,35 +593,69 @@ qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
 // ---------------------------------------------------------------- loading
 
 // mtp: also load the MTP block (speculative decoding drafts; its experts share the cache, prefill fills its KV)
-qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_mib: int, cpu_threads: int, ub: u32 = 512, mtp := false) -> bool {
+// mtp_path: a standalone MTP sidecar GGUF (-md) holding blk.<n_layer>.* when the main GGUF has no MTP block
+qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_mib: int, cpu_threads: int, ub: u32 = 512, mtp := false, mtp_path := "") -> bool {
 	m.ctx = ctx
 	ok: bool
 	m.g1, ok = core.gguf_open(path)
 	if !ok do return false
 	g := &m.g1
 	if g.kv["general.architecture"].(string) != "qwen4exp" do return qfail("not a qwen4exp model")
-	// shard 2 (the PLE table) next to shard 1
-	if strings.contains(path, "-00001-of-00002") {
-		p2, _ := strings.replace(path, "-00001-of-00002", "-00002-of-00002", 1, context.temp_allocator)
-		m.g2, ok = core.gguf_open(p2)
-		if !ok do return false
+	// shards 2.. (the PLE table; the layers too when the file is split in three) next to shard 1
+	if i := strings.index(path, "-00001-of-"); i >= 0 && len(path) >= i + 15 {
+		n := core.atoi(path[i + 10:i + 15])
+		for k in 2 ..= n {
+			pk := fmt.tprintf("%s-%05d-of-%05d%s", path[:i], k, n, path[i + 15:])
+			gk, okk := core.gguf_open(pk)
+			if !okk do return false
+			append(&m.gx, gk)
+		}
 	}
 	A :: "qwen4exp."
-	if core.gguf_u(g, A + "embedding_length") != QX_E || core.gguf_u(g, A + "expert_count") != QX_NE || core.gguf_u(g, A + "expert_used_count") != QX_TOPK do return qfail("unexpected model shape")
-	if core.gguf_u(g, A + "hyper_connection.count") != QX_HC || core.gguf_u(g, A + "hyper_connection.low_rank") != 256 do return qfail("unexpected hyper-connection shape")
-	if core.gguf_u(g, A + "expert_feed_forward_length") != QX_FE || core.gguf_u(g, A + "ssm.state_size") != 128 || core.gguf_u(g, A + "ssm.time_step_rank") != 32 do return qfail("unexpected expert/ssm shape")
+	{
+		// every dimension comes from the GGUF (Qwen4-35B-A3B and Qwen3.8-Flash-Next differ in all of them)
+		U :: proc(g: ^core.GGUF_File, k: string) -> int {return int(core.gguf_u(g, fmt.tprintf("qwen4exp.%s", k)))}
+		e, ne, topk, fe, hclr := U(g, "embedding_length"), U(g, "expert_count"), U(g, "expert_used_count"), U(g, "expert_feed_forward_length"), U(g, "hyper_connection.low_rank")
+		nh, nkv, nv, nk := U(g, "attention.head_count"), U(g, "attention.head_count_kv"), U(g, "ssm.time_step_rank"), U(g, "ssm.group_count")
+		if U(g, "hyper_connection.count") != QX_HC do return qfail("unexpected hyper-connection count")
+		if U(g, "attention.key_length") != 256 || U(g, "attention.value_length") != 256 || U(g, "rope.dimension_count") != 64 do return qfail("unsupported attention head shape (need 256 / 256 / rope 64)")
+		if U(g, "ssm.state_size") != 128 || U(g, "ssm.conv_kernel") != 4 || U(g, "ssm.inner_size") != nv * 128 do return qfail("unsupported GDN shape (need head dim 128, conv kernel 4)")
+		if e % 256 != 0 || e > 3840 || ne > QX_NE_MAX || topk > 14 || fe % 64 != 0 || nh % nkv != 0 || nv % nk != 0 || hclr % 32 != 0 do return qfail("model shape out of range (E %d, NE %d, TOPK %d, FE %d)", e, ne, topk, fe)
+		if kv, has := g.kv[A + "embedding_length_per_layer_input"]; has && int(core.gv_int(kv)) != e / 16 do return qfail("unexpected PLE head width")
+		if U(g, "ple.ngram_size") != 3 || U(g, "ple.conv_kernel") != 4 do return qfail("unsupported PLE shape (need 3-gram, conv kernel 4)")
+		qx_set_dims(e, ne, topk, fe, hclr, nh, nkv, nv, nk)
+		fmt.eprintfln("qwen4exp: E %d, %d experts (top %d, FFN %d), HC rank %d, attention %d/%d heads, GDN %d/%d heads", e, ne, topk, fe, hclr, nh, nkv, nv, nk)
+	}
 	n_all := int(core.gguf_u(g, A + "block_count"))
-	n_nextn := int(core.gguf_u(g, A + "nextn_predict_layers"))
+	n_nextn := (A + "nextn_predict_layers") in g.kv ? int(core.gguf_u(g, A + "nextn_predict_layers")) : 0
 	m.n_layer = n_all - n_nextn
 	m.n_moe = m.n_layer + (mtp && n_nextn > 0 ? 1 : 0)
-	assert(m.n_moe <= QX_NL_MAX)
+	sidecar := mtp_path != "" && n_nextn == 0
+	if sidecar {
+		// standalone sidecar: its tensors are looked up after the main model's, so only blk.<n_layer>.* come from it
+		gm, okm := core.gguf_open(mtp_path)
+		if !okm do return qfail("cannot open the MTP sidecar %s", mtp_path)
+		if gm.kv["general.architecture"].(string) != "qwen4exp" do return qfail("MTP sidecar is not a qwen4exp GGUF")
+		if int(core.gguf_u(&gm, A + "embedding_length")) != QX_E do return qfail("MTP sidecar embedding width differs from the main model")
+		if int(core.gguf_u(&gm, A + "expert_count")) != QX_NE || int(core.gguf_u(&gm, A + "expert_feed_forward_length")) != QX_FE do return qfail("MTP sidecar expert shape differs from the main model")
+		if !(qn(m.n_layer, "nextn.eh_proj.weight") in gm.tensors) do return qfail("MTP sidecar has no %s", qn(m.n_layer, "nextn.eh_proj.weight"))
+		append(&m.gx, gm)
+		m.n_moe = m.n_layer + 1
+		fmt.eprintfln("MTP sidecar %s: block %d", mtp_path, m.n_layer)
+	}
+	if m.n_moe > QX_NL_MAX do return qfail("too many layers (%d)", m.n_moe)
 	m.eps = f32(core.gguf_f(g, A + "attention.layer_norm_rms_epsilon"))
 	m.rope_base = f32(core.gguf_f(g, A + "rope.freq_base"))
-	recr := core.gguf_arr(g, A + "attention.recurrent_layers")
 	ple_layers := core.gguf_arr(g, A + "ple.layers")
 	m.layers = make([]QxLayer, m.n_moe)
+	if (A + "attention.recurrent_layers") in g.kv {
+		recr := core.gguf_arr(g, A + "attention.recurrent_layers")
+		for il in 0 ..< m.n_layer do m.layers[il].is_attn = !recr[il].(bool)
+	} else {
+		interval := (A + "full_attention_interval") in g.kv ? int(core.gguf_u(g, A + "full_attention_interval")) : 4
+		for il in 0 ..< m.n_layer do m.layers[il].is_attn = interval > 0 && ((il + 1) % interval == 0)
+	}
 	for il in 0 ..< m.n_layer {
-		m.layers[il].is_attn = !recr[il].(bool)
 		for v in ple_layers do if int(core.gv_int(v)) == il do m.layers[il].is_ple = true
 	}
 	if m.n_moe > m.n_layer do m.layers[m.n_layer].is_attn = true // the MTP block: one full-attention layer
@@ -516,14 +668,14 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	m.ple_eos = i32(core.gguf_u(g, A + "ple.eos_token_id"))
 	m.tok_embd = qt(m, "token_embd.weight")
 	m.ple_tbl = qt(m, "per_layer_token_embd.weight")
-	// PLE rows are 128 wide, so only 32-element block types (IQ4_NL, Q4_0, Q5_0, Q8_0, ...) or plain floats can hold them
-	if m.ple_tbl.dims[0] != 128 || !qx_deq_type_ok(m.ple_tbl.type) do return qfail("unsupported PLE table (type %v, row %d)", m.ple_tbl.type, m.ple_tbl.dims[0])
-	if be, _ := core.ggml_block_size(m.ple_tbl.type); 128 % be != 0 do return qfail("PLE table type %v cannot hold 128-wide rows", m.ple_tbl.type)
+	// PLE rows are E / 16 wide (128, 160), so only 32-element block types (IQ4_NL, Q4_0, Q5_0, Q8_0, ...) or plain floats can hold them
+	if m.ple_tbl.dims[0] != u64(QX_PLED) || !qx_deq_type_ok(m.ple_tbl.type) do return qfail("unsupported PLE table (type %v, row %d)", m.ple_tbl.type, m.ple_tbl.dims[0])
+	if be, _ := core.ggml_block_size(m.ple_tbl.type); QX_PLED % int(be) != 0 do return qfail("PLE table type %v cannot hold %d-wide rows", m.ple_tbl.type, QX_PLED)
 	if !qx_deq_type_ok(m.tok_embd.type) do return qfail("unsupported token embedding type %v", m.tok_embd.type)
-	if be, _ := core.ggml_block_size(m.tok_embd.type); QX_E % be != 0 do return qfail("token embedding type %v does not divide %d", m.tok_embd.type, QX_E)
+	if be, _ := core.ggml_block_size(m.tok_embd.type); QX_E % int(be) != 0 do return qfail("token embedding type %v does not divide %d", m.tok_embd.type, QX_E)
 	m.n_vocab = int(m.tok_embd.dims[1])
 	m.n_ctx = n_ctx
-	core.freeweights_init(&m.fw, path, g, "qwen4exp", QX_E, u32(m.n_layer))
+	core.freeweights_init(&m.fw, path, g, "qwen4exp", u32(QX_E), u32(m.n_layer))
 
 	// dense weights -> VRAM
 	t0 := time.now()
@@ -545,25 +697,30 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	m.exp_host = make([][^]u8, m.n_moe * QX_NE)
 	m.tbl = make([]u64, m.n_moe * QX_NE)
 	m.layers_c = make([]Qx_Layer_C, m.n_moe)
-	total_exp := 0
+	total_exp, vram_exp := 0, 0
 	for il in 0 ..< m.n_moe {
 		L := &m.layers[il]
 		gt := qt(m, qn(il, "ffn_gate_exps.weight"))
 		ut := qt(m, qn(il, "ffn_up_exps.weight"))
 		dt := qt(m, qn(il, "ffn_down_exps.weight"))
-		if gt.dims[0] != QX_E || gt.dims[1] != QX_FE || ut.dims[0] != QX_E || ut.dims[1] != QX_FE || dt.dims[0] != QX_FE || dt.dims[1] != QX_E {
+		if gt.dims[0] != u64(QX_E) || gt.dims[1] != u64(QX_FE) || ut.dims[0] != u64(QX_E) || ut.dims[1] != u64(QX_FE) || dt.dims[0] != u64(QX_FE) || dt.dims[1] != u64(QX_E) {
 			return qfail("layer %d: unexpected expert tensor shape", il)
 		}
 		// GSQ-RCO allocates bit widths per tensor: gate, up and down may all differ (also from layer to layer)
 		for t in ([]^core.GGUF_Tensor{gt, ut, dt}) {
-			if !qx_deq_type_ok(t.type) || t.type == .F32 || t.type == .F16 || t.type == .BF16 || t.type == .Q8_0 || t.type == .Q4_1 || t.type == .Q5_0 || t.type == .Q5_1 {
+			if t.type == .IQ1_M do continue
+			if be, _ := core.ggml_block_size(t.type); int(t.dims[0]) % int(be) != 0 do return qfail("layer %d: expert tensor %s row %d is not a multiple of its %v block size %d", il, t.name, t.dims[0], t.type, be)
+			if !qx_deq_type_ok(t.type) || t.type == .F32 || t.type == .F16 || t.type == .BF16 || t.type == .Q4_1 || t.type == .Q5_0 || t.type == .Q5_1 {
 				return qfail("layer %d: expert tensor %s has unsupported type %v", il, t.name, t.type)
 			}
 		}
 		ex := &L.ex
-		ex.gu_t = u32(gt.type)
-		ex.up_t = u32(ut.type)
-		ex.dn_t = u32(dt.type)
+		xt :: proc(t: core.GGML_Type) -> u32 {
+			if t == .IQ1_M do return u32(core.GGML_Type.Q4_0)
+			if t == .Q8_0 do return QX_T_Q8_0X // raw Q8_0 expert blocks (the MTP sidecar's experts); 8 is the dense Q8_0 layout
+			return u32(t)
+		}
+		ex.gu_t, ex.up_t, ex.dn_t = xt(gt.type), xt(ut.type), xt(dt.type)
 		nb_gu := u32(QX_FE * QX_E / 256)
 		nb_dn := u32(QX_E * QX_FE / 256)
 		off := qx_layout_c(ex.gu_t, nb_gu, 0, &ex.gate)
@@ -571,29 +728,61 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		off = qx_layout_c(ex.dn_t, nb_dn, off, &ex.down)
 		L.rec = int(off)
 		m.layers_c[il] = ex^
-		m.store[il] = core.buffer_create(ctx, QX_NE * L.rec, .Host, true, true)
-		base := m.store[il].mapped
+		// the sidecar's MTP block (Q8_0, ~2.5 GiB of experts) does not fit in the GTT next to the trunk's pinned experts
+		// (the trunk alone fills ~99% of it): its experts sit in VRAM for good and every lookup hits
+		L.vram = sidecar && il == m.n_layer
+		base: [^]u8
+		up: core.Uploader
+		if L.vram {
+			m.store[il] = core.buffer_create(ctx, QX_NE * L.rec, .Device, true, true)
+			core.uploader_init(ctx, &up, 64 << 20)
+		} else {
+			m.store[il] = core.buffer_create(ctx, QX_NE * L.rec, .Host, true, true)
+			base = m.store[il].mapped
+		}
 		// bytes of one expert's slice of each tensor (32-element block types hold 8 blocks per 256 elements)
 		gbytes := QX_FE * qx_row_bytes(gt.type, QX_E)
 		ubytes := QX_FE * qx_row_bytes(ut.type, QX_E)
 		dbytes := QX_E * qx_row_bytes(dt.type, QX_FE)
-		for e in 0 ..< QX_NE {
-			rec := base[e * L.rec:]
-			qx_repack_c(ex.gu_t, raw_data(gt.data[e * gbytes:]), nb_gu, rec, &ex.gate)
-			qx_repack_c(ex.up_t, raw_data(ut.data[e * ubytes:]), nb_gu, rec, &ex.up)
-			qx_repack_c(ex.dn_t, raw_data(dt.data[e * dbytes:]), nb_dn, rec, &ex.down)
-			m.exp_host[il * QX_NE + e] = rec
+		qtmp: []u8
+		if (gt.type == .IQ1_M || ut.type == .IQ1_M || dt.type == .IQ1_M) {
+			qtmp = make([]u8, int(max(nb_gu, nb_dn)) * 144)
+			fmt.eprintfln("note: layer %d requantising IQ1_M expert tensor(s) to Q4_0", il)
 		}
-		total_exp += QX_NE * L.rec
+		defer if len(qtmp) > 0 do delete(qtmp)
+		for e in 0 ..< QX_NE {
+			rec := L.vram ? raw_data(core.uploader_alloc(ctx, &up, &m.store[il], e * L.rec, L.rec)) : base[e * L.rec:]
+			if gt.type == .IQ1_M {
+				qx_iq1m_to_q4_0_c(raw_data(gt.data[e * gbytes:]), raw_data(qtmp), nb_gu)
+				qx_repack_c(ex.gu_t, raw_data(qtmp), nb_gu, rec, &ex.gate)
+			} else do qx_repack_c(ex.gu_t, raw_data(gt.data[e * gbytes:]), nb_gu, rec, &ex.gate)
+			if ut.type == .IQ1_M {
+				qx_iq1m_to_q4_0_c(raw_data(ut.data[e * ubytes:]), raw_data(qtmp), nb_gu)
+				qx_repack_c(ex.up_t, raw_data(qtmp), nb_gu, rec, &ex.up)
+			} else do qx_repack_c(ex.up_t, raw_data(ut.data[e * ubytes:]), nb_gu, rec, &ex.up)
+			if dt.type == .IQ1_M {
+				qx_iq1m_to_q4_0_c(raw_data(dt.data[e * dbytes:]), raw_data(qtmp), nb_dn)
+				qx_repack_c(ex.dn_t, raw_data(qtmp), nb_dn, rec, &ex.down)
+			} else do qx_repack_c(ex.dn_t, raw_data(dt.data[e * dbytes:]), nb_dn, rec, &ex.down)
+			if !L.vram do m.exp_host[il * QX_NE + e] = rec
+		}
+		if L.vram {
+			core.uploader_flush(ctx, &up)
+			core.uploader_destroy(ctx, &up)
+			sb := core.buffer_address(ctx, m.store[il])
+			for e in 0 ..< QX_NE do m.tbl[il * QX_NE + e] = sb + u64(e * L.rec)
+			vram_exp += QX_NE * L.rec
+		} else do total_exp += QX_NE * L.rec
 	}
 	fmt.eprintfln("experts: %.1f MiB in pinned RAM (%.1fs)", f64(total_exp) / (1 << 20), time.duration_seconds(time.since(t1)))
+	if vram_exp > 0 do fmt.eprintfln("MTP block experts: %.1f MiB resident in VRAM (always hit, no cache slots)", f64(vram_exp) / (1 << 20))
 
 	// KV cache (f16): attention layers
 	kvo: u32 = 0
 	for &L in m.layers {
 		if !L.is_attn do continue
-		L.k_off = kvo; kvo += n_ctx * 2 * 256
-		L.v_off = kvo; kvo += n_ctx * 2 * 256
+		L.k_off = kvo; kvo += n_ctx * u32(QX_NKV) * 256
+		L.v_off = kvo; kvo += n_ctx * u32(QX_NKV) * 256
 	}
 	m.kvbuf = core.buffer_create(ctx, int(max(kvo, 64)) * 2, .Device)
 
@@ -601,43 +790,47 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	a := &m.act
 	o: u32 = 0
 	AL :: proc(o: ^u32, n: u32) -> u32 {r := o^; o^ += (n + 63) &~ 63; return r}
-	a.r = AL(&o, QX_HC * QX_E)
-	a.xn = AL(&o, QX_HC * QX_E)
-	a.lo = AL(&o, 260)
-	a.gate = AL(&o, QX_HC * QX_E)
-	a.mixed = AL(&o, QX_E)
-	a.qkvz = AL(&o, 12288)
-	a.ba = AL(&o, 64)
-	a.cv = AL(&o, 8192)
-	a.gdn_out = AL(&o, 4096)
-	a.part = AL(&o, 16 * QX_ATT_SPLITS * 260)
-	a.attn_out = AL(&o, 4096)
-	a.blk_out = AL(&o, QX_E)
-	a.ple_in = AL(&o, QX_E)
-	a.ple_key = AL(&o, QX_HC * QX_E)
-	a.ple_val = AL(&o, QX_E)
-	a.moe_h = AL(&o, QX_TOPK * QX_FE)
-	a.sh_h = AL(&o, QX_FE)
-	a.ypart = AL(&o, QX_TOPK * QX_E)
-	a.ysh = AL(&o, QX_E)
+	E, HCE := u32(QX_E), u32(QX_HC * QX_E)
+	a.r = AL(&o, HCE)
+	a.xn = AL(&o, HCE)
+	a.lo = AL(&o, u32(QX_HCLR + QX_HC))
+	a.gate = AL(&o, HCE)
+	a.mixed = AL(&o, E)
+	// attention: q+gate per head, k, v; GDN: q, k, v and z, so the larger of the two
+	gdn_v := u32(QX_NV * 128)
+	gdn_ch := u32(2 * QX_NK * 128) + gdn_v
+	a.qkvz = AL(&o, max(u32(QX_NH * 512 + 2 * QX_NKV * 256), gdn_ch + gdn_v))
+	a.ba = AL(&o, u32(2 * QX_NV))
+	a.cv = AL(&o, gdn_ch)
+	a.gdn_out = AL(&o, gdn_v)
+	a.part = AL(&o, u32(QX_NH * QX_ATT_SPLITS * 260))
+	a.attn_out = AL(&o, u32(QX_NH * 256))
+	a.blk_out = AL(&o, E)
+	a.ple_in = AL(&o, E)
+	a.ple_key = AL(&o, HCE)
+	a.ple_val = AL(&o, E)
+	a.moe_h = AL(&o, u32(QX_TOPK * QX_FE))
+	a.sh_h = AL(&o, u32(QX_FE))
+	a.ypart = AL(&o, u32(QX_TOPK) * E)
+	a.ysh = AL(&o, E)
 	a.logits = AL(&o, u32(m.n_vocab))
-	a.mtp_in = AL(&o, QX_HC * 4096)
-	for &L in m.layers do L.sel_off = AL(&o, QX_SEL)
+	a.mtp_in = AL(&o, QX_HC * 2 * E)
+	for &L in m.layers do L.sel_off = AL(&o, u32(QX_SEL))
 	m.fs = o
 	o = QX_TMAX * m.fs
-	a.hbuf = AL(&o, QX_TMAX * QX_HC * QX_E)
-	a.mtph = AL(&o, QX_HC * QX_E)
-	a.hc_scr = AL(&o, 4 * 4 * 260 + 68)
+	a.hbuf = AL(&o, QX_TMAX * HCE)
+	a.mtph = AL(&o, HCE)
+	a.hc_scr = AL(&o, u32(4 * QX_TMAX * (QX_HCLR + QX_HC) + 4 * 64 + 4))
 	for &L in m.layers {
 		if !L.is_attn {
-			L.conv_state = AL(&o, 8192 * 3)
-			L.gdn_state = AL(&o, 32 * 128 * 128)
-			L.pend_conv = AL(&o, QX_TMAX * 8192)
-			L.pend_gdn = AL(&o, QX_TMAX * QX_PEND_GDN)
+			L.conv_state = AL(&o, gdn_ch * 3)
+			L.gdn_state = AL(&o, u32(QX_NV) * 128 * 128)
+			L.pend_conv = AL(&o, QX_TMAX * gdn_ch)
+			L.pend_gdn = AL(&o, QX_TMAX * u32(QX_PEND_GDN))
 		}
 		if L.is_ple {
-			L.ple_hist = AL(&o, QX_HC * QX_E * 9)
-			L.pend_ple = AL(&o, QX_TMAX * QX_HC * QX_E)
+			L.ple_hist = AL(&o, HCE * 9)
+			L.pend_ple = AL(&o, QX_TMAX * HCE)
 		}
 	}
 	qx_batch_layout(m, &o, ub)
@@ -652,7 +845,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	m.params = core.buffer_create(ctx, ptbl_byte + 4 * m.n_moe * QX_NE * 8, .Device_Host_Mb)
 	m.tbl_gpu = ([^]u64)(&m.params.mapped[QX_TBL_BYTE])
 	m.pf.io_cnt = u32(QX_TMAX * m.n_vocab + m.n_moe * QX_TMAX * QX_MB)
-	m.io = core.buffer_create(ctx, (int(m.pf.io_cnt) + m.n_moe * 512) * 4, .Host_Mb)
+	m.io = core.buffer_create(ctx, (int(m.pf.io_cnt) + m.n_moe * 2 * QX_NE) * 4, .Host_Mb)
 	core.vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	m.work_cb = core.cmd_alloc(ctx)
 
@@ -676,6 +869,9 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	if !qx_cache_init(m, cache_mib) do return false
 	qx_ring_setup(m)
 
+	if v := os.get_env("GOJO_LPR40", context.temp_allocator); v != "" do QX_LPR40 = u32(core.atoi(v))
+	if v := os.get_env("GOJO_LPR10", context.temp_allocator); v != "" do QX_LPR10 = u32(core.atoi(v))
+	if v := os.get_env("GOJO_LPR_MIN", context.temp_allocator); v != "" do QX_LPR_MIN = u32(core.atoi(v))
 	if v := os.get_env("GOJO_MV_XS", context.temp_allocator); v != "" do QX_MV_XS_MAX = u32(core.atoi(v))
 	// drafts only need a likely argmax: the head over the first (most frequent) 65536 ids costs a quarter as much and
 	// loses ~1 point of acceptance on Qwen4
@@ -692,7 +888,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		for il in 0 ..< m.n_moe do for e in 0 ..< QX_NE do hp[il * QX_NE + e] = m.pf.store_addr[il] + u64(e * m.layers[il].rec)
 		pw := ([^]u32)(m.params.mapped)
 		pw[6] = u32(ht - QX_TBL_BYTE / 8)
-		pw[7] = 0
+		pw[7] = 4 // GPU zero-copy PCIe miss sharing: measured best (3 of 0,4,6,8) on Qwen3.8-Flash-Next T=3..4; GOJO_ZC=0 disables
 		if v := os.get_env("GOJO_ZC", context.temp_allocator); v != "" do pw[7] = u32(clamp(core.atoi(v), 0, 8))
 		if os.get_env("GOJO_DROP_MISS", context.temp_allocator) != "" do pw[7] = 255 // debug: time the GPU alone
 	}
@@ -706,7 +902,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		pe := core.prof.enabled
 		core.prof.enabled = false
 		for &cb in m.step_cb do cb = core.cmd_alloc(ctx)
-		for t in ([]u32{0, 2, 3, 4}) do qx_record_step(m, m.step_cb[t], t)
+		for t in ([]u32{0, 2, 3, 4, 5}) do qx_record_step(m, m.step_cb[t], t)
 		if m.n_moe > m.n_layer {
 			for t in 1 ..= QX_TMAX {m.mtp_cb[t] = core.cmd_alloc(ctx); qx_record_mtp(m, m.mtp_cb[t], u32(t), false)}
 			m.chain_cb = core.cmd_alloc(ctx)
@@ -747,10 +943,10 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		fmt.eprintfln("CPU workers pinned to cpus %v", cpus)
 	}
 	cfg := Qx_Cpu_Cfg {
-		nlayers = i32(m.n_moe), ne = QX_NE, K = QX_E, F = QX_FE, topk = QX_TOPK,
+		nlayers = i32(m.n_moe), ne = i32(QX_NE), K = i32(QX_E), F = i32(QX_FE), topk = i32(QX_TOPK),
 		io = ([^]u32)(m.io.mapped),
-		req_base = u32(QX_TMAX * m.n_vocab), req_stride = QX_MB, tmax = QX_TMAX,
-		resp_io = ([^]u32)(m.params.mapped), resp_base = QX_RESP_BYTE / 4, resp_stride = QX_MB,
+		req_base = u32(QX_TMAX * m.n_vocab), req_stride = u32(QX_MB), tmax = QX_TMAX,
+		resp_io = ([^]u32)(m.params.mapped), resp_base = QX_RESP_BYTE / 4, resp_stride = u32(QX_MB),
 		exp_ptr = raw_data(m.exp_host), tbl = raw_data(m.tbl), layers = raw_data(m.layers_c),
 		nthreads = i32(len(cpus)), cpus = raw_data(cpus),
 	}
@@ -777,9 +973,17 @@ qx_cache_init :: proc(m: ^QxModel, cache_mib: int) -> bool {
 		}
 		budget = int(heap) - ctx.allocated - (900 << 20)
 	}
+	m.la_k, m.la_sets = 4, 4
+	if v := os.get_env("GOJO_LOOKAHEAD_K", context.temp_allocator); v != "" do m.la_k = clamp(core.atoi(v), 1, QX_LA_MAXK)
+	if v := os.get_env("GOJO_LOOKAHEAD_SETS", context.temp_allocator); v != "" do m.la_sets = clamp(core.atoi(v), 2, 16)
+	m.la_min = 0.25
+	if v := os.get_env("GOJO_LOOKAHEAD_MIN", context.temp_allocator); v != "" do m.la_min = f32(strconv.parse_f64(v) or_else 0.25)
+	want_la := os.get_env("GOJO_LOOKAHEAD", context.temp_allocator) != "0" && ctx.xfer_queue != nil && m.n_layer <= 128
 	// size classes
+	nvram := 0
 	for &L in m.layers {
 		L.cls = -1
+		if L.vram {nvram += QX_NE; continue}
 		for c, i in m.classes do if c.bytes == L.rec do L.cls = i
 		if L.cls < 0 {
 			append(&m.classes, QxClass{bytes = L.rec})
@@ -787,6 +991,7 @@ qx_cache_init :: proc(m: ^QxModel, cache_mib: int) -> bool {
 		}
 	}
 	nexp := m.n_moe * QX_NE
+	if want_la && cache_mib < 0 do for c in m.classes do budget -= m.la_sets * m.la_k * c.bytes // auto budget: reserve the lookahead slots
 	score := make([]f64, nexp, context.temp_allocator)
 	prof_path := os.get_env("GOJO_MOE_PROFILE", context.temp_allocator)
 	prof_data, perr := os.read_entire_file_from_path(prof_path, context.temp_allocator)
@@ -815,14 +1020,17 @@ qx_cache_init :: proc(m: ^QxModel, cache_mib: int) -> bool {
 	want := make([dynamic]i32, context.temp_allocator)
 	used := 0
 	for w in idx {
+		if m.layers[w / QX_NE].vram do continue
 		b := m.layers[w / QX_NE].rec
 		if used + b > budget do continue
 		used += b
 		append(&want, i32(w))
 	}
+	// the lookahead needs a miss to hide: off when the cache holds every expert
+	m.la_on = want_la && len(want) < nexp - nvram
 	// slots per class = wanted experts of that class; with adaptation, the last few become spare slots
 	nwant := make([]int, len(m.classes), context.temp_allocator)
-	for w in want do nwant[m.layers[w / QX_NE].cls] += 1
+	for w in want do nwant[m.layers[int(w) / QX_NE].cls] += 1
 	for &c, ci in m.classes {
 		n := nwant[ci]
 		c.chunk = max((2 << 30) / c.bytes, 1)
@@ -836,6 +1044,12 @@ qx_cache_init :: proc(m: ^QxModel, cache_mib: int) -> bool {
 			for j in 0 ..< ns do c.addr[s + j] = base + u64(j * c.bytes)
 		}
 		for &x in c.owner do x = -1
+	}
+	if m.la_on do for &c in m.classes {
+		n := m.la_sets * m.la_k
+		c.la_buf = core.buffer_create(ctx, n * c.bytes, .Device, true, true)
+		base := core.buffer_address(ctx, c.la_buf)
+		for j in 0 ..< n do append(&c.la_addr, base + u64(j * c.bytes))
 	}
 	m.slot_of = make([]i32, nexp)
 	for &x in m.slot_of do x = -1
@@ -876,6 +1090,7 @@ qx_cache_init :: proc(m: ^QxModel, cache_mib: int) -> bool {
 	for x in m.slot_of do if x >= 0 do nres += 1
 	fmt.eprintfln("expert cache: %.1f MiB, %d experts resident (%.1f%%), %d size classes; uploaded in %.2fs (%.1f GB/s)",
 		f64(used) / (1 << 20), nres, 100 * f64(nres) / f64(nexp), len(m.classes), dt, f64(placed) / dt / 1e9)
+	if m.la_on do qx_la_init(m)
 	return true
 }
 
@@ -962,9 +1177,179 @@ qx_cache_update :: proc(m: ^QxModel, plan := true) {
 	m.xfer_busy = true
 }
 
+
+// ---------------------------------------------------------------- cross-layer lookahead
+
+qx_la_init :: proc(m: ^QxModel) {
+	ctx := m.ctx
+	sti := vk.SemaphoreTypeCreateInfo{sType = .SEMAPHORE_TYPE_CREATE_INFO, semaphoreType = .TIMELINE, initialValue = 0}
+	sci := vk.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO, pNext = &sti}
+	_ = vk.CreateSemaphore(ctx.device, &sci, nil, &m.la_sem)
+	cbai := vk.CommandBufferAllocateInfo{sType = .COMMAND_BUFFER_ALLOCATE_INFO, commandPool = ctx.xfer_pool, level = .PRIMARY, commandBufferCount = QX_LA_NCB}
+	_ = vk.AllocateCommandBuffers(ctx.device, &cbai, raw_data(m.la_cb[:]))
+	nl := max(m.n_layer - 1, 1)
+	m.la_trans = make([]f32, nl * QX_NE * QX_NE)
+	m.la_cnt = make([]f32, nl * QX_NE)
+	m.la_p = make([]f32, QX_NE)
+	m.la_inc = 1
+	qx_cpu_la_init(m.tbl_gpu)
+	fmt.eprintfln("expert lookahead: on (up to %d experts per layer into %d x %d reserved slots per size class, min p %.2f)", m.la_k, m.la_sets, m.la_k, m.la_min)
+}
+
+// Timeline value reached by the lookahead copies.
+qx_la_done :: proc(m: ^QxModel) -> u64 {
+	v: u64
+	_ = vk.GetSemaphoreCounterValue(m.ctx.device, m.la_sem, &v)
+	return v
+}
+
+// Predict layer L + 1's non-resident experts from layer L's selection (req = layer L's request record) and start copying them.
+qx_la_predict :: proc(m: ^QxModel, L: int, req: [^]u32) {
+	M := L + 1
+	if m.layers[M].cls < 0 do return // resident for good (the MTP block)
+	c := &m.classes[m.layers[M].cls]
+	p := m.la_p
+	for &x in p do x = 0
+	nsel := 0
+	for k in 0 ..< QX_TOPK {
+		a := int(req[2 + k])
+		cnt := m.la_cnt[L * QX_NE + a]
+		if cnt <= 0 do continue
+		nsel += 1
+		row := m.la_trans[(L * QX_NE + a) * QX_NE:][:QX_NE]
+		inv := 1 / cnt
+		for b in 0 ..< QX_NE do p[b] += row[b] * inv
+	}
+	if nsel == 0 do return
+	// the la_k most probable non-resident experts above the threshold
+	cand: [QX_LA_MAXK]int
+	n := 0
+	thr := m.la_min * f32(nsel)
+	for b in 0 ..< QX_NE {
+		sb := p[b]
+		if sb < thr || m.tbl[M * QX_NE + b] != 0 do continue
+		if n < m.la_k || sb > p[cand[n - 1]] {
+			j := n < m.la_k ? n : n - 1
+			if n < m.la_k do n += 1
+			for j > 0 && p[cand[j - 1]] < sb {cand[j] = cand[j - 1]; j -= 1}
+			cand[j] = b
+		}
+	}
+	if n == 0 do return
+	// a command buffer slot whose previous copy is done
+	ci := m.la_nsub % QX_LA_NCB
+	if m.la_cb_val[ci] > qx_la_done(m) {m.la_skipped += u64(n); return}
+	cb := m.la_cb[ci]
+	core.cmd_begin(m.ctx, cb, true)
+	batch := LaBatch{layer = M, n = n}
+	set := M % m.la_sets
+	for j in 0 ..< n {
+		e := cand[j]
+		slot := set * m.la_k + j
+		region := vk.BufferCopy{srcOffset = vk.DeviceSize(e * c.bytes), dstOffset = vk.DeviceSize(slot * c.bytes), size = vk.DeviceSize(c.bytes)}
+		vk.CmdCopyBuffer(cb, m.store[M].buf, c.la_buf.buf, 1, &region)
+		batch.ids[j] = u32(e)
+		batch.addrs[j] = c.la_addr[slot]
+	}
+	core.cmd_end(cb)
+	m.la_val += 1
+	m.la_cb_val[ci] = m.la_val
+	m.la_nsub += 1
+	batch.value = m.la_val
+	cbv := cb
+	tsi := vk.TimelineSemaphoreSubmitInfo{sType = .TIMELINE_SEMAPHORE_SUBMIT_INFO, signalSemaphoreValueCount = 1, pSignalSemaphoreValues = &m.la_val}
+	si := vk.SubmitInfo{sType = .SUBMIT_INFO, pNext = &tsi, commandBufferCount = 1, pCommandBuffers = &cbv, signalSemaphoreCount = 1, pSignalSemaphores = &m.la_sem}
+	_ = vk.QueueSubmit(m.ctx.xfer_queue, 1, &si, 0)
+	append(&m.la_batches, batch)
+	m.la_pred += u64(n)
+}
+
+// Called while the host waits for a decode step: hand finished copies to the CPU workers, start copies for layers
+// whose predecessor's request the GPU has just posted.
+qx_la_poll :: proc(m: ^QxModel) {
+	if len(m.la_batches) > 0 {
+		done := qx_la_done(m)
+		for &b in m.la_batches do if !b.posted && b.value <= done {
+			b.posted = qx_cpu_la_post(u32(b.layer), u32(b.n), raw_data(b.ids[:]), raw_data(b.addrs[:])) != 0
+		}
+	}
+	io := ([^]u32)(m.io.mapped)
+	for m.la_next < m.n_layer - 1 {
+		L := m.la_next
+		r := io[qx_mb_req(m, L):]
+		if intrinsics.atomic_load_explicit(&r[0], .Acquire) != m.step do break
+		m.la_next += 1
+		// the GPU is already at layer L + 1: too late for it
+		if intrinsics.atomic_load_explicit(&io[qx_mb_req(m, L + 1)], .Acquire) == m.step do continue
+		if r[1] == 0 do continue // no CPU pairs at L: the workers do not gate the GPU there, so nothing can be published safely
+		qx_la_predict(m, L, r)
+	}
+}
+
+qx_la_begin :: proc(m: ^QxModel) {
+	clear(&m.la_batches)
+	m.la_next = 0
+	qx_cpu_la_reset()
+	m.la_active = true
+}
+
+// After the step: wait out the copies, count what the batches did, undo the table entries and learn this step's routes.
+qx_la_end :: proc(m: ^QxModel, T: int) {
+	m.la_active = false
+	ctx := m.ctx
+	if m.la_val > 0 {
+		wi := vk.SemaphoreWaitInfo{sType = .SEMAPHORE_WAIT_INFO, semaphoreCount = 1, pSemaphores = &m.la_sem, pValues = &m.la_val}
+		_ = vk.WaitSemaphores(ctx.device, &wi, 2_000_000_000)
+	}
+	io := ([^]u32)(m.io.mapped)
+	for b in m.la_batches {
+		if qx_cpu_la_state(u32(b.layer)) != 2 {m.la_late += u64(b.n); continue}
+		r := io[int(qx_mb_req(m, b.layer)):]
+		for i in 0 ..< b.n {
+			m.la_prefetched += 1
+			for k in 0 ..< QX_TOPK do if r[2 + k] == b.ids[i] {m.la_hits += 1; break}
+		}
+	}
+	// the hit counters of qx_step ran with the lookahead entries in place; revert them now
+	for b in m.la_batches do if qx_cpu_la_state(u32(b.layer)) == 2 {
+		for i in 0 ..< b.n {
+			w := b.layer * QX_NE + int(b.ids[i])
+			m.tbl[w] = 0
+			m.tbl_gpu[w] = 0
+		}
+	}
+	qx_cpu_la_reset()
+	clear(&m.la_batches)
+	_ = T
+}
+
+// Learn layer-to-layer co-activation from the step's routes (every token, every trunk layer).
+qx_la_learn :: proc(m: ^QxModel, T: int) {
+	io := ([^]u32)(m.io.mapped)
+	m.la_inc /= 0.9995
+	inc := m.la_inc
+	for t in 0 ..< T do for L in 0 ..< m.n_layer - 1 {
+		ra := io[int(qx_mb_req(m, L)) + t * QX_MB:]
+		rb := io[int(qx_mb_req(m, L + 1)) + t * QX_MB:]
+		for i in 0 ..< QX_TOPK {
+			a := int(ra[2 + i])
+			m.la_cnt[L * QX_NE + a] += inc
+			row := m.la_trans[(L * QX_NE + a) * QX_NE:][:QX_NE]
+			for j in 0 ..< QX_TOPK do row[int(rb[2 + j])] += inc
+		}
+	}
+	if inc > 1e12 { // renormalise
+		for &x in m.la_trans do x *= 1e-12
+		for &x in m.la_cnt do x *= 1e-12
+		m.la_inc *= 1e-12
+	}
+}
+
 // ---------------------------------------------------------------- graph
 
 SPV_QX_MV :: #load("../../build/shaders/qwen4exp_mv.spv")
+SPV_QX_MV_GSQ :: #load("../../build/shaders/qwen4exp_mv_gsq.spv")
+SPV_QX_MV_IQ  :: #load("../../build/shaders/qwen4exp_mv_iq.spv")
 SPV_QX_HC_PRE :: #load("../../build/shaders/qwen4exp_hc_pre.spv")
 SPV_QX_HC_MIX :: #load("../../build/shaders/qwen4exp_hc_mix.spv")
 SPV_QX_HC_DI :: #load("../../build/shaders/qwen4exp_hc_di.spv")
@@ -991,10 +1376,13 @@ qx_mv_pipe :: proc(m: ^QxModel, type, mode, K: u32, nt: u32 = 1, wg_x: u32 = 256
 	t1 := type1 == 0 ? type : type1
 	need := nt * K
 	xg: u32 = need > QX_MV_XS_MAX ? 1 : 0
-	xcap: u32 = need <= 256 ? 256 : (need <= 512 ? 512 : (need <= 2048 ? 2048 : (need <= 4096 ? 4096 : 8192)))
+	xcap: u32 = need <= 256 ? 256 : (need <= 512 ? 512 : (need <= 2048 ? 2048 : (need <= 4096 ? 4096 : (need <= 8192 ? 8192 : (need <= 10240 ? 10240 : 12288)))))
 	key := u64(type) << 32 | u64(mode) << 24 | u64(nt) << 20 | u64(xg) << 16 | u64(xcap) | u64(wg_x == 128 ? 1 : 0) << 40 | u64(t1) << 48
 	if p, ok := m.pipes[key]; ok do return p
-	p := core.pipeline_create(m.ctx, fmt.aprintf("mv_t%d%s_m%d_n%d%s%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", mode, nt, xg == 1 ? "g" : "", wg_x == 128 ? "_w4" : ""), SPV_QX_MV, {type, mode, xcap, 0, nt, xg, wg_x, t1}, 32)
+	is_iq :: proc(t: u32) -> bool {return t == 16 || t == 17 || t == 18 || t == 21 || t == 22}
+	is_gsq :: proc(t: u32) -> bool {return t == 2 || t == 10 || t == 11 || t == 20 || t == 42 || t == 43}
+	spv := (is_iq(type) || (mode == 2 && is_iq(t1))) ? SPV_QX_MV_IQ : (is_gsq(type) || (mode == 2 && is_gsq(t1))) ? SPV_QX_MV_GSQ : SPV_QX_MV
+	p := qx_pipe(m.ctx, fmt.aprintf("mv_t%d%s_m%d_n%d%s%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", mode, nt, xg == 1 ? "g" : "", wg_x == 128 ? "_w4" : ""), spv, {type, mode, xcap, 0, nt, xg, wg_x, t1}, 32)
 	m.pipes[key] = p
 	return p
 }
@@ -1003,34 +1391,64 @@ qx_mv_pipe :: proc(m: ^QxModel, type, mode, K: u32, nt: u32 = 1, wg_x: u32 = 256
 qx_pipelines :: proc(m: ^QxModel) {
 	c := m.ctx
 	s := &m.sh
-	s.hc_pre = core.pipeline_create(c, "hc_pre", SPV_QX_HC_PRE, nil, 32)
-	s.hc_mix = core.pipeline_create(c, "hc_mix", SPV_QX_HC_MIX, nil, 32)
+	s.hc_pre = qx_pipe(c, "hc_pre", SPV_QX_HC_PRE, nil, 32)
+	s.hc_mix = qx_pipe(c, "hc_mix", SPV_QX_HC_MIX, nil, 32)
 	for t in 1 ..= QX_TMAX {
-		s.hc_di[t] = core.pipeline_create(c, fmt.aprintf("hc_di_n%d", t), SPV_QX_HC_DI, {u32(t)}, 32)
-		s.hc_up_mix[t] = core.pipeline_create(c, fmt.aprintf("hc_up_mix_n%d", t), SPV_QX_HC_UP_MIX, {u32(t)}, 32)
+		s.hc_di[t] = qx_pipe(c, fmt.aprintf("hc_di_n%d", t), SPV_QX_HC_DI, {u32(t)}, 32)
+		s.hc_up_mix[t] = qx_pipe(c, fmt.aprintf("hc_up_mix_n%d", t), SPV_QX_HC_UP_MIX, {u32(t)}, 32)
 	}
-	s.hc_post = core.pipeline_create(c, "hc_post", SPV_QX_HC_POST, nil, 32)
-	s.embed = core.pipeline_create(c, "embed", SPV_QX_EMBED, nil, 32)
-	s.gdn_conv = core.pipeline_create(c, "gdn_conv", SPV_QX_GDN_CONV, nil, 32)
-	s.gdn = core.pipeline_create(c, "gdn", SPV_QX_GDN, nil, 32)
-	s.attn = core.pipeline_create(c, "attn", SPV_QX_ATTN, nil, 32)
-	s.attn_comb = core.pipeline_create(c, "attn_comb", SPV_QX_ATTN_COMB, nil, 32)
-	s.router = core.pipeline_create(c, "router", SPV_QX_ROUTER, nil, 32)
-	s.moe_comb = core.pipeline_create(c, "moe_comb", SPV_QX_MOE_COMB, nil, 32)
-	s.ple = core.pipeline_create(c, "ple", SPV_QX_PLE, nil, 32)
-	s.mtp_in = core.pipeline_create(c, "mtp_in", SPV_QX_MTP_IN, nil, 32)
+	s.hc_post = qx_pipe(c, "hc_post", SPV_QX_HC_POST, nil, 32)
+	s.embed = qx_pipe(c, "embed", SPV_QX_EMBED, nil, 32)
+	s.gdn_conv = qx_pipe(c, "gdn_conv", SPV_QX_GDN_CONV, nil, 32)
+	s.gdn = qx_pipe(c, "gdn", SPV_QX_GDN, nil, 32)
+	s.attn = qx_pipe(c, "attn", SPV_QX_ATTN, nil, 32)
+	s.attn_comb = qx_pipe(c, "attn_comb", SPV_QX_ATTN_COMB, nil, 32)
+	s.router = qx_pipe(c, "router", SPV_QX_ROUTER, nil, 32)
+	s.moe_comb = qx_pipe(c, "moe_comb", SPV_QX_MOE_COMB, nil, 32)
+	s.ple = qx_pipe(c, "ple", SPV_QX_PLE, nil, 32)
+	s.mtp_in = qx_pipe(c, "mtp_in", SPV_QX_MTP_IN, nil, 32)
 }
 
+// lanes of a 32-lane subgroup that share one row: a power of two <= the row's 64-element chunk count (K = 640: 10 -> 8)
+qx_lpr :: proc(nc: u32) -> u32 {
+	// the power of two that wastes the fewest lane-iterations (K = 2560: 40 chunks -> 8 lanes x 5, not 32 lanes x 2 at 62%)
+	best: u32 = 1
+	best_eff: f32 = -1
+	l: u32 = min(32, nc)
+	for l & (l - 1) != 0 do l &= l - 1 // largest power of two <= min(32, nc)
+	l0 := l
+	if QX_LPR_MIN > 1 do return l // GOJO_LPR_MIN=1+: the old rule, as many lanes as chunks allow
+	for ; l >= 1; l /= 2 {
+		eff := f32(nc) / f32(((nc + l - 1) / l) * l)
+		if eff > best_eff + 1e-6 {best, best_eff = l, eff}
+	}
+	if nc == 40 && QX_LPR40 != 0 do return QX_LPR40
+	if nc == 10 && QX_LPR10 != 0 do return QX_LPR10
+	if best < 8 do return min(32, l0) // short rows: the old rule
+	return best
+}
+QX_LPR_MIN: u32 = 1
+QX_LPR40: u32 = 0
+QX_LPR10: u32 = 4 // GOJO_LPR10: lanes a row for K = 640 (expert down): 4 lanes x 3 chunks wastes 17%, 8 x 2 wastes 37%; max 4 (red[8][8] rows)
+
 QX_MV_GRID: u32 = 1024
-QX_MV_XS_MAX: u32 = 8192 // GOJO_MV_XS: most x values (all columns) kept in shared memory
+QX_MV_XS_MAX: u32 = 12288 // GOJO_MV_XS: most x values (all columns) kept in shared memory
 
 // Dense matvec over nt token columns (column n: input in_off + n * in_cs, output out_off + n * out_cs, gate
 // mul_off + n * mul_cs): out[r] = epi(scale * W[r] x) (MODE 0) or silu(W[r] x) * W[r + N] x (MODE 1, N = rows / 2).
 qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off: u32, scale: f32 = 1, n_silu: u32 = 0, mul_off: u32 = 0xFFFFFFFF, nt: u32 = 1, in_cs: u32 = 0, out_cs: u32 = 0, mul_cs: u32 = 0, bar := true) {
+	if nt > 1 && nt * W.K > QX_MV_XS_MAX && mode == QX_MV_MODE_DENSE && 2 * W.K <= QX_MV_XS_MAX {
+		// x of all columns would not fit in shared memory (reading it from the activation buffer is slow): two column
+		// groups, each with x in shared memory (every column keeps its own sums, so the result is unchanged)
+		h := (nt + 1) / 2
+		qx_mv(m, cb, W, mode, in_off, out_off, scale, n_silu, mul_off, h, in_cs, out_cs, mul_cs, false)
+		qx_mv(m, cb, W, mode, in_off + h * in_cs, out_off + h * out_cs, scale, n_silu, mul_off == 0xFFFFFFFF ? mul_off : mul_off + h * mul_cs, nt - h, in_cs, out_cs, mul_cs, bar)
+		return
+	}
 	N := mode == QX_MV_MODE_SWIGLU ? W.N / 2 : W.N
 	// G subgroups share a row (split K) until there are enough workgroups
 	nc := W.K / 64
-	lpr := min(32, nc)
+	lpr := qx_lpr(nc)
 	rps := 32 / lpr
 	wg_x: u32 = 256
 	n_sg: u32 = 8
@@ -1042,7 +1460,7 @@ qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off:
 	for G < n_sg && lpr * G * 2 <= nc && (N + rps * (n_sg / G) - 1) / (rps * (n_sg / G)) < 256 do G *= 2
 	rows_wg := rps * (n_sg / G)
 	tiles := (N + rows_wg - 1) / rows_wg
-	push := [24]u32{u32(W.addr), u32(W.addr >> 32), W.K, N, in_off, in_cs, out_off, out_cs, W.a, W.b, W.c, W.d, 0, 0, 0, 0, 0, 0, n_silu, mul_off, core.f32w(scale), mul_cs, m.fs, G}
+	push := [24]u32{u32(W.addr), u32(W.addr >> 32), W.K, N, in_off, in_cs, out_off, out_cs, W.a, W.b, W.c, W.d, 0, 0, 0, 0, 0, 0, n_silu, mul_off, core.f32w(scale), mul_cs, m.fs, G | lpr << 8}
 	pipe := qx_mv_pipe(m, W.type, mode, W.K, nt, wg_x)
 	if core.prof.enabled do pipe.name = fmt.aprintf("%s_K%d_N%d", pipe.name, W.K, N)
 	core.cmd_dispatch(cb, m.ctx, pipe, min(tiles, QX_MV_GRID), 1, 1, push[:])
@@ -1052,18 +1470,18 @@ qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off:
 // Routed experts of nt tokens (token z in frame z).
 qx_emv :: proc(m: ^QxModel, cb: vk.CommandBuffer, L: ^QxLayer, gu: bool, in_off, in_ks, out_off, out_ks: u32, nt: u32 = 1, bar := true) {
 	ex := &L.ex
-	K: u32 = gu ? QX_E : QX_FE
-	N: u32 = gu ? QX_FE : QX_E
+	K: u32 = u32(gu ? QX_E : QX_FE)
+	N: u32 = u32(gu ? QX_FE : QX_E)
 	f0 := gu ? ex.gate : ex.down
 	f1 := ex.up
 	t := gu ? ex.gu_t : ex.dn_t
+	lpr := qx_lpr(K / 64)
 	li := u32(slice_index(m, L))
-	push := [24]u32{0, 0, K, N, in_off, in_ks, out_off, out_ks, f0.qs, f0.qh, f0.meta, f0.d2, f1.qs, f1.qh, f1.meta, f1.d2, L.sel_off, QX_TBL_BYTE / 8 + li * QX_NE, 0, 0xFFFFFFFF, core.f32w(1), 0, m.fs, 1}
-	lpr := min(32, K / 64)
+	push := [24]u32{0, 0, K, N, in_off, in_ks, out_off, out_ks, f0.qs, f0.qh, f0.meta, f0.d2, f1.qs, f1.qh, f1.meta, f1.d2, L.sel_off, QX_TBL_BYTE / 8 + li * u32(QX_NE), 0, 0xFFFFFFFF, core.f32w(1), 0, m.fs, 1 | lpr << 8}
 	rows_wg := (32 / lpr) * 8
 	tiles := (N + rows_wg - 1) / rows_wg
 	// Dedupe MODE 3 (down, K=512, small smem) across verify tokens; keep MODE 2 (gate/up, K=2048) at NT=1 for occupancy.
-	core.cmd_dispatch(cb, m.ctx, qx_mv_pipe(m, t, gu ? QX_MV_MODE_EXP_GU : QX_MV_MODE_EXP_DN, K, gu ? 1 : nt, 256, gu ? ex.up_t : 0), tiles, QX_TOPK, nt, push[:])
+	core.cmd_dispatch(cb, m.ctx, qx_mv_pipe(m, t, gu ? QX_MV_MODE_EXP_GU : QX_MV_MODE_EXP_DN, K, gu ? 1 : nt, 256, gu ? ex.up_t : 0), tiles, u32(QX_TOPK), nt, push[:])
 	if bar do core.cmd_barrier(cb)
 }
 
@@ -1086,21 +1504,22 @@ qx_hc_mix :: proc(m: ^QxModel, cb: vk.CommandBuffer, norm: u32, di, up: QMat, nt
 	pp := [5]u32{a.r + f0, norm, a.xn + f0, fs, core.f32w(m.eps)}
 	core.cmd_dispatch(cb, c, m.sh.hc_pre, QX_HC, 1, nt, pp[:])
 	core.cmd_barrier(cb)
-	if di.type == 8 && di.K == QX_HC * QX_E && di.N <= 260 && nt >= 1 && nt <= QX_TMAX {
+	if di.type == 8 && di.K == u32(QX_HC * QX_E) && di.N <= u32(QX_HCLR + QX_HC) && nt >= 1 && nt <= QX_TMAX {
 		pd := [8]u32{u32(di.addr), u32(di.addr >> 32), di.c, di.N, a.xn + f0, a.lo + f0, a.hc_scr, fs}
 		core.cmd_dispatch(cb, c, m.sh.hc_di[nt], (di.N + 3) / 4, QX_HC, 1, pd[:])
 		core.cmd_barrier(cb)
 	} else {
-		qx_mv(m, cb, di, QX_MV_MODE_DENSE, a.xn + f0, a.lo + f0, 1.0 / QX_HC, 256, nt = nt, in_cs = fs, out_cs = fs)
+		qx_mv(m, cb, di, QX_MV_MODE_DENSE, a.xn + f0, a.lo + f0, 1.0 / QX_HC, u32(QX_HCLR), nt = nt, in_cs = fs, out_cs = fs)
 	}
-	if up.type == 8 && up.K == 256 && up.N == QX_HC * QX_E && nt >= 1 && nt <= QX_TMAX {
+	if up.type == 8 && up.K == u32(QX_HCLR) && up.N == u32(QX_HC * QX_E) && nt >= 1 && nt <= QX_TMAX {
 		pu := [8]u32{u32(up.addr), u32(up.addr >> 32), up.c, a.lo + f0, a.xn + f0, a.mixed + f0, fs, 0}
-		core.cmd_dispatch(cb, c, m.sh.hc_up_mix[nt], QX_E / 16, 1, 1, pu[:])
+		epw := QX_HCLR / 32 <= 8 ? 16 : 8 // elements per workgroup (see shaders/qwen4exp_hc_up_mix.comp)
+		core.cmd_dispatch(cb, c, m.sh.hc_up_mix[nt], u32(QX_E / epw), 1, 1, pu[:])
 		core.cmd_barrier(cb)
 	} else {
 		qx_mv(m, cb, up, QX_MV_MODE_DENSE, a.lo + f0, a.gate + f0, nt = nt, in_cs = fs, out_cs = fs)
 		pm := [4]u32{a.xn + f0, a.gate + f0, a.mixed + f0, fs}
-		core.cmd_dispatch(cb, c, m.sh.hc_mix, QX_E / 256, 1, nt, pm[:])
+		core.cmd_dispatch(cb, c, m.sh.hc_mix, u32(QX_E / 256), 1, nt, pm[:])
 		core.cmd_barrier(cb)
 	}
 }
@@ -1121,10 +1540,10 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 		}
 		if !L.is_attn {
 			pv := [8]u32{a.qkvz, L.conv_w, L.conv_state, a.cv, fs, 0, L.pend_conv, 0}
-			core.cmd_dispatch(cb, c, m.sh.gdn_conv, 8192 / 256, 1, 1, pv[:])
+			core.cmd_dispatch(cb, c, m.sh.gdn_conv, u32((2 * QX_NK * 128 + QX_NV * 128) / 256), 1, 1, pv[:])
 			core.cmd_barrier(cb)
 			pg := [12]u32{a.qkvz, a.ba, a.cv, fs, L.dt, L.ssm_a, L.ssm_norm, L.gdn_state, a.gdn_out, 0, L.pend_gdn, core.f32w(m.eps)}
-			core.cmd_dispatch(cb, c, m.sh.gdn, 32, 1, 1, pg[:])
+			core.cmd_dispatch(cb, c, m.sh.gdn, u32(QX_NV), 1, 1, pg[:])
 			core.cmd_barrier(cb)
 		}
 		return
@@ -1142,34 +1561,34 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 		qx_mv(m, cb, L.qkv, QX_MV_MODE_DENSE, a.mixed, a.qkvz, nt = nt, in_cs = fs, out_cs = fs)
 		if nt == 1 {
 			pa := [16]u32{a.qkvz, L.q_norm, L.k_norm, L.k_off, L.v_off, m.n_ctx, a.part, QX_ATT_SPLITS, core.f32w(m.rope_base), core.f32w(m.eps), core.f32w(1.0 / 16.0), 2, fs, 0, 0, 0}
-			core.cmd_dispatch(cb, c, m.sh.attn, 2, QX_ATT_SPLITS, 1, pa[:])
+			core.cmd_dispatch(cb, c, m.sh.attn, u32(QX_NKV), QX_ATT_SPLITS, 1, pa[:])
 			core.cmd_barrier(cb)
 		} else {
 			// every token's k, v into the cache first: later tokens attend to earlier ones of this step
 			pa := [16]u32{a.qkvz, L.q_norm, L.k_norm, L.k_off, L.v_off, m.n_ctx, a.part, QX_ATT_SPLITS, core.f32w(m.rope_base), core.f32w(m.eps), core.f32w(1.0 / 16.0), 0, fs, 0, 0, 0}
-			core.cmd_dispatch(cb, c, m.sh.attn, 2, 1, nt, pa[:])
+			core.cmd_dispatch(cb, c, m.sh.attn, u32(QX_NKV), 1, nt, pa[:])
 			core.cmd_barrier(cb)
 			pa[11] = 1
-			core.cmd_dispatch(cb, c, m.sh.attn, 2, QX_ATT_SPLITS, nt, pa[:])
+			core.cmd_dispatch(cb, c, m.sh.attn, u32(QX_NKV), QX_ATT_SPLITS, nt, pa[:])
 			core.cmd_barrier(cb)
 		}
 		pc := [8]u32{a.part, QX_ATT_SPLITS, a.qkvz, a.attn_out, fs, 0, 0, 0}
-		core.cmd_dispatch(cb, c, m.sh.attn_comb, 16, 1, nt, pc[:])
+		core.cmd_dispatch(cb, c, m.sh.attn_comb, u32(QX_NH), 1, nt, pc[:])
 		core.cmd_barrier(cb)
 		qx_mv(m, cb, L.wo, QX_MV_MODE_DENSE, a.attn_out, a.blk_out, nt = nt, in_cs = fs, out_cs = fs)
 	} else {
 		qx_mv(m, cb, L.qkvz, QX_MV_MODE_DENSE, a.mixed, a.qkvz, nt = nt, in_cs = fs, out_cs = fs, bar = false)
 		qx_mv(m, cb, L.ba, QX_MV_MODE_DENSE, a.mixed, a.ba, nt = nt, in_cs = fs, out_cs = fs)
 		pv := [8]u32{a.qkvz, L.conv_w, L.conv_state, a.cv, fs, nt, L.pend_conv, 0}
-		core.cmd_dispatch(cb, c, m.sh.gdn_conv, 8192 / 256, 1, 1, pv[:])
+		core.cmd_dispatch(cb, c, m.sh.gdn_conv, u32((2 * QX_NK * 128 + QX_NV * 128) / 256), 1, 1, pv[:])
 		core.cmd_barrier(cb)
 		pg := [12]u32{a.qkvz, a.ba, a.cv, fs, L.dt, L.ssm_a, L.ssm_norm, L.gdn_state, a.gdn_out, nt, L.pend_gdn, core.f32w(m.eps)}
-		core.cmd_dispatch(cb, c, m.sh.gdn, 32, 1, 1, pg[:])
+		core.cmd_dispatch(cb, c, m.sh.gdn, u32(QX_NV), 1, 1, pg[:])
 		core.cmd_barrier(cb)
 		qx_mv(m, cb, L.ssm_out, QX_MV_MODE_DENSE, a.gdn_out, a.blk_out, nt = nt, in_cs = fs, out_cs = fs)
 	}
-	ph := [4]u32{a.r, a.blk_out, a.lo + 256, fs}
-	core.cmd_dispatch(cb, c, m.sh.hc_post, QX_E / 256, 1, nt, ph[:])
+	ph := [4]u32{a.r, a.blk_out, a.lo + u32(QX_HCLR), fs}
+	core.cmd_dispatch(cb, c, m.sh.hc_post, u32(QX_E / 256), 1, nt, ph[:])
 	core.cmd_barrier(cb)
 	// MoE
 	qx_hc_mix(m, cb, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up, nt)
@@ -1177,17 +1596,17 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 	pr := [8]u32{a.mixed, L.router, L.shexp_g, L.sel_off, tb, qx_mb_req(m, il), fs, 0}
 	// independent pairs share a barrier: router | shared gate/up, routed down | shared down
 	qx_mv(m, cb, L.sh_gu, QX_MV_MODE_SWIGLU, a.mixed, a.sh_h, nt = nt, in_cs = fs, out_cs = fs, bar = false)
-	core.cmd_dispatch(cb, c, m.sh.router, (257 + 1) / 2, 1, nt, pr[:]) // 2 rows a workgroup (4 subgroups each)
+	core.cmd_dispatch(cb, c, m.sh.router, u32((QX_NE + 1 + 1) / 2), 1, nt, pr[:]) // 2 rows a workgroup (4 subgroups each)
 	core.cmd_barrier(cb)
-	qx_emv(m, cb, L, true, a.mixed, 0, a.moe_h, QX_FE, nt)
-	qx_emv(m, cb, L, false, a.moe_h, QX_FE, a.ypart, QX_E, nt, bar = false)
-	qx_mv(m, cb, L.sh_down, QX_MV_MODE_DENSE, a.sh_h, a.ysh, mul_off = L.sel_off + 17, nt = nt, in_cs = fs, out_cs = fs, mul_cs = fs)
-	pm := [8]u32{a.ypart, a.ysh, L.sel_off, tb, qx_mb_resp(m, il), a.r, a.lo + 256, fs}
-	core.cmd_dispatch(cb, c, m.sh.moe_comb, QX_E / 256, 1, nt, pm[:])
+	qx_emv(m, cb, L, true, a.mixed, 0, a.moe_h, u32(QX_FE), nt)
+	qx_emv(m, cb, L, false, a.moe_h, u32(QX_FE), a.ypart, u32(QX_E), nt, bar = false)
+	qx_mv(m, cb, L.sh_down, QX_MV_MODE_DENSE, a.sh_h, a.ysh, mul_off = L.sel_off + u32(2 * QX_TOPK + 1), nt = nt, in_cs = fs, out_cs = fs, mul_cs = fs)
+	pm := [8]u32{a.ypart, a.ysh, L.sel_off, tb, qx_mb_resp(m, il), a.r, a.lo + u32(QX_HCLR), fs}
+	core.cmd_dispatch(cb, c, m.sh.moe_comb, u32(QX_E / 256), 1, nt, pm[:])
 	core.cmd_barrier(cb)
 	if m.fw.loaded && il < m.n_layer {
 		for t in 0 ..< nt {
-			core.freeweights_apply(&m.fw, cb, c, il, a.r + t * fs, QX_E, QX_HC)
+			core.freeweights_apply(&m.fw, cb, c, il, a.r + t * fs, u32(QX_E), QX_HC)
 		}
 	}
 }
@@ -1205,14 +1624,14 @@ qx_record_step :: proc(m: ^QxModel, cb: vk.CommandBuffer, nt: u32) {
 		core.prof.n = 1
 	}
 	if nt > 0 {
-		pe := [8]u32{QX_P_EMB, a.r, QX_P_PLE, a.ple_in, m.fs, 0, 0, 0}
-		core.cmd_dispatch(cb, c, m.sh.embed, QX_E / 256, 1, nt, pe[:])
+		pe := [8]u32{QX_P_EMB, a.r, u32(QX_P_PLE), a.ple_in, m.fs, 0, 0, 0}
+		core.cmd_dispatch(cb, c, m.sh.embed, u32(QX_E / 256), 1, nt, pe[:])
 		core.cmd_barrier(cb)
 	}
 	for il in 0 ..< m.n_layer {
 		qx_record_layer(m, cb, il, nt)
 		if m.dbg_on && nt == 1 {
-			region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.r * 4), dstOffset = vk.DeviceSize(il * QX_HC * QX_E * 4), size = QX_HC * QX_E * 4}
+			region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.r * 4), dstOffset = vk.DeviceSize(il * QX_HC * QX_E * 4), size = vk.DeviceSize(QX_HC * QX_E * 4)}
 			vk.CmdCopyBuffer(cb, m.acts.buf, m.dbg.buf, 1, &region)
 			core.cmd_barrier(cb)
 		}
@@ -1220,7 +1639,7 @@ qx_record_step :: proc(m: ^QxModel, cb: vk.CommandBuffer, nt: u32) {
 	if nt > 0 {
 		if m.n_moe > m.n_layer {
 			regions: [QX_TMAX]vk.BufferCopy
-			for t in 0 ..< nt do regions[t] = {srcOffset = vk.DeviceSize(a.r + t * m.fs) * 4, dstOffset = vk.DeviceSize(a.hbuf + t * QX_HC * QX_E) * 4, size = QX_HC * QX_E * 4}
+			for t in 0 ..< nt do regions[t] = {srcOffset = vk.DeviceSize(a.r + t * m.fs) * 4, dstOffset = vk.DeviceSize(a.hbuf + t * u32(QX_HC * QX_E)) * 4, size = vk.DeviceSize(QX_HC * QX_E * 4)}
 			vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, nt, &regions[0])
 		}
 		qx_record_head(m, cb, nt)
@@ -1259,13 +1678,13 @@ qx_record_mtp :: proc(m: ^QxModel, cb: vk.CommandBuffer, nt: u32, chain: bool) {
 	a := &m.act
 	fs := m.fs
 	core.cmd_begin(c, cb, false)
-	pi := [8]u32{chain ? a.mtph : a.hbuf, QX_HC * QX_E, QX_P_EMB, a.mtp_in, m.nx.hnorm, m.nx.enorm, fs, core.f32w(m.eps)}
+	pi := [8]u32{chain ? a.mtph : a.hbuf, u32(QX_HC * QX_E), QX_P_EMB, a.mtp_in, m.nx.hnorm, m.nx.enorm, fs, core.f32w(m.eps)}
 	core.cmd_dispatch(cb, c, m.sh.mtp_in, 1, 1, nt, pi[:])
 	core.cmd_barrier(cb)
 	// eh_proj per stream: 4 columns of 4096 -> the 4 streams of 2048
-	for t in 0 ..< nt do qx_mv(m, cb, m.nx.eh_proj, QX_MV_MODE_DENSE, a.mtp_in + t * fs, a.r + t * fs, nt = QX_HC, in_cs = 4096, out_cs = QX_E)
+	for t in 0 ..< nt do qx_mv(m, cb, m.nx.eh_proj, QX_MV_MODE_DENSE, a.mtp_in + t * fs, a.r + t * fs, nt = QX_HC, in_cs = u32(2 * QX_E), out_cs = u32(QX_E))
 	qx_record_layer(m, cb, m.n_layer, nt)
-	region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.r + (nt - 1) * fs) * 4, dstOffset = vk.DeviceSize(a.mtph) * 4, size = QX_HC * QX_E * 4}
+	region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.r + (nt - 1) * fs) * 4, dstOffset = vk.DeviceSize(a.mtph) * 4, size = vk.DeviceSize(QX_HC * QX_E * 4)}
 	vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 1, &region)
 	core.cmd_barrier(cb)
 	qx_record_head(m, cb, 1, nt - 1, true)
@@ -1320,7 +1739,7 @@ qx_willneed :: proc(p: rawptr, n: int) {
 
 // bytes of one token-embedding row / one 128-wide PLE row in their GGUF types (any block size: GSQ-RCO picks them)
 qx_emb_row_bytes :: proc(m: ^QxModel) -> int {return qx_row_bytes(m.tok_embd.type, QX_E)}
-qx_ple_row_bytes :: proc(m: ^QxModel) -> int {return qx_row_bytes(m.ple_tbl.type, 128)}
+qx_ple_row_bytes :: proc(m: ^QxModel) -> int {return qx_row_bytes(m.ple_tbl.type, QX_PLED)}
 
 qx_prefetch_inputs :: proc(m: ^QxModel, tok: i32) {
 	row_bytes := qx_emb_row_bytes(m)
@@ -1336,8 +1755,8 @@ qx_inputs :: proc(m: ^QxModel, tok: i32, emb: [^]f32, ple: [^]f32) {
 	rows := qx_ple_rows(m, tok)
 	qx_willneed(&m.tok_embd.data[int(tok) * row_bytes], row_bytes)
 	for row in rows do qx_willneed(&m.ple_tbl.data[int(row) * prb], prb)
-	qx_dequant_row(u32(m.tok_embd.type), raw_data(m.tok_embd.data[int(tok) * row_bytes:]), emb, QX_E)
-	for row, h in rows do qx_dequant_row(u32(m.ple_tbl.type), raw_data(m.ple_tbl.data[int(row) * prb:]), ple[h * 128:], 128)
+	qx_dequant_row(u32(m.tok_embd.type), raw_data(m.tok_embd.data[int(tok) * row_bytes:]), emb, i32(QX_E))
+	for row, h in rows do qx_dequant_row(u32(m.ple_tbl.type), raw_data(m.ple_tbl.data[int(row) * prb:]), ple[h * QX_PLED:], i32(QX_PLED))
 }
 
 // One trunk step over toks (1 .. QX_TMAX tokens at m.pos .. m.pos + T - 1), committing the m.pend accepted tokens
@@ -1356,13 +1775,15 @@ qx_step :: proc(m: ^QxModel, toks: []i32) -> []f32 {
 	pw[4] = u32(toks[0])
 	pw[5] = m.pend
 	// stage the rows in RAM, then one sequential copy through the BAR
-	buf: [QX_TMAX * 2 * QX_E]f32
+	buf: [QX_TMAX * 2 * QX_E_MAX]f32
 	for t in 0 ..< T {
 		qx_inputs(m, toks[t], &buf[t * 2 * QX_E], &buf[t * 2 * QX_E + QX_E])
 		append(&m.hist, toks[t])
 	}
 	mem.copy(&p[QX_P_EMB * 4], &buf[0], T * 2 * QX_E * 4)
 	t0 := time.tick_now()
+	la := m.la_on && T == 1
+	if la do qx_la_begin(m)
 	qx_cpu_go(m.step, 0, u32(m.n_layer), u32(T))
 	qx_submit_wait(m, m.step_cb[T])
 	qx_cpu_wait(m.step)
@@ -1373,7 +1794,7 @@ qx_step :: proc(m: ^QxModel, toks: []i32) -> []f32 {
 	if m.adapt do for &x in m.score do x *= m.decay
 	if route_dump != nil do for t in 0 ..< T {
 		// debug (GOJO_ROUTE_DUMP=file): u16 expert ids [layer][8] per token, for cache policy studies
-		row: [QX_NL_MAX * QX_TOPK]u16
+		row: [QX_NL_MAX * 16]u16
 		for li in 0 ..< m.n_layer do for k in 0 ..< QX_TOPK do row[li * QX_TOPK + k] = u16(io[int(qx_mb_req(m, li)) + t * QX_MB + 2 + k])
 		os.write(route_dump, slice.to_bytes(row[:m.n_layer * QX_TOPK]))
 	}
@@ -1387,6 +1808,8 @@ qx_step :: proc(m: ^QxModel, toks: []i32) -> []f32 {
 			if m.adapt do m.score[w] += 1
 		}
 	}
+	if la do qx_la_end(m, T)
+	if m.la_on do qx_la_learn(m, T)
 	if m.dbg_on && T == 1 {
 		d := ([^]f32)(m.dbg.mapped)
 		for il in 0 ..< m.n_layer do for i in 0 ..< QX_HC * QX_E do m.dbg_sum[il] += f64(d[il * QX_HC * QX_E + i])
@@ -1470,7 +1893,7 @@ qx_decode :: proc(m: ^QxModel, tok: i32) -> []f32 {
 // Embedding row of tok (f32) -> dst.
 qx_emb_row :: proc(m: ^QxModel, tok: i32, dst: [^]f32) {
 	row_bytes := qx_emb_row_bytes(m)
-	qx_dequant_row(u32(m.tok_embd.type), raw_data(m.tok_embd.data[int(tok) * row_bytes:]), dst, QX_E)
+	qx_dequant_row(u32(m.tok_embd.type), raw_data(m.tok_embd.data[int(tok) * row_bytes:]), dst, i32(QX_E))
 }
 
 // MTP block over the rows of the last trunk step (chain = false: rows 0 .. len(toks) - 1 of hbuf, paired with toks
@@ -1486,7 +1909,7 @@ qx_mtp :: proc(m: ^QxModel, toks: []i32, pos: u32, chain: bool) -> []f32 {
 	pw[2] = pos + u32(T)
 	pw[3] = m.step
 	pw[5] = 0
-	buf: [QX_TMAX * 2 * QX_E]f32
+	buf: [QX_TMAX * 2 * QX_E_MAX]f32
 	for t in 0 ..< T do qx_emb_row(m, toks[t], &buf[t * 2 * QX_E])
 	mem.copy(&p[QX_P_EMB * 4], &buf[0], T * 2 * QX_E * 4)
 	qx_cpu_go(m.step, u32(m.n_layer), u32(m.n_layer + 1), u32(T))
@@ -1519,6 +1942,13 @@ qx_submit_wait :: proc(m: ^QxModel, cb: vk.CommandBuffer) {
 	}
 	_ = vk.QueueSubmit(ctx.queue, 1, &si, ctx.fence)
 	r := vk.Result.NOT_READY
+	if m.la_active { // decode step with lookahead: keep polling the mailboxes while waiting (no blocking wait below 5 s)
+		t0 := time.tick_now()
+		for r == .NOT_READY && time.duration_seconds(time.tick_since(t0)) < 5 {
+			qx_la_poll(m)
+			r = vk.GetFenceStatus(ctx.device, ctx.fence)
+		}
+	}
 	for i := 0; i < 200000 && r == .NOT_READY; i += 1 do r = vk.GetFenceStatus(ctx.device, ctx.fence)
 	if r == .NOT_READY do r = vk.WaitForFences(ctx.device, 1, &ctx.fence, true, 5_000_000_000)
 	if r != .SUCCESS {
@@ -1539,6 +1969,8 @@ qx_stats_print :: proc(m: ^QxModel) {
 	qx_cpu_stats(&ex, &ly, &ns)
 	fmt.eprintfln("expert hit rate %.2f%% (%d/%d); CPU: %d experts in %d layer calls, %.1f us/call; %d cache swaps",
 		100 * f64(m.hits) / f64(max(m.lookups, 1)), m.hits, m.lookups, ex, ly, f64(ns) / 1000 / f64(max(ly, 1)), m.swaps)
+	if m.la_on do fmt.eprintfln("lookahead: %d prefetched, %d hits (%.1f%%); %d predicted, %d late or unused, %d skipped (no free copy buffer)",
+		m.la_prefetched, m.la_hits, 100 * f64(m.la_hits) / f64(max(m.la_prefetched, 1)), m.la_pred, m.la_late, m.la_skipped)
 	ph: [5]u64
 	qx_cpu_phases(&ph)
 	d := 1000 * f64(max(ly, 1))
@@ -1568,13 +2000,15 @@ cmd_qx_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	m: QxModel
 	if os.get_env("GOJO_PROF", context.temp_allocator) != "" do core.prof.enabled = true
 	n_ctx := a.n_ctx > 0 ? a.n_ctx : 4096
-	if !qx_load(&m, ctx, a.model, u32(n_ctx), a.cache_mib, a.threads, qx_ubatch(a), a.draft > 0 || os.get_env("GOJO_MTP_LOAD", context.temp_allocator) != "") do return
+	eff_draft := a.draft > 0 ? a.draft : (a.draft_model != "" ? 3 : 0)
+	want_mtp := eff_draft > 0 || os.get_env("GOJO_MTP_LOAD", context.temp_allocator) != ""
+	if !qx_load(&m, ctx, a.model, u32(n_ctx), a.cache_mib, a.threads, qx_ubatch(a), want_mtp, want_mtp ? a.draft_model : "") do return
 	defer qx_destroy(&m)
 	prompt := qx_read_tokens(a)
 	use_pf := os.get_env("GOJO_PF_OFF", context.temp_allocator) == "" 
 	if len(prompt) == 0 do prompt = []i32{9707}
 	reps := max(a.reps, 1)
-	draft := min(a.draft, QX_TMAX - 1)
+	draft := min(eff_draft, QX_TMAX - 1)
 	if draft > 0 && m.n_moe == m.n_layer {fmt.eprintln("the model has no MTP block: plain decode"); draft = 0}
 	if os.get_env("GOJO_SPEC_CHECK", context.temp_allocator) != "" {
 		// teacher-forced: the same tokens as single steps vs QX_TMAX-token steps keeping 1..T of each (rollback)
@@ -1861,6 +2295,8 @@ qx_prof_report :: proc(m: ^QxModel) {
 
 
 SPV_QX_MM :: #load("../../build/shaders/qwen4exp_mm.spv")
+SPV_QX_MM_GSQ :: #load("../../build/shaders/qwen4exp_mm_gsq.spv")
+SPV_QX_MM_IQ  :: #load("../../build/shaders/qwen4exp_mm_iq.spv")
 SPV_QX_B_INIT :: #load("../../build/shaders/qwen4exp_b_init.spv")
 SPV_QX_B_HC_PRE :: #load("../../build/shaders/qwen4exp_b_hc_pre.spv")
 SPV_QX_B_CVT :: #load("../../build/shaders/qwen4exp_b_cvt.spv")
@@ -1880,8 +2316,6 @@ SPV_QX_B_PULL_COPY :: #load("../../build/shaders/qwen4exp_b_pull_copy.spv")
 SPV_QX_B_MTP_IN :: #load("../../build/shaders/qwen4exp_b_mtp_in.spv")
 
 QX_LM_ROWS :: 64 // LM-head rows per GEMM when every row's logits are requested
-QX_LO_LD :: 272  // row stride of the hyper-connection low-rank output (260 used: 256 bottleneck + 4 inject)
-QX_SEL_LD :: 28  // per-token routing record: ids 8, weights 8, rows 8, shared gate
 
 QxBatch :: struct {
 	ub, rows, g_rows: u32,
@@ -1927,7 +2361,7 @@ qx_batch_stage :: proc(m: ^QxModel) {
 	b := &m.pf
 	ctx := m.ctx
 	if v := os.get_env("GOJO_STAGE_MIB", context.temp_allocator); v != "" do QX_STAGE_MIB = core.atoi(v)
-	for L in m.layers do b.slot_bytes = max(b.slot_bytes, L.rec)
+	for L in m.layers do if !L.vram do b.slot_bytes = max(b.slot_bytes, L.rec)
 	b.n_stage = (QX_STAGE_MIB << 20) / b.slot_bytes
 	nl := m.n_moe
 	b.ring_start = make([]int, nl)
@@ -2070,61 +2504,65 @@ qx_batch_layout :: proc(m: ^QxModel, o: ^u32, ub: u32) {
 	b.ub = ub
 	b.rows = (ub + 127) / 128 * 128
 	R := b.rows
-	b.g_rows = 8 * R + QX_NE * 16 + 128
-	b.r = A(o, R * 8192)
-	b.xn = A(o, R * 8192)
-	b.xnh = A(o, R * 4096)
-	b.lo = A(o, R * QX_LO_LD)
-	b.loh = A(o, R * 128)
+	E, HCE, FE := u32(QX_E), u32(QX_HC * QX_E), u32(QX_FE)
+	gdn_v := u32(QX_NV * 128)
+	gdn_ch := u32(2 * QX_NK * 128) + gdn_v
+	b.g_rows = u32(QX_TOPK) * R + u32(QX_NE * 16) + 128
+	b.r = A(o, R * HCE)
+	b.xn = A(o, R * HCE)
+	b.xnh = A(o, R * HCE / 2)
+	b.lo = A(o, R * u32(QX_LO_LD))
+	b.loh = A(o, R * u32(QX_HCLR) / 2)
 	// gate (hyper-connection gates) / cv (GDN conv output) / xg + hg (gathered expert inputs / hidden): never live together
-	u2 := max(R * 8192, b.g_rows * 1024 + b.g_rows * 256)
+	u2 := max(R * max(HCE, gdn_ch), b.g_rows * (E / 2) + b.g_rows * (FE / 2))
 	b.gate = A(o, u2)
 	b.cv = b.gate
 	b.xg = b.gate
-	b.hg = b.xg + b.g_rows * 1024
-	b.mixh = A(o, R * 1024)
+	b.hg = b.xg + b.g_rows * (E / 2)
+	b.mixh = A(o, R * E / 2)
 	// big (token-mixer projections) / yg (expert outputs) / PLE key, value, conv input / inputs / LM-head rows
-	u1 := max(R * 12288, b.g_rows * QX_E, R * (8192 + 2048 + 8192), R * 4096, QX_LM_ROWS * u32(m.n_vocab))
+	qkv_n := u32(QX_NH * 512 + 2 * QX_NKV * 256)
+	u1 := max(R * max(qkv_n, gdn_ch + gdn_v), b.g_rows * E, R * (2 * HCE + E), R * 2 * E, QX_LM_ROWS * u32(m.n_vocab))
 	b.big = A(o, u1)
 	b.yg = b.big
-	b.inp = A(o, (R + 1) * 4096) // the inputs, + the next token's row (the MTP block pairs row q with token q + 1)
+	b.inp = A(o, (R + 1) * 2 * E) // the inputs, + the next token's row (the MTP block pairs row q with token q + 1)
 	b.lm = b.big
 	b.pkey = b.big
-	b.pval = b.pkey + R * 8192
-	b.xc = b.pval + R * 2048
-	b.ba = A(o, R * 64)
-	b.gdnh = A(o, R * 2048)
-	b.blk = A(o, R * QX_E)
-	b.rlog = A(o, R * QX_LO_LD)
-	b.sel = A(o, R * QX_SEL_LD)
-	b.cnt = A(o, u32(m.n_moe) * 512)
-	b.jobs = A(o, 320)
-	b.shh = A(o, R * 256)
-	b.ysh = A(o, R * QX_E)
-	b.pleh = A(o, R * 1024)
+	b.pval = b.pkey + R * HCE
+	b.xc = b.pval + R * E
+	b.ba = A(o, R * u32(2 * QX_NV))
+	b.gdnh = A(o, R * max(u32(QX_NH * 256), gdn_v) / 2)
+	b.blk = A(o, R * E)
+	b.rlog = A(o, R * u32(QX_RLOG_LD))
+	b.sel = A(o, R * u32(QX_SEL_LD))
+	b.cnt = A(o, u32(m.n_moe) * u32(2 * QX_NE))
+	b.jobs = A(o, u32(QX_NE + 64))
+	b.shh = A(o, R * FE / 2)
+	b.ysh = A(o, R * E)
+	b.pleh = A(o, R * E / 2)
 }
 
 qx_batch_init :: proc(m: ^QxModel) {
 	c := m.ctx
 	b := &m.pf
 	b.acc16 = os.get_env("GOJO_PF_ACC32", context.temp_allocator) != "" ? 0 : 1
-	b.init = core.pipeline_create(c, "pf_init", SPV_QX_B_INIT, nil, 32)
-	b.hc_pre = core.pipeline_create(c, "pf_hc_pre", SPV_QX_B_HC_PRE, nil, 32)
-	b.cvt = core.pipeline_create(c, "pf_cvt", SPV_QX_B_CVT, nil, 32)
-	b.hc_mix = core.pipeline_create(c, "pf_hc_mix", SPV_QX_B_HC_MIX, nil, 32)
-	b.hc_post = core.pipeline_create(c, "pf_hc_post", SPV_QX_B_HC_POST, nil, 32)
-	b.gdn_conv = core.pipeline_create(c, "pf_gdn_conv", SPV_QX_B_GDN_CONV, nil, 32)
-	b.gdn = core.pipeline_create(c, "pf_gdn", SPV_QX_B_GDN, nil, 32)
-	b.attn_prep = core.pipeline_create(c, "pf_attn_prep", SPV_QX_B_ATTN_PREP, nil, 32)
-	b.attn = core.pipeline_create(c, "pf_attn", SPV_QX_B_ATTN, nil, 32)
-	b.router = core.pipeline_create(c, "pf_router", SPV_QX_B_ROUTER, nil, 32)
-	b.gather = core.pipeline_create(c, "pf_gather", SPV_QX_B_GATHER, nil, 32)
-	b.combine = core.pipeline_create(c, "pf_combine", SPV_QX_B_COMBINE, nil, 32)
-	b.ple_a = core.pipeline_create(c, "pf_ple_a", SPV_QX_B_PLE_A, nil, 32)
-	b.ple_b = core.pipeline_create(c, "pf_ple_b", SPV_QX_B_PLE_B, nil, 32)
-	b.pull_assign = core.pipeline_create(c, "pf_pull_assign", SPV_QX_B_PULL_ASSIGN, nil, 32)
-	b.pull_copy = core.pipeline_create(c, "pf_pull_copy", SPV_QX_B_PULL_COPY, nil, 32)
-	b.mtp_in = core.pipeline_create(c, "pf_mtp_in", SPV_QX_B_MTP_IN, nil, 32)
+	b.init = qx_pipe(c, "pf_init", SPV_QX_B_INIT, nil, 32)
+	b.hc_pre = qx_pipe(c, "pf_hc_pre", SPV_QX_B_HC_PRE, nil, 32)
+	b.cvt = qx_pipe(c, "pf_cvt", SPV_QX_B_CVT, nil, 32)
+	b.hc_mix = qx_pipe(c, "pf_hc_mix", SPV_QX_B_HC_MIX, nil, 32)
+	b.hc_post = qx_pipe(c, "pf_hc_post", SPV_QX_B_HC_POST, nil, 32)
+	b.gdn_conv = qx_pipe(c, "pf_gdn_conv", SPV_QX_B_GDN_CONV, nil, 32)
+	b.gdn = qx_pipe(c, "pf_gdn", SPV_QX_B_GDN, nil, 32)
+	b.attn_prep = qx_pipe(c, "pf_attn_prep", SPV_QX_B_ATTN_PREP, nil, 32)
+	b.attn = qx_pipe(c, "pf_attn", SPV_QX_B_ATTN, nil, 32)
+	b.router = qx_pipe(c, "pf_router", SPV_QX_B_ROUTER, nil, 32)
+	b.gather = qx_pipe(c, "pf_gather", SPV_QX_B_GATHER, nil, 32)
+	b.combine = qx_pipe(c, "pf_combine", SPV_QX_B_COMBINE, nil, 32)
+	b.ple_a = qx_pipe(c, "pf_ple_a", SPV_QX_B_PLE_A, nil, 32)
+	b.ple_b = qx_pipe(c, "pf_ple_b", SPV_QX_B_PLE_B, nil, 32)
+	b.pull_assign = qx_pipe(c, "pf_pull_assign", SPV_QX_B_PULL_ASSIGN, nil, 32)
+	b.pull_copy = qx_pipe(c, "pf_pull_copy", SPV_QX_B_PULL_COPY, nil, 32)
+	b.mtp_in = qx_pipe(c, "pf_mtp_in", SPV_QX_B_MTP_IN, nil, 32)
 	b.pull = os.get_env("GOJO_PF_COPY", context.temp_allocator) != "engine"
 	// every GEMM pipeline the graph uses, so the first prefill compiles nothing
 	for &L in m.layers {
@@ -2137,7 +2575,7 @@ qx_batch_init :: proc(m: ^QxModel) {
 	if m.n_moe > m.n_layer do mm_pipe(m, m.nx.eh_proj.type, 0, 0, QX_MM_DENSE_FM)
 	b.store_addr = make([]u64, m.n_moe)
 	for li in 0 ..< m.n_moe do b.store_addr[li] = core.buffer_address(c, m.store[li])
-	b.inbuf = core.buffer_create(c, int(b.ub + 1) * 4096 * 4, .Host)
+	b.inbuf = core.buffer_create(c, int(b.ub + 1) * 2 * QX_E * 4, .Host)
 	b.cb = core.cmd_alloc(c)
 }
 
@@ -2150,7 +2588,10 @@ mm_pipe :: proc(m: ^QxModel, type, epi, mode, fm: u32, type1: u32 = 0) -> core.P
 	t1 := type1 == 0 ? type : type1 // EPI 2: the up rows' type when it differs from the gate's
 	key := u64(type) << 32 | u64(epi) << 16 | u64(mode) << 8 | u64(fm) | u64(t1) << 48
 	if p, ok := b.mm[key]; ok do return p
-	p := core.pipeline_create(m.ctx, fmt.aprintf("pf_mm_t%d%s_e%d%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", epi, mode == 1 ? "_exp" : ""), SPV_QX_MM, {epi, b.acc16, 2, type, fm, 128, 4, mode, t1}, 32)
+	is_iq :: proc(t: u32) -> bool {return t == 16 || t == 17 || t == 18 || t == 21 || t == 22}
+	is_gsq :: proc(t: u32) -> bool {return t == 2 || t == 10 || t == 11 || t == 20 || t == 42 || t == 43}
+	spv := (is_iq(type) || (epi == 2 && is_iq(t1))) ? SPV_QX_MM_IQ : (is_gsq(type) || (epi == 2 && is_gsq(t1))) ? SPV_QX_MM_GSQ : SPV_QX_MM
+	p := qx_pipe(m.ctx, fmt.aprintf("pf_mm_t%d%s_e%d%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", epi, mode == 1 ? "_exp" : ""), spv, {epi, b.acc16, 2, type, fm, 128, 4, mode, t1}, 32)
 	b.mm[key] = p
 	return p
 }
@@ -2195,19 +2636,19 @@ pf_gemm :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, epi, M, a_h, lda, c_
 pf_gemm_exp :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, gu: bool, n, a_h, lda, c_off, ldc: u32) {
 	b := &m.pf
 	ex := &m.layers[il].ex
-	K: u32 = gu ? QX_E : QX_FE
-	N: u32 = gu ? QX_FE : QX_E
+	K: u32 = u32(gu ? QX_E : QX_FE)
+	N: u32 = u32(gu ? QX_FE : QX_E)
 	f0 := gu ? ex.gate : ex.down
 	f1 := ex.up
-	cnt := b.cnt + u32(il) * 512
-	tbl := b.ptbl + u32(il) * QX_NE
+	cnt := b.cnt + u32(il * 2 * QX_NE)
+	tbl := b.ptbl + u32(il * QX_NE)
 	push := [24]u32{0, 0, 0, N, K, a_h, lda, c_off, ldc, cnt, tbl, 0, f0.qs, f0.qh, f0.meta, f0.d2, f1.qs, f1.qh, f1.meta, f1.d2, core.f32w(1), 0, 0, 0}
 	t := gu ? ex.gu_t : ex.dn_t
 	t1 := gu ? ex.up_t : 0
 	epi: u32 = gu ? 2 : 0
 	cols := gu ? 2 * N : N
 	bm := u32(16 * QX_MM_EXP_FM * 2)
-	core.cmd_dispatch(cb, m.ctx, mm_pipe(m, t, epi, 1, QX_MM_EXP_FM, t1), cols / 128, (n + bm - 1) / bm, QX_NE, push[:])
+	core.cmd_dispatch(cb, m.ctx, mm_pipe(m, t, epi, 1, QX_MM_EXP_FM, t1), cols / 128, (n + bm - 1) / bm, u32(QX_NE), push[:])
 	core.cmd_barrier(cb)
 }
 
@@ -2218,13 +2659,14 @@ pf_mix :: proc(m: ^QxModel, cb: vk.CommandBuffer, n: u32, norm: u32, di, up: QMa
 	pp := [5]u32{b.r, norm, b.xn, b.xnh * 2, core.f32w(m.eps)}
 	core.cmd_dispatch(cb, c, b.hc_pre, QX_HC, n, 1, pp[:])
 	core.cmd_barrier(cb)
-	pf_gemm(m, cb, di, 0, n, b.xnh * 2, 8192, b.lo, QX_LO_LD, 1.0 / QX_HC)
-	pv := [8]u32{b.lo, QX_LO_LD, b.loh * 2, 256, 256, 256, 0, 0}
-	core.cmd_dispatch(cb, c, b.cvt, 1, n, 1, pv[:])
+	hclr := u32(QX_HCLR)
+	pf_gemm(m, cb, di, 0, n, b.xnh * 2, u32(QX_HC * QX_E), b.lo, u32(QX_LO_LD), 1.0 / QX_HC)
+	pv := [8]u32{b.lo, u32(QX_LO_LD), b.loh * 2, hclr, hclr, hclr, 0, 0}
+	core.cmd_dispatch(cb, c, b.cvt, (hclr + 255) / 256, n, 1, pv[:])
 	core.cmd_barrier(cb)
-	pf_gemm(m, cb, up, 0, n, b.loh * 2, 256, b.gate, 8192)
+	pf_gemm(m, cb, up, 0, n, b.loh * 2, hclr, b.gate, u32(QX_HC * QX_E))
 	pm := [4]u32{b.xn, b.gate, b.mixh * 2, 0}
-	core.cmd_dispatch(cb, c, b.hc_mix, QX_E / 256, n, 1, pm[:])
+	core.cmd_dispatch(cb, c, b.hc_mix, u32(QX_E / 256), n, 1, pm[:])
 	core.cmd_barrier(cb)
 }
 
@@ -2251,12 +2693,12 @@ qx_record_batch :: proc(m: ^QxModel, n: u32, all_logits: bool, segs: ^[dynamic]Q
 		core.prof.n = 1
 	}
 	{
-		region := vk.BufferCopy{srcOffset = 0, dstOffset = vk.DeviceSize(b.inp) * 4, size = vk.DeviceSize(n + 1) * 4096 * 4}
+		region := vk.BufferCopy{srcOffset = 0, dstOffset = vk.DeviceSize(b.inp) * 4, size = vk.DeviceSize(n + 1) * vk.DeviceSize(2 * QX_E * 4)}
 		vk.CmdCopyBuffer(cb, b.inbuf.buf, m.acts.buf, 1, &region)
-		vk.CmdFillBuffer(cb, m.acts.buf, vk.DeviceSize(b.cnt) * 4, vk.DeviceSize(m.n_moe * 512 * 4), 0)
+		vk.CmdFillBuffer(cb, m.acts.buf, vk.DeviceSize(b.cnt) * 4, vk.DeviceSize(m.n_moe * 2 * QX_NE * 4), 0)
 		core.cmd_barrier(cb)
 		pi := [4]u32{b.inp, b.r, b.pleh * 2, 0}
-		core.cmd_dispatch(cb, c, b.init, QX_E / 256, n, 1, pi[:])
+		core.cmd_dispatch(cb, c, b.init, u32(QX_E / 256), n, 1, pi[:])
 		core.cmd_barrier(cb)
 	}
 	for il in 0 ..< b.nl {
@@ -2267,56 +2709,58 @@ qx_record_batch :: proc(m: ^QxModel, n: u32, all_logits: bool, segs: ^[dynamic]Q
 			pi := [8]u32{b.r, b.inp, b.big * 2, m.nx.hnorm, m.nx.enorm, 0, 0, core.f32w(m.eps)}
 			core.cmd_dispatch(cb, c, b.mtp_in, 1, n, 1, pi[:])
 			core.cmd_barrier(cb)
-			pf_gemm(m, cb, m.nx.eh_proj, 0, 4 * n, b.big * 2, 4096, b.r, QX_E)
+			pf_gemm(m, cb, m.nx.eh_proj, 0, 4 * n, b.big * 2, u32(2 * QX_E), b.r, u32(QX_E))
 		}
 		pos_add: u32 = il == m.n_layer ? 1 : 0
 		if L.is_ple {
-			pf_gemm(m, cb, L.ple_key, 0, n, b.pleh * 2, QX_E, b.pkey, 8192)
-			pf_gemm(m, cb, L.ple_value, 0, n, b.pleh * 2, QX_E, b.pval, QX_E)
+			pf_gemm(m, cb, L.ple_key, 0, n, b.pleh * 2, u32(QX_E), b.pkey, u32(QX_HC * QX_E))
+			pf_gemm(m, cb, L.ple_value, 0, n, b.pleh * 2, u32(QX_E), b.pval, u32(QX_E))
 			pa := [8]u32{b.pkey, b.pval, b.r, L.ple_nk, L.ple_nq, L.ple_nc, b.xc, core.f32w(m.eps)}
 			core.cmd_dispatch(cb, c, b.ple_a, QX_HC, n, 1, pa[:])
 			core.cmd_barrier(cb)
 			pb := [8]u32{b.xc, b.r, L.ple_conv, L.ple_hist, n, 0, 0, 0}
-			core.cmd_dispatch(cb, c, b.ple_b, 8192 / 256, 1, 1, pb[:])
+			core.cmd_dispatch(cb, c, b.ple_b, u32(QX_HC * QX_E / 256), 1, 1, pb[:])
 			core.cmd_barrier(cb)
 		}
 		// token mixer
 		pf_mix(m, cb, n, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up)
 		if L.is_attn {
-			pf_gemm(m, cb, L.qkv, 0, n, b.mixh * 2, QX_E, b.big, 9216)
+			pf_gemm(m, cb, L.qkv, 0, n, b.mixh * 2, u32(QX_E), b.big, u32(QX_NH * 512 + 2 * QX_NKV * 256))
 			pp := [12]u32{b.big, L.q_norm, L.k_norm, L.k_off, L.v_off, m.n_ctx, pos_add, 0, core.f32w(m.rope_base), core.f32w(m.eps), core.f32w(1.0 / 16.0), 0}
-			core.cmd_dispatch(cb, c, b.attn_prep, 2, n, 1, pp[:])
+			core.cmd_dispatch(cb, c, b.attn_prep, u32(QX_NKV), n, 1, pp[:])
 			core.cmd_barrier(cb)
 			pa := [8]u32{b.big, L.k_off, L.v_off, m.n_ctx, b.gdnh * 2, pos_add, 0, 0}
-			core.cmd_dispatch(cb, c, b.attn, 2, n, 1, pa[:])
+			core.cmd_dispatch(cb, c, b.attn, u32(QX_NKV), n, 1, pa[:])
 			core.cmd_barrier(cb)
-			pf_gemm(m, cb, L.wo, 0, n, b.gdnh * 2, 4096, b.blk, QX_E)
+			pf_gemm(m, cb, L.wo, 0, n, b.gdnh * 2, u32(QX_NH * 256), b.blk, u32(QX_E))
 		} else {
-			pf_gemm(m, cb, L.qkvz, 0, n, b.mixh * 2, QX_E, b.big, 12288)
-			pf_gemm(m, cb, L.ba, 0, n, b.mixh * 2, QX_E, b.ba, 64)
+			gdn_v := u32(QX_NV * 128)
+			gdn_ch := u32(2 * QX_NK * 128) + gdn_v
+			pf_gemm(m, cb, L.qkvz, 0, n, b.mixh * 2, u32(QX_E), b.big, gdn_ch + gdn_v)
+			pf_gemm(m, cb, L.ba, 0, n, b.mixh * 2, u32(QX_E), b.ba, u32(2 * QX_NV))
 			pv := [8]u32{b.big, L.conv_w, L.conv_state, b.cv, n, 0, 0, 0}
-			core.cmd_dispatch(cb, c, b.gdn_conv, 8192 / 256, 1, 1, pv[:])
+			core.cmd_dispatch(cb, c, b.gdn_conv, gdn_ch / 256, 1, 1, pv[:])
 			core.cmd_barrier(cb)
 			pg := [12]u32{b.big, b.ba, b.cv, n, L.dt, L.ssm_a, L.ssm_norm, L.gdn_state, b.gdnh * 2, 0, 0, core.f32w(m.eps)}
-			core.cmd_dispatch(cb, c, b.gdn, 32, 1, 1, pg[:])
+			core.cmd_dispatch(cb, c, b.gdn, u32(QX_NV), 1, 1, pg[:])
 			core.cmd_barrier(cb)
-			pf_gemm(m, cb, L.ssm_out, 0, n, b.gdnh * 2, 4096, b.blk, QX_E)
+			pf_gemm(m, cb, L.ssm_out, 0, n, b.gdnh * 2, gdn_v, b.blk, u32(QX_E))
 		}
-		ph := [4]u32{b.r, b.blk, b.lo + 256, QX_LO_LD}
-		core.cmd_dispatch(cb, c, b.hc_post, QX_E / 256, n, 1, ph[:])
+		ph := [4]u32{b.r, b.blk, b.lo + u32(QX_HCLR), u32(QX_LO_LD)}
+		core.cmd_dispatch(cb, c, b.hc_post, u32(QX_E / 256), n, 1, ph[:])
 		core.cmd_barrier(cb)
 		// MoE
 		pf_mix(m, cb, n, L.hc_ffn_norm, L.hc_ffn_di, L.hc_ffn_up)
-		cnt := b.cnt + u32(il) * 512
-		pf_gemm(m, cb, L.router16, 0, n, b.mixh * 2, QX_E, b.rlog, QX_LO_LD)
-		pr := [4]u32{b.rlog, QX_LO_LD, b.sel, cnt}
+		cnt := b.cnt + u32(il * 2 * QX_NE)
+		pf_gemm(m, cb, L.router16, 0, n, b.mixh * 2, u32(QX_E), b.rlog, u32(QX_RLOG_LD))
+		pr := [4]u32{b.rlog, u32(QX_RLOG_LD), b.sel, cnt}
 		core.cmd_dispatch(cb, c, b.router, n, 1, 1, pr[:])
 		core.cmd_barrier(cb)
 		pgt := [4]u32{b.mixh * 2, b.xg * 2, b.sel, cnt}
 		core.cmd_dispatch(cb, c, b.gather, n, 1, 1, pgt[:])
 		core.cmd_barrier(cb)
 		if b.pull && b.n_stage > 0 {
-			ltbl := u32(il) * QX_NE
+			ltbl := u32(il * QX_NE)
 			pa := [8]u32{cnt, b.src_tbl + ltbl, b.ptbl + ltbl, b.ring_tbl, u32(b.n_stage), b.jobs, 0, 0}
 			core.cmd_dispatch(cb, c, b.pull_assign, 1, 1, 1, pa[:])
 			core.cmd_barrier(cb)
@@ -2324,8 +2768,8 @@ qx_record_batch :: proc(m: ^QxModel, n: u32, all_logits: bool, segs: ^[dynamic]Q
 			core.cmd_dispatch(cb, c, b.pull_copy, 512, 1, 1, pc[:])
 			core.cmd_barrier(cb)
 		}
-		pf_gemm(m, cb, L.sh_gu, 2, n, b.mixh * 2, QX_E, b.shh * 2, QX_FE)
-		pf_gemm(m, cb, L.sh_down, 0, n, b.shh * 2, QX_FE, b.ysh, QX_E)
+		pf_gemm(m, cb, L.sh_gu, 2, n, b.mixh * 2, u32(QX_E), b.shh * 2, u32(QX_FE))
+		pf_gemm(m, cb, L.sh_down, 0, n, b.shh * 2, u32(QX_FE), b.ysh, u32(QX_E))
 		if b.ring_n[il] > 0 {
 			// transfer segment: this layer's staged experts into their ring slots
 			tc := b.tcb[il]
@@ -2343,19 +2787,19 @@ qx_record_batch :: proc(m: ^QxModel, n: u32, all_logits: bool, segs: ^[dynamic]Q
 			split(b, segs, &cb, &nseg, b.tval + u64(il) + 1, c)
 		}
 		segs[len(segs) - 1].sig_c = b.cval + u64(il) + 1
-		pf_gemm_exp(m, cb, il, true, n, b.xg * 2, QX_E, b.hg * 2, QX_FE)
-		pf_gemm_exp(m, cb, il, false, n, b.hg * 2, QX_FE, b.yg, QX_E)
+		pf_gemm_exp(m, cb, il, true, n, b.xg * 2, u32(QX_E), b.hg * 2, u32(QX_FE))
+		pf_gemm_exp(m, cb, il, false, n, b.hg * 2, u32(QX_FE), b.yg, u32(QX_E))
 		// the ring slots are free once the expert GEMMs are done: end the segment here (it signals)
 		split(b, segs, &cb, &nseg, 0, c)
-		pc := [8]u32{b.yg, b.ysh, b.sel, cnt, b.r, b.lo + 256, QX_LO_LD, 0}
-		core.cmd_dispatch(cb, c, b.combine, QX_E / 256, n, 1, pc[:])
+		pc := [8]u32{b.yg, b.ysh, b.sel, cnt, b.r, b.lo + u32(QX_HCLR), u32(QX_LO_LD), 0}
+		core.cmd_dispatch(cb, c, b.combine, u32(QX_E / 256), n, 1, pc[:])
 		core.cmd_barrier(cb)
 		if m.fw.loaded && il < m.n_layer {
-			core.freeweights_apply(&m.fw, cb, c, il, b.r, QX_E, n * QX_HC)
+			core.freeweights_apply(&m.fw, cb, c, il, b.r, u32(QX_E), n * QX_HC)
 		}
 	}
 	if b.nl == m.n_layer do qx_record_batch_head(m, cb, n, all_logits)
-	region := vk.BufferCopy{srcOffset = vk.DeviceSize(b.cnt) * 4, dstOffset = vk.DeviceSize(b.io_cnt) * 4, size = vk.DeviceSize(m.n_moe * 512 * 4)}
+	region := vk.BufferCopy{srcOffset = vk.DeviceSize(b.cnt) * 4, dstOffset = vk.DeviceSize(b.io_cnt) * 4, size = vk.DeviceSize(m.n_moe * 2 * QX_NE * 4)}
 	vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &region)
 	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE, .SHADER_WRITE}, dstAccessMask = {.HOST_READ}}
 	vk.CmdPipelineBarrier(cb, {.TRANSFER, .COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
@@ -2371,7 +2815,8 @@ qx_record_batch_head :: proc(m: ^QxModel, cb: vk.CommandBuffer, n: u32, all_logi
 	if !all_logits {
 		// the last token's streams through the decode head
 		// (and into hbuf row 0: the MTP block's first draft pairs it with the next token)
-		regions := [2]vk.BufferCopy{{srcOffset = vk.DeviceSize(b.r + (n - 1) * 8192) * 4, dstOffset = vk.DeviceSize(a.r) * 4, size = 8192 * 4}, {srcOffset = vk.DeviceSize(b.r + (n - 1) * 8192) * 4, dstOffset = vk.DeviceSize(a.hbuf) * 4, size = 8192 * 4}}
+		hce := u32(QX_HC * QX_E)
+		regions := [2]vk.BufferCopy{{srcOffset = vk.DeviceSize(b.r + (n - 1) * hce) * 4, dstOffset = vk.DeviceSize(a.r) * 4, size = vk.DeviceSize(hce) * 4}, {srcOffset = vk.DeviceSize(b.r + (n - 1) * hce) * 4, dstOffset = vk.DeviceSize(a.hbuf) * 4, size = vk.DeviceSize(hce) * 4}}
 		vk.CmdCopyBuffer(cb, m.acts.buf, m.acts.buf, 2, &regions[0])
 		core.cmd_barrier(cb)
 		qx_record_head(m, cb)
@@ -2379,15 +2824,15 @@ qx_record_batch_head :: proc(m: ^QxModel, cb: vk.CommandBuffer, n: u32, all_logi
 		pp := [5]u32{b.r, m.hc_head_norm, b.xn, b.xnh * 2, core.f32w(m.eps)}
 		core.cmd_dispatch(cb, c, b.hc_pre, QX_HC, n, 1, pp[:])
 		core.cmd_barrier(cb)
-		pf_gemm(m, cb, m.hc_head_down, 1, n, b.xnh * 2, 8192, b.loh * 2, 256, 1.0 / QX_HC, 256)
-		pf_gemm(m, cb, m.hc_head_up, 0, n, b.loh * 2, 256, b.gate, 8192)
+		pf_gemm(m, cb, m.hc_head_down, 1, n, b.xnh * 2, u32(QX_HC * QX_E), b.loh * 2, u32(QX_HCLR), 1.0 / QX_HC, u32(QX_HCLR))
+		pf_gemm(m, cb, m.hc_head_up, 0, n, b.loh * 2, u32(QX_HCLR), b.gate, u32(QX_HC * QX_E))
 		pm := [4]u32{b.xn, b.gate, b.mixh * 2, 0}
-		core.cmd_dispatch(cb, c, b.hc_mix, QX_E / 256, n, 1, pm[:])
+		core.cmd_dispatch(cb, c, b.hc_mix, u32(QX_E / 256), n, 1, pm[:])
 		core.cmd_barrier(cb)
 		nv := u32(m.n_vocab)
 		for r0: u32 = 0; r0 < n; r0 += QX_LM_ROWS {
 			rows := min(QX_LM_ROWS, n - r0)
-			pf_gemm(m, cb, m.output, 0, rows, b.mixh * 2 + r0 * QX_E, QX_E, b.lm, nv)
+			pf_gemm(m, cb, m.output, 0, rows, b.mixh * 2 + r0 * u32(QX_E), u32(QX_E), b.lm, nv)
 			region := vk.BufferCopy{srcOffset = vk.DeviceSize(b.lm) * 4, dstOffset = vk.DeviceSize(r0) * vk.DeviceSize(nv) * 4, size = vk.DeviceSize(rows) * vk.DeviceSize(nv) * 4}
 			vk.CmdCopyBuffer(cb, m.acts.buf, b.all_out.buf, 1, &region)
 			core.cmd_barrier(cb)
@@ -2446,12 +2891,12 @@ qx_prefill :: proc(m: ^QxModel, toks: []i32, all_logits := false) -> []f32 {
 		}
 		for i in 0 ..< int(n) {
 			t := toks[start + i]
-			qx_inputs(m, t, inp[i * 4096:], inp[i * 4096 + QX_E:])
+			qx_inputs(m, t, inp[i * 2 * QX_E:], inp[i * 2 * QX_E + QX_E:])
 			append(&m.hist, t)
 		}
 		// the next token's embedding (the MTP block's last row; unknown after the prompt: that row's KV is rewritten
 		// by the first draft)
-		if b.nl > m.n_layer && start + int(n) < len(toks) do qx_emb_row(m, toks[start + int(n)], inp[int(n) * 4096:])
+		if b.nl > m.n_layer && start + int(n) < len(toks) do qx_emb_row(m, toks[start + int(n)], inp[int(n) * 2 * QX_E:])
 		p := m.params.mapped
 		(cast(^u32)&p[0])^ = m.pos
 		(cast(^u32)&p[4])^ = n
@@ -2466,12 +2911,12 @@ qx_prefill :: proc(m: ^QxModel, toks: []i32, all_logits := false) -> []f32 {
 				if pf_resident(m, il * QX_NE + e) do continue
 				nonres += 1
 				ub_bytes += m.layers[il].rec
-				if io[int(b.io_cnt) + il * 512 + e] > 0 {used += 1; used_bytes += m.layers[il].rec}
+				if io[int(b.io_cnt) + il * 2 * QX_NE + e] > 0 {used += 1; used_bytes += m.layers[il].rec}
 			}
 			fmt.eprintfln("ubatch %d tok: %d/%d non-resident experts used (%.1f / %.1f GB)", n, used, nonres, f64(used_bytes) / 1e9, f64(ub_bytes) / 1e9)
 		}
 		for il in 0 ..< b.nl do for e in 0 ..< QX_NE {
-			cn := io[int(b.io_cnt) + il * 512 + e]
+			cn := io[int(b.io_cnt) + il * 2 * QX_NE + e]
 			w := il * QX_NE + e
 			m.counts[w] += u64(cn)
 			m.lookups += u64(cn)
@@ -2628,6 +3073,8 @@ cmd_qx_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		reset    = proc(ud: rawptr) {qx_reset((^QxModel)(ud))},
 		prefill  = proc(ud: rawptr, toks: []i32) -> i32 {return i32(slice.max_index(qx_prefill((^QxModel)(ud), toks, false)))},
 		decode   = proc(ud: rawptr, id: i32) -> i32 {return i32(slice.max_index(qx_decode((^QxModel)(ud), id)))},
+		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {return qx_prefill((^QxModel)(ud), toks, false)},
+		decode_logits  = proc(ud: rawptr, id: i32) -> []f32 {return qx_decode((^QxModel)(ud), id)},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

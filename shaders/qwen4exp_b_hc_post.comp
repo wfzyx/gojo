@@ -1,5 +1,5 @@
 #version 450
-// Qwen4 prefill: hyper-connection combine, R[tok][s] += 2 sigmoid(inject[tok][s]) * out[tok]. Grid (8, n).
+// Qwen4 prefill: hyper-connection combine, R[tok][s] += 2 sigmoid(inject[tok][s]) * out[tok]. Grid (QE / 256, n).
 #include "common.glsl"
 #include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
@@ -8,5 +8,5 @@ void main() {
     const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x, tok = gl_WorkGroupID.y;
     const float y = act[pc.out_off + tok * QE + i];
     [[unroll]] for (uint s = 0; s < QHC; s++)
-        act[pc.r_off + tok * 8192u + s * QE + i] += 2.0 * sigmoid_f(act[pc.inj_off + tok * pc.inj_ld + s]) * y;
+        act[pc.r_off + tok * QHCE + s * QE + i] += 2.0 * sigmoid_f(act[pc.inj_off + tok * pc.inj_ld + s]) * y;
 }

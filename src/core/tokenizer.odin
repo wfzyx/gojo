@@ -90,7 +90,7 @@ tokenizer_load_from_gguf :: proc(t: ^Tokenizer, g: ^GGUF_File) -> bool {
 	t.bos_id = i32(gguf_u_opt(g, "tokenizer.ggml.bos_token_id", 1))
 	t.eos_id = i32(gguf_u_opt(g, "tokenizer.ggml.eos_token_id", 2))
 	append(&t.stop_ids, t.eos_id)
-	for special in ([]string{"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|endoftext|>", "</s>"}) {
+	for special in ([]string{"<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|endoftext|>", "</s>", "<|eot|>", "<|end_of_text|>", "<|content_model_end_sampling|>"}) {
 		if id, ok := t.token_to_id[special]; ok && !slice.contains(t.stop_ids[:], id) {
 			append(&t.stop_ids, id)
 		}
@@ -183,6 +183,12 @@ tok_encode :: proc(t: ^Tokenizer, text: string, add_bos := false) -> [dynamic]i3
 		"<|im_start|>", "<|im_end|>", "<|startoftext|>", "<|endoftext|>",
 		"<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>",
 		"<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>", "<s>", "</s>",
+		"<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+		"<|start|>", "<|message|>", "<|eot|>", "<|eom|>", "<|end_of_text|>",
+		"<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>",
+		"<|content_text|>", "<|content_thinking|>", "<|content_xml|>", "<|content_image|>",
+		"<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>",
+		"<|end_message|>", "<|content_model_end_sampling|>",
 	}
 	is_bpe := t.model_type == "gpt2" || len(t.merges) > 0
 	rem := text
@@ -247,7 +253,23 @@ ChatMessage :: struct {
 tok_format_chat :: proc(t: ^Tokenizer, msgs: []ChatMessage, allocator := context.temp_allocator) -> string {
 	b: strings.Builder
 	strings.builder_init(&b, allocator)
-	if _, has := t.token_to_id["<|im_start|>"]; has {
+	_, has_ms := t.token_to_id["<|start|>"]
+	_, has_mm := t.token_to_id["<|message|>"]
+	_, has_me := t.token_to_id["<|eot|>"]
+	if has_ms && has_mm && has_me {
+		if _, has_bt := t.token_to_id["<|begin_of_text|>"]; has_bt do strings.write_string(&b, "<|begin_of_text|>")
+		for m in msgs {
+			switch m.role {
+			case "assistant":
+				fmt.sbprintf(&b, "<|start|>assistant to=user<|message|>%s<|eot|>", m.content)
+			case "system", "developer":
+				fmt.sbprintf(&b, "<|start|>system<|message|>%s<|eot|>", m.content)
+			case:
+				fmt.sbprintf(&b, "<|start|>%s<|message|>%s<|eot|>", m.role, m.content)
+			}
+		}
+		strings.write_string(&b, "<|start|>assistant")
+	} else if _, has := t.token_to_id["<|im_start|>"]; has {
 		if _, has_sot := t.token_to_id["<|startoftext|>"]; has_sot do strings.write_string(&b, "<|startoftext|>")
 		for m in msgs {
 			fmt.sbprintf(&b, "<|im_start|>%s\n%s<|im_end|>\n", m.role, m.content)

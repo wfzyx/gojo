@@ -1,0 +1,188 @@
+#version 460
+// nemochonk MQA attention with the lightning indexer (DSA): 16 query heads, 1 KV head, d = 256, NoPE, f16 K/V cache.
+// local_size_x = 256 for every op.
+//   0 KV_WRITE   k, v (256) and the layer-normed indexer key (128) -> f16 cache at slot pos+t          grid (ceil(M*640/256))
+//   1 SCORES     score[t][j] = sum_h relu(q_h . K_j) * w_h  for keys j <= pos+t (only when more than topk are valid)
+//                                                                                                    grid (ceil(max_nv/256), M)
+//   2 TOPK       exact k-th largest score per token by 4-pass 8-bit radix select -> thr[t]             grid (M)
+//   3 ATTN       split-K flash decode over the keys with score >= thr (all keys when <= topk)           grid (n_splits, M)
+//   4 COMBINE    merge the split partials                                                               grid (M)
+// Selection semantics follow ggml_top_k + mask: a key is attended iff it is among the topk best by indexer score
+// (ties at the threshold are all kept; irrelevant except for degenerate score vectors).
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint pos, M, n_ctx;
+    uint q_off, k_off, v_off;
+    uint kv_k, kv_v, kv_idx;       // f16 element offsets in kv[] (multiples of 4)
+    uint iq_off, iw_off, ik_off;   // indexer q [M][512], weights [M][4], normed key [M][128]
+    uint sc_off, thr_off, part_off, out_off;
+    uint topk, n_splits, max_nv;
+    float scale, iw_scale;
+};
+
+const uint HD = 256u;   // head dim
+const uint NH = 16u;    // query heads
+const uint ID = 128u;   // indexer dim
+const uint IH = 4u;     // indexer heads
+
+shared float s_q[IH * ID];
+shared float s_w[IH];
+shared uint  s_hist[256];
+shared uint  s_bin;
+shared uint  s_krem;
+
+uint fkey(float f) {
+    uint u = floatBitsToUint(f);
+    return ((u & 0x80000000u) != 0u) ? ~u : (u | 0x80000000u);
+}
+
+// Split-K factor of one query row (the host dispatches n_splits = the factor of the longest row, or 1 for big batches).
+uint eff_splits(uint nv) {
+    if (n_splits <= 1u) return 1u;
+    if (nv >= 2048u) return 16u;
+    if (nv >= 512u) return 8u;
+    if (nv >= 128u) return 4u;
+    return 1u;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (op == 0u) { // KV_WRITE
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= M * 640u) return;
+        uint t = i / 640u, r = i % 640u;
+        uint slot = pos + t;
+        if (r < 256u)      kv[kv_k + slot * HD + r] = float16_t(act[k_off + t * HD + r]);
+        else if (r < 512u) kv[kv_v + slot * HD + (r - 256u)] = float16_t(act[v_off + t * HD + (r - 256u)]);
+        else               kv[kv_idx + slot * ID + (r - 512u)] = float16_t(act[ik_off + t * ID + (r - 512u)]);
+    } else if (op == 1u) { // SCORES
+        uint t = gl_WorkGroupID.y;
+        uint nv = pos + t + 1u;
+        if (nv <= topk) return;
+        for (uint i = tid; i < IH * ID; i += 256u) s_q[i] = act[iq_off + t * IH * ID + i];
+        if (tid < IH) s_w[tid] = act[iw_off + t * IH + tid] * iw_scale;
+        barrier();
+        uint j = gl_WorkGroupID.x * 256u + tid;
+        if (j >= nv) return;
+        float sc = 0.0;
+        uint kb = (kv_idx + j * ID) / 4u;
+        for (uint h = 0u; h < IH; h++) {
+            float dot = 0.0;
+            for (uint d4 = 0u; d4 < ID / 4u; d4++) {
+                vec4 kk = vec4(kv4[kb + d4]);
+                dot += kk.x * s_q[h * ID + d4 * 4u] + kk.y * s_q[h * ID + d4 * 4u + 1u]
+                     + kk.z * s_q[h * ID + d4 * 4u + 2u] + kk.w * s_q[h * ID + d4 * 4u + 3u];
+            }
+            sc += max(dot, 0.0) * s_w[h];
+        }
+        act[sc_off + t * n_ctx + j] = sc;
+    } else if (op == 2u) { // TOPK
+        uint t = gl_WorkGroupID.x;
+        uint nv = pos + t + 1u;
+        if (nv <= topk) {
+            if (tid == 0u) act_u[thr_off + t] = 0u;
+            return;
+        }
+        uint pbits = 0u, pmask = 0u, krem = topk;
+        for (uint pass = 0u; pass < 4u; pass++) {
+            uint sh = 24u - 8u * pass;
+            s_hist[tid] = 0u;
+            barrier();
+            for (uint j = tid; j < nv; j += 256u) {
+                uint key = fkey(act[sc_off + t * n_ctx + j]);
+                if ((key & pmask) == pbits) atomicAdd(s_hist[(key >> sh) & 255u], 1u);
+            }
+            barrier();
+            if (tid == 0u) {
+                uint cum = 0u, bin = 0u, rem = krem;
+                for (int bb = 255; bb >= 0; bb--) {
+                    uint hc = s_hist[uint(bb)];
+                    if (cum + hc >= krem) { bin = uint(bb); rem = krem - cum; break; }
+                    cum += hc;
+                }
+                s_bin = bin;
+                s_krem = rem;
+            }
+            barrier();
+            pbits |= s_bin << sh;
+            pmask |= 255u << sh;
+            krem = s_krem;
+            barrier();
+        }
+        if (tid == 0u) act_u[thr_off + t] = pbits;
+    } else if (op == 3u) { // ATTN partial
+        uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+        uint nv = pos + t + 1u;
+        // every row splits its keys by its own visible length, so its result does not depend on the other rows of the batch
+        // (a speculative verify row is then bit-identical to the same token decoded alone)
+        uint ns = eff_splits(nv);
+        if (s >= ns) return;
+        uint chunk = (nv + ns - 1u) / ns;
+        uint lo = s * chunk, hi = min(nv, lo + chunk);
+        uint head = tid >> 4u, lane = tid & 15u;
+        bool use_thr = nv > topk;
+        uint thr = use_thr ? act_u[thr_off + t] : 0u;
+        float q[16];
+        [[unroll]] for (uint i = 0u; i < 16u; i++) q[i] = act[q_off + t * NH * HD + head * HD + lane * 16u + i] * scale;
+        float m = -3.0e38, l = 0.0;
+        float acc[16];
+        [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+        for (uint j = lo; j < hi; j++) {
+            if (use_thr && fkey(act[sc_off + t * n_ctx + j]) < thr) continue;
+            uint kb = (kv_k + j * HD) / 4u + lane * 4u;
+            float dot = 0.0;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                vec4 kk = vec4(kv4[kb + i]);
+                dot += kk.x * q[i * 4u] + kk.y * q[i * 4u + 1u] + kk.z * q[i * 4u + 2u] + kk.w * q[i * 4u + 3u];
+            }
+            dot += subgroupShuffleXor(dot, 8u);
+            dot += subgroupShuffleXor(dot, 4u);
+            dot += subgroupShuffleXor(dot, 2u);
+            dot += subgroupShuffleXor(dot, 1u);
+            float mn = max(m, dot);
+            float al = exp(m - mn);
+            float p = exp(dot - mn);
+            l = l * al + p;
+            uint vb = (kv_v + j * HD) / 4u + lane * 4u;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                vec4 vv = vec4(kv4[vb + i]);
+                acc[i * 4u]      = acc[i * 4u]      * al + p * vv.x;
+                acc[i * 4u + 1u] = acc[i * 4u + 1u] * al + p * vv.y;
+                acc[i * 4u + 2u] = acc[i * 4u + 2u] * al + p * vv.z;
+                acc[i * 4u + 3u] = acc[i * 4u + 3u] * al + p * vv.w;
+            }
+            m = mn;
+        }
+        uint pb = part_off + ((t * n_splits + s) * NH + head) * (HD + 2u);
+        if (lane == 0u) { act[pb] = m; act[pb + 1u] = l; }
+        [[unroll]] for (uint i = 0u; i < 16u; i++) act[pb + 2u + lane * 16u + i] = acc[i];
+    } else if (op == 4u) { // COMBINE
+        uint t = gl_WorkGroupID.x;
+        uint head = tid >> 4u, lane = tid & 15u;
+        float mx = -3.0e38;
+        uint ns = eff_splits(pos + t + 1u);
+        for (uint s = 0u; s < ns; s++) {
+            uint pb = part_off + ((t * n_splits + s) * NH + head) * (HD + 2u);
+            if (act[pb + 1u] > 0.0) mx = max(mx, act[pb]);
+        }
+        float l = 0.0;
+        float acc[16];
+        [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+        for (uint s = 0u; s < ns; s++) {
+            uint pb = part_off + ((t * n_splits + s) * NH + head) * (HD + 2u);
+            float ls = act[pb + 1u];
+            if (ls > 0.0) {
+                float f = exp(act[pb] - mx);
+                l += ls * f;
+                [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] += f * act[pb + 2u + lane * 16u + i];
+            }
+        }
+        float inv = l > 0.0 ? 1.0 / l : 0.0;
+        [[unroll]] for (uint i = 0u; i < 16u; i++) act[out_off + t * NH * HD + head * HD + lane * 16u + i] = acc[i] * inv;
+    }
+}

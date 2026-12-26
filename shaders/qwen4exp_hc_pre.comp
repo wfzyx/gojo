@@ -1,5 +1,5 @@
 #version 450
-// Hyper-connection pre-mix, step 1: xn[s] = rmsnorm(R[s]) * w[s] for each of the 4 residual streams (WG = stream).
+// Hyper-connection pre-mix, step 1: xn[s] = rmsnorm(R[s]) * w[s] for each of the QHC residual streams (WG = stream).
 #include "common.glsl"
 #include "moe_common.glsl"
 #include "qwen4exp_common.glsl"
@@ -8,16 +8,16 @@ layout(push_constant) uniform PC { uint r_off, w_off, xn_off, fs; float eps; } p
 shared float red[32];
 void main() {
     const uint s = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, fo = gl_WorkGroupID.z * pc.fs;
-    float v[8];
+    float v[QE / 256u];
     float ss = 0.0;
-    [[unroll]] for (uint i = 0; i < 8; i++) { v[i] = act[pc.r_off + fo + s * QE + t + 256u * i]; ss += v[i] * v[i]; }
+    [[unroll]] for (uint i = 0; i < QE / 256u; i++) { v[i] = act[pc.r_off + fo + s * QE + t + 256u * i]; ss += v[i] * v[i]; }
     ss = subgroupAdd(ss);
     if (gl_SubgroupInvocationID == 0) red[gl_SubgroupID] = ss;
     barrier();
     float tot = 0.0;
     for (uint i = 0; i < gl_NumSubgroups; i++) tot += red[i];
     const float sc = inversesqrt(tot / float(QE) + pc.eps);
-    [[unroll]] for (uint i = 0; i < 8; i++) {
+    [[unroll]] for (uint i = 0; i < QE / 256u; i++) {
         const uint e = s * QE + t + 256u * i;
         act[pc.xn_off + fo + e] = v[i] * sc * w_f32[pc.w_off + e];
     }
