@@ -1,0 +1,172 @@
+#version 460
+// NanoQuant (SamsungLabs, sub-1-bit low-rank binary factorisation) matvec / small-batch matmul.
+//
+//   y = s_post (.) ( U ( s_mid (.) ( V ( s_pre (.) x ) ) ) )          V in {-1,+1}^(r x K), U in {-1,+1}^(N x r)
+//
+// Weights are one self-describing "NANOQUANT" blob (src/core/quant_ext.odin) read through a 64-bit device address.
+// V / U are row-major bit matrices, 32 columns per u32, LSB first (SamsungLabs binary_packer 'lsb_first'):
+// bit 0 -> +1, bit 1 -> -1, i.e. sign = 1.0 - 2.0 * bit (no branch).  Scales are f32.
+//
+// Two dispatches share this file, selected by the `stage` push constant; the r-vector t lives in act[t_off + token * r]:
+//   stage 0:  t[j] = s_mid[j] * sum_k sign(V[j,k]) * s_pre[k] * x[k]       grid (ceil(r / 4), M, 1)
+//             Thread = (bit lane = tid & 31, word slot = tid >> 5).  One packed word is shared by the 32 lanes of a slot
+//             (broadcast load); lane b multiplies the LDS-staged x element 32 * w + b, so LDS reads are bank-conflict
+//             free.  Every thread of the workgroup accumulates into the same 4 rows -> subgroupAdd + one LDS hop.
+//             All global loads of a step are issued before their first use (staging is fully unrolled, the word loop
+//             takes 4 words per step), so the dispatch is bound by memory-level parallelism, not by one load latency.
+//   stage 1:  y[n] = s_post[n] * sum_j sign(U[n,j]) * t[j]                  grid (ceil(N / 64), M, 1)
+//             4 lanes per output row: lane j reads uvec4 (4 words = 128 r) number j, j + 4, ... of the row (the 4 lanes of
+//             a row read 64 contiguous bytes), t is staged in LDS (all lanes of a row read the same address), and the 4
+//             partial sums meet through two subgroupShuffleXor steps.  Ranks that are not a multiple of 128 take the
+//             scalar word path with the same lane split.
+#include "common.glsl"
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WRef  { uint  u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WRef4 { uvec4 u4[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WRefF { float f[]; };
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint  w_lo;
+    uint  w_hi;
+    uint  x_off;
+    uint  y_off;
+    uint  mode;      // 0 = write Y, 2 = Y += (accumulate)
+    float scale;
+    uint  bias_off;
+    uint  t_off;     // f32 offset in act[] of the [M, r] intermediate
+    uint  stage;     // 0 or 1
+    uint  x_stride;  // f32 stride of X per token (0 => K)
+    uint  y_stride;  // f32 stride of Y per token (0 => N)
+};
+
+const uint F_MID = 1u;
+const uint KC = 4096u;           // k per LDS chunk (multiple of 32)
+const uint RP = 4u;              // stage 0 rows per workgroup
+const uint T_MAX = 8192u;        // stage 1 max rank
+
+shared float sx[KC];
+shared float st[T_MAX];
+shared float s_red[RP * 64u];
+
+void main() {
+    uint64_t addr = (uint64_t(w_hi) << 32ul) | uint64_t(w_lo);
+    WRef W = WRef(addr);
+    uint K = W.u[3], N = W.u[4], R = W.u[5], flags = W.u[6];
+    uint o_v = W.u[7] >> 2, o_u = W.u[8] >> 2, o_pre = W.u[9] >> 2, o_mid = W.u[10] >> 2, o_post = W.u[11] >> 2;
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+
+    if (stage == 0u) {
+        uint WK = (K + 31u) >> 5u;
+        uint xs_ = x_stride != 0u ? x_stride : K;
+        uint xb = x_off + tok * xs_;
+        uint r0 = gl_WorkGroupID.x * RP;
+        uint rb0 = o_v + min(r0, R - 1u) * WK, rb1 = o_v + min(r0 + 1u, R - 1u) * WK;
+        uint rb2 = o_v + min(r0 + 2u, R - 1u) * WK, rb3 = o_v + min(r0 + 3u, R - 1u) * WK;
+        uint bl = tid & 31u, ws = tid >> 5u;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint k0 = 0u; k0 < K; k0 += KC) {
+            uint kn = min(KC, K - k0);
+            uint knp = (kn + 31u) & ~31u;
+            barrier();
+            [[unroll]] for (uint j = 0u; j < KC / 256u; j++) {
+                uint i = tid + j * 256u;
+                if (i < knp) sx[i] = i < kn ? act[xb + k0 + i] * uintBitsToFloat(W.u[o_pre + k0 + i]) : 0.0;
+            }
+            barrier();
+            uint nwc = knp >> 5u, wb = k0 >> 5u;
+            for (uint w = ws; w < nwc; w += 32u) {
+                float xv[4];
+                uint  b0[4], b1[4], b2[4], b3[4];
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    uint wu = w + u * 8u;
+                    bool ok = wu < nwc;
+                    uint wc = ok ? wu : w;
+                    xv[u] = ok ? sx[(wc << 5u) + bl] : 0.0;
+                    b0[u] = W.u[rb0 + wb + wc]; b1[u] = W.u[rb1 + wb + wc];
+                    b2[u] = W.u[rb2 + wb + wc]; b3[u] = W.u[rb3 + wb + wc];
+                }
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    a0 = fma(xv[u], 1.0 - 2.0 * float((b0[u] >> bl) & 1u), a0);
+                    a1 = fma(xv[u], 1.0 - 2.0 * float((b1[u] >> bl) & 1u), a1);
+                    a2 = fma(xv[u], 1.0 - 2.0 * float((b2[u] >> bl) & 1u), a2);
+                    a3 = fma(xv[u], 1.0 - 2.0 * float((b3[u] >> bl) & 1u), a3);
+                }
+            }
+        }
+        a0 = subgroupAdd(a0); a1 = subgroupAdd(a1); a2 = subgroupAdd(a2); a3 = subgroupAdd(a3);
+        if (subgroupElect()) {
+            s_red[gl_SubgroupID] = a0; s_red[64u + gl_SubgroupID] = a1;
+            s_red[128u + gl_SubgroupID] = a2; s_red[192u + gl_SubgroupID] = a3;
+        }
+        barrier();
+        if (tid < RP) {
+            float tot = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; s++) tot += s_red[tid * 64u + s];
+            uint r = r0 + tid;
+            if (r < R) {
+                if ((flags & F_MID) != 0u) tot *= uintBitsToFloat(W.u[o_mid + r]);
+                act[t_off + tok * R + r] = tot;
+            }
+        }
+    } else {
+        uint WR = (R + 31u) >> 5u;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint i = tid + j * 256u;
+            if (i < R) st[i] = act[t_off + tok * R + i];
+        }
+        for (uint i = tid + 2048u; i < R; i += 256u) st[i] = act[t_off + tok * R + i];
+        barrier();
+        uint lane = tid & 3u;
+        uint n = gl_WorkGroupID.x * 64u + (tid >> 2u);
+        uint nc = min(n, N - 1u);                                // clamp: dead rows still join the shuffles
+        float acc0 = 0.0, acc1 = 0.0;
+        if ((R & 127u) == 0u) {
+            WRef4 W4 = WRef4(addr);
+            uint nq = WR >> 2u;                                  // uvec4 per row
+            uint rb4 = (o_u >> 2) + nc * nq;                     // o_u is 16 B aligned
+            for (uint q = lane; q < nq; q += 8u) {
+                bool two = q + 4u < nq;
+                uvec4 b  = W4.u4[rb4 + q];
+                uvec4 c  = W4.u4[rb4 + (two ? q + 4u : q)];
+                uint jb = q << 7u, jc = (two ? q + 4u : q) << 7u;
+                [[unroll]] for (uint j = 0u; j < 32u; j++) {
+                    acc0 = fma(st[jb + j],       1.0 - 2.0 * float((b.x >> j) & 1u), acc0);
+                    acc1 = fma(st[jb + 32u + j], 1.0 - 2.0 * float((b.y >> j) & 1u), acc1);
+                    acc0 = fma(st[jb + 64u + j], 1.0 - 2.0 * float((b.z >> j) & 1u), acc0);
+                    acc1 = fma(st[jb + 96u + j], 1.0 - 2.0 * float((b.w >> j) & 1u), acc1);
+                }
+                if (two) {
+                    [[unroll]] for (uint j = 0u; j < 32u; j++) {
+                        acc0 = fma(st[jc + j],       1.0 - 2.0 * float((c.x >> j) & 1u), acc0);
+                        acc1 = fma(st[jc + 32u + j], 1.0 - 2.0 * float((c.y >> j) & 1u), acc1);
+                        acc0 = fma(st[jc + 64u + j], 1.0 - 2.0 * float((c.z >> j) & 1u), acc0);
+                        acc1 = fma(st[jc + 96u + j], 1.0 - 2.0 * float((c.w >> j) & 1u), acc1);
+                    }
+                }
+            }
+        } else {
+            for (uint w = lane; w < WR; w += 4u) {
+                uint b = W.u[o_u + nc * WR + w];
+                uint jb = w << 5u;
+                uint jn = min(32u, R - jb);
+                for (uint j = 0u; j < jn; j++)
+                    acc0 = fma(st[jb + j], 1.0 - 2.0 * float((b >> j) & 1u), acc0);
+            }
+        }
+        float acc = acc0 + acc1;
+        acc += subgroupShuffleXor(acc, 1u);
+        acc += subgroupShuffleXor(acc, 2u);
+        if (lane == 0u && n < N) {
+            float val = acc * uintBitsToFloat(W.u[o_post + n]) * scale;
+            if (bias_off != 0xFFFFFFFFu) val += w_f32[bias_off + n];
+            uint ys = y_stride != 0u ? y_stride : N;
+            uint dst = y_off + tok * ys + n;
+            if (mode == 2u) act[dst] += val;
+            else            act[dst] = val;
+        }
+    }
+}

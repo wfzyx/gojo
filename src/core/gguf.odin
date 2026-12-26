@@ -51,6 +51,9 @@ GGML_Type :: enum u32 {
 	Elastic4 = 10104,
 	Elastic6 = 10106,
 	Elastic8 = 10108,
+	// Private 10200 + id space (src/core/quant_ext.odin): one self-describing blob per matrix, no fixed block size.
+	GPTQ_4   = 10200, // AutoGPTQ / ExLlamaV2 INT4 group-wise (qweight / qzeros / scales / optional g_idx)
+	NANOQUANT = 10201, // SamsungLabs NanoQuant: sign(U) sign(V) low-rank binary factors + f32 scales
 }
 
 // number of binary trellis planes of an Elastic type (0: not an Elastic type)
@@ -106,6 +109,7 @@ ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
 	case .Elastic4: return 256, 134
 	case .Elastic6: return 256, 197
 	case .Elastic8: return 256, 263
+	case .GPTQ_4, .NANOQUANT: return 1, 1 // gguf_open sizes these from the blob header (qx_blob_bytes)
 	}
 	fmt.panicf("unsupported ggml type %v", t)
 }
@@ -236,6 +240,7 @@ gguf_open :: proc(path: string) -> (g: GGUF_File, ok: bool) {
 		be, bb := ggml_block_size(ti.type)
 		nbytes := n / u64(be) * u64(bb)
 		start := data_start + ti.offset
+		if qx_is_ext(ti.type) do nbytes = u64(qx_blob_bytes(g.mapping[start:]))
 		ti.data = g.mapping[start:start + nbytes]
 		g.tensors[ti.name] = ti
 	}

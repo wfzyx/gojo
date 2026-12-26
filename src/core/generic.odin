@@ -25,6 +25,8 @@ foreign generic_cpu {
 }
 
 SPV_GEN_MV   :: #load("../../build/shaders/generic_mv.spv")
+SPV_GPTQ_MV  :: #load("../../build/shaders/gptq_mv.spv")
+SPV_NQ_MV    :: #load("../../build/shaders/nanoquant_mv.spv")
 SPV_GEN_OPS  :: #load("../../build/shaders/generic_ops.spv")
 SPV_GEN_ATTN :: #load("../../build/shaders/generic_attn.spv")
 SPV_QWEN35_GDN      :: #load("../../build/shaders/qwen35_gdn.spv")
@@ -38,6 +40,7 @@ GenMat :: struct {
 	bias_off: u32,    // f32 offset in weights (0xFFFFFFFF = none)
 	host_w:   [^]u8,  // non-nil when layer is CPU-resident (zero-copy into GGUF mmap)
 	host_b:   []f32,  // optional host-side f32 bias
+	rank:     u32,    // NANOQUANT only: factorisation rank r (from the blob header)
 	mt12:     u32,    // != 0: weight lives ONLY as a Pulsar MT12 packed tensor (index mt12-1 in GemmCtx.mt12); byte_off unused
 }
 
@@ -172,6 +175,9 @@ GenModel :: struct {
 	w_bda:        u64,
 	act:          GenAct,
 	p_mv, p_ops, p_attn: Pipeline,
+	p_gptq, p_nq: Pipeline, // GPTQ_4 / NANOQUANT matvec (quant_ext.odin); created only when the GGUF has such tensors
+	qx_gptq, qx_nq, qx_rank: u32, // tensor counts and the largest NanoQuant rank
+	qx_t:         u32, // f32 offset in acts of the [ubatch, qx_rank] NanoQuant intermediate
 	fw:           FreeWeights,
 	engram:       EngramSidecar,
 	work_cb:      vk.CommandBuffer,
@@ -253,6 +259,7 @@ gen_pk_proj :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool, has_bias := false) -
 @(private = "file")
 gen_pk_raw :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool, bias: ^GGUF_Tensor = nil) -> GenMat {
 	gm := GenMat{type = t.type, K = u32(t.dims[0]), N = u32(t.dims[1]), bias_off = 0xFFFFFFFF}
+	if t.type == .NANOQUANT do gm.rank = (cast(^u32)&t.data[20])^
 	off := pk_alloc(p, len(t.data))
 	gm.byte_off = u64(off)
 	if !dry {
@@ -627,6 +634,10 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	m.n_ctx = n_ctx
 	m.ubatch = min(ubatch, m.ubatch_cap > 0 ? m.ubatch_cap : 64) // keep generic activation memory modest
 	m.cpu_threads = i32(threads)
+	{
+		ng, nn, mr := qx_scan(g)
+		m.qx_gptq, m.qx_nq, m.qx_rank = u32(ng), u32(nn), u32(mr)
+	}
 
 	// Decide GPU vs CPU dense layer-split (-ngl: -1 = auto-fit in VRAM minus 1.5 GiB reserve)
 	if gpu_layers >= 0 {
@@ -738,6 +749,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	a.fup = A(&o, M * m.n_ff)
 	a.fh = A(&o, M * m.n_ff)
 	a.logits = A(&o, M * m.n_vocab)
+	if m.qx_rank > 0 do m.qx_t = A(&o, M * m.qx_rank)
 	for &L in m.layers {
 		if L.on_gpu && !L.is_attn && m.l_cache > 1 {
 			L.state_off = A(&o, m.n_embd * (m.l_cache - 1))
@@ -759,6 +771,8 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 
 	if m.use_gemm do gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true, exact = true)
 	m.p_mv = pipeline_create(ctx, "generic_mv", SPV_GEN_MV)
+	if m.qx_gptq > 0 do m.p_gptq = pipeline_create(ctx, "gptq_mv", SPV_GPTQ_MV)
+	if m.qx_nq > 0 do m.p_nq = pipeline_create(ctx, "nanoquant_mv", SPV_NQ_MV)
 	m.p_ops = pipeline_create(ctx, "generic_ops", SPV_GEN_OPS)
 	m.p_attn = pipeline_create(ctx, "generic_attn", SPV_GEN_ATTN)
 	freeweights_pipeline(&m.fw, ctx)
@@ -795,6 +809,10 @@ generic_reset :: proc(m: ^GenModel) {
 @(private = "file")
 gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, mode: u32 = 0, scale: f32 = 1.0) {
 	addr := m.w_bda + W.byte_off
+	if W.type == .GPTQ_4 || W.type == .NANOQUANT {
+		qx_record(m, cb, W, addr, x_off, y_off, M, mode, scale)
+		return
+	}
 	if W.mt12 != 0 {
 		gemm_mt12_record(&m.gemm.mt12, cb, W, x_off, y_off, M)
 		cmd_barrier(cb)
@@ -822,6 +840,13 @@ gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u
 	gx := mode == 1 ? u32(1) : min(W.N, 65535)
 	cmd_dispatch(cb, m.ctx, m.p_mv, gx, M, 1, push[:])
 	cmd_barrier(cb)
+}
+
+// GPTQ_4 / NANOQUANT matmul: y[t] (+)= scale * W x[t] for M tokens.  Embedding lookups (mode 1) are not supported.
+@(private = "file")
+qx_record :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, addr: u64, x_off, y_off, M, mode: u32, scale: f32) {
+	if mode == 1 do fmt.panicf("generic: %v token embeddings are not supported (keep token_embd in F16 / Q8_0)", W.type)
+	qx_dispatch(m.ctx, cb, m.p_gptq, m.p_nq, W.type, addr, W.N, W.rank, x_off, y_off, m.qx_t, M, mode, scale, W.bias_off)
 }
 
 @(private = "file")
@@ -885,6 +910,7 @@ cpu_rope :: proc(buf: []f32, norm_w, rope_freqs: []f32, n_heads, hd, M, pos0: in
 }
 
 cpu_mm :: proc(m: ^GenModel, W: GenMat, X, Y: []f32, M: u32) {
+	if qx_is_ext(W.type) do fmt.panicf("generic: %v weights run on the GPU only; pass -ngl %d (all layers) or omit -ngl for auto-fit", W.type, m.n_layer)
 	bptr: [^]f32 = len(W.host_b) > 0 ? raw_data(W.host_b) : nil
 	gen_cpu_matmul(u32(W.type), M, W.N, W.K, W.host_w, raw_data(X), bptr, raw_data(Y), m.cpu_threads)
 }

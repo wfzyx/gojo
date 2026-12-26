@@ -1,0 +1,172 @@
+#version 460
+// GPTQ INT4 group-wise matvec / small-batch matmul: Y[t, n] = scale * sum_k X[t, k] * W[n, k] (+ Y | + bias).
+//
+// Weights are one self-describing "GPTQ_4" blob (see src/core/quant_ext.odin) read through a 64-bit device address.
+// The three payload arrays keep the standard AutoGPTQ / ExLlamaV2 layouts, so a converter copies them unchanged:
+//   qweight [K/8][N]    u32, 8 x 4-bit along K: value k is (word >> 4*(k%8)) & 15
+//   qzeros  [K/G][N/8]  u32, 8 x 4-bit along N: zero of column n is (word >> 4*(n%8)) & 15 (+1 when the ZP1 flag is set)
+//   scales  [K/G][N]    F16 or F32 (flag SCALES_F32)
+//   g_idx   [K]         i32 group of input channel k (flag GIDX = AutoGPTQ desc_act); otherwise group = k / G
+//   w[n,k] = (q - zero) * scale;  symmetric blobs (flag SYM) carry no qzeros and use zero = 8.
+//
+// Dispatch: (ceil(N / 32), M, 1), local_size_x = 256.
+//   Thread = (column n = 32 * wg + (tid & 31), k-slice ks = tid >> 5, 8 slices).  A wave reads whole 128 B segments of
+//   consecutive qweight rows, so every load is coalesced; each thread issues 4 independent row loads per step (memory-level
+//   parallelism) and the 8 k-slices are summed through LDS.  X is staged in LDS (KC floats at a time), so K is unbounded.
+//   desc_act (g_idx): the chunk of g_idx is staged too and the (scale, zero) pairs of the workgroup's 32 columns are
+//   tabulated once in LDS as (f16 bits | zero << 16), so the per-k group lookup is a conflict-free LDS read instead of a
+//   dependent global-load chain.  Tables that do not fit (> 192 groups, or f32 scales) use cached global loads.
+//   Group sizes must be a multiple of 32 (32 / 64 / 128 / K), so a 4-row step never straddles a group.
+#include "common.glsl"
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WRef { uint u[]; };
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint  w_lo;      // 64-bit device address of the blob
+    uint  w_hi;
+    uint  x_off;     // f32 offset of X in act[]
+    uint  y_off;     // f32 offset of Y in act[]
+    uint  mode;      // 0 = write Y, 2 = Y += (accumulate)
+    float scale;     // output multiplier
+    uint  bias_off;  // f32 index in w_f32[] (binding 0) of an optional bias, 0xFFFFFFFF = none
+    uint  t_off;     // unused here (NanoQuant scratch)
+    uint  stage;     // unused here
+    uint  x_stride;  // f32 stride of X per token (0 => K)
+    uint  y_stride;  // f32 stride of Y per token (0 => N)
+};
+
+const uint F_GIDX = 1u, F_SYM = 2u, F_SCALES_F32 = 4u, F_ZP1 = 8u;
+const uint KC = 2048u;                 // k per LDS chunk (multiple of 32)
+const uint TAB = 6144u;                // (group, column) table entries: 192 groups x 32 columns
+
+shared float sx[KC];
+shared int   sg[KC];
+shared uint  stab[TAB];
+shared float s_red[7 * 32];
+
+void main() {
+    WRef W = WRef((uint64_t(w_hi) << 32ul) | uint64_t(w_lo));
+    uint K = W.u[3], N = W.u[4], G = W.u[5], flags = W.u[6];
+    uint o_qw = W.u[7] >> 2, o_qz = W.u[8] >> 2, o_sc = W.u[9] >> 2, o_gi = W.u[10] >> 2;
+    bool has_gidx = (flags & F_GIDX) != 0u;
+    bool sym      = (flags & F_SYM) != 0u;
+    bool sc32     = (flags & F_SCALES_F32) != 0u;
+    uint zadd     = (flags & F_ZP1) != 0u ? 1u : 0u;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint cl  = tid & 31u;
+    uint ks  = tid >> 5u;
+    uint n   = gl_WorkGroupID.x * 32u + cl;
+    uint t   = gl_WorkGroupID.y;
+    bool live = n < N;
+    uint xs_ = x_stride != 0u ? x_stride : K;
+    uint xb  = x_off + t * xs_;
+    uint ng  = K / G;
+    uint N8  = N >> 3u;
+    bool use_tab = has_gidx && !sc32 && ng * 32u <= TAB;
+
+    if (use_tab) {
+        uint c0 = gl_WorkGroupID.x * 32u;
+        for (uint e = tid; e < ng * 32u; e += 256u) {
+            uint g = e >> 5u, col = c0 + (e & 31u);
+            uint v = 0u;
+            if (col < N) {
+                uint sw = g * N + col;
+                v = (W.u[o_sc + (sw >> 1u)] >> ((sw & 1u) * 16u)) & 0xFFFFu;
+                uint z = sym ? 8u : (((W.u[o_qz + g * N8 + (col >> 3u)] >> ((col & 7u) * 4u)) & 15u) + zadd);
+                v |= z << 16u;
+            }
+            stab[e] = v;
+        }
+    }
+
+    float acc = 0.0;
+    uint g_cur = 0xFFFFFFFFu;
+    float s_cur = 0.0;
+    float z_cur = 0.0;
+
+    for (uint k0 = 0u; k0 < K; k0 += KC) {
+        uint kn = min(KC, K - k0);
+        barrier();
+        [[unroll]] for (uint j = 0u; j < KC / 256u; j++) {
+            uint i = tid + j * 256u;
+            if (i < kn) {
+                sx[i] = act[xb + k0 + i];
+                if (has_gidx) sg[i] = int(W.u[o_gi + k0 + i]);
+            }
+        }
+        barrier();
+        if (live) {
+            uint nw  = kn >> 3u;
+            uint per = ((nw + 31u) >> 5u) << 2u;                  // words per slice, multiple of 4
+            uint beg = ks * per, end = min(nw, beg + per);
+            for (uint wi = beg; wi < end; wi += 4u) {
+                uint kb = (k0 >> 3u) + wi;                         // packed row of the first word of the step
+                uint rb = o_qw + kb * N + n;
+                uint q0 = W.u[rb], q1 = W.u[rb + N], q2 = W.u[rb + 2u * N], q3 = W.u[rb + 3u * N];
+                uint kl = wi << 3u;                                // chunk-relative k of the step's first value
+                if (!has_gidx) {
+                    uint g = (k0 + kl) / G;
+                    if (g != g_cur) {
+                        g_cur = g;
+                        uint sw = g * N + n;
+                        s_cur = sc32 ? uintBitsToFloat(W.u[o_sc + sw])
+                                     : unpackHalf2x16(W.u[o_sc + (sw >> 1u)] >> ((sw & 1u) * 16u)).x;
+                        z_cur = sym ? 8.0 : float(((W.u[o_qz + g * N8 + (n >> 3u)] >> ((n & 7u) * 4u)) & 15u) + zadd);
+                    }
+                    float a = 0.0;
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                        a = fma(float((q0 >> (4u * j)) & 15u) - z_cur, sx[kl + j],       a);
+                        a = fma(float((q1 >> (4u * j)) & 15u) - z_cur, sx[kl + 8u + j],  a);
+                        a = fma(float((q2 >> (4u * j)) & 15u) - z_cur, sx[kl + 16u + j], a);
+                        a = fma(float((q3 >> (4u * j)) & 15u) - z_cur, sx[kl + 24u + j], a);
+                    }
+                    acc = fma(a, s_cur, acc);
+                } else if (use_tab) {
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                            uint q = c == 0u ? q0 : (c == 1u ? q1 : (c == 2u ? q2 : q3));
+                            uint kk = kl + c * 8u + j;
+                            uint e = stab[uint(sg[kk]) * 32u + cl];
+                            float w = (float((q >> (4u * j)) & 15u) - float(e >> 16u)) * unpackHalf2x16(e).x;
+                            acc = fma(w, sx[kk], acc);
+                        }
+                    }
+                } else {
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                            uint q = c == 0u ? q0 : (c == 1u ? q1 : (c == 2u ? q2 : q3));
+                            uint kk = kl + c * 8u + j;
+                            uint g = uint(sg[kk]);
+                            if (g != g_cur) {
+                                g_cur = g;
+                                uint sw = g * N + n;
+                                s_cur = sc32 ? uintBitsToFloat(W.u[o_sc + sw])
+                                             : unpackHalf2x16(W.u[o_sc + (sw >> 1u)] >> ((sw & 1u) * 16u)).x;
+                                z_cur = sym ? 8.0 : float(((W.u[o_qz + g * N8 + (n >> 3u)] >> ((n & 7u) * 4u)) & 15u) + zadd);
+                            }
+                            acc = fma((float((q >> (4u * j)) & 15u) - z_cur) * s_cur, sx[kk], acc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // sum the 8 k-slices of every column
+    if (ks != 0u) s_red[(ks - 1u) * 32u + cl] = acc;
+    barrier();
+    if (ks == 0u && live) {
+        float tot = acc;
+        [[unroll]] for (uint i = 0u; i < 7u; i++) tot += s_red[i * 32u + cl];
+        float val = tot * scale;
+        if (bias_off != 0xFFFFFFFFu) val += w_f32[bias_off + n];
+        uint ys = y_stride != 0u ? y_stride : N;
+        uint dst = y_off + t * ys + n;
+        if (mode == 2u) act[dst] += val;
+        else            act[dst] = val;
+    }
+}

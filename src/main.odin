@@ -22,11 +22,13 @@ usage:
   gojo fw-test      (verify freeweights orthogonal subspace projection kernel on GPU)
   gojo draft-test   (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
   gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
+  gojo quant-test   (GPTQ INT4 + NanoQuant kernels: GPU vs CPU exactness and GB/s microbenchmarks)
   gojo pulsar-test  (Pulsar MT12 lossless audit + GPU mv/mm parity; set GOJO_PULSAR_MODEL / GOJO_PULSAR_MODEL_Q4_0 for real tensors)
 
 Architectures are auto-dispatched from GGUF general.architecture:
   qwen4exp, lfm2moe, lfm3, muse-glimmer, qwen35 -> specialized fast kernels (src/models/)
   any other (or --generic) -> generic reference kernels (src/core/generic.odin)
+  --generic also runs GPTQ_4 (10200) and NANOQUANT (10201) tensors from tools/convert_gptq.py / tools/convert_nanoquant.py
   Unsupported architectures (and lfm3 without Q4_0 weights) require an explicit --generic.
 
 Options:
@@ -110,7 +112,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
+	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
 	return
 }
 
@@ -302,6 +304,7 @@ main :: proc() {
 	case "draft-test":   core.cmd_draft_test(&ctx)
 	case "generic-test": core.cmd_generic_test(&ctx)
 	case "pulsar-test":  core.cmd_pulsar_test(&ctx)
+	case "quant-test":   core.cmd_quant_test(&ctx)
 	case "pcieprobe":  core.cmd_pcieprobe(&ctx)
 	case "cmprobe":    models.cmd_cmprobe(&ctx)
 	case "mem":        models.cmd_mem(&ctx, a)
