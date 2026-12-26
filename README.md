@@ -8,9 +8,10 @@
 
 ## Highlights
 
-- **Fastest Vulkan MoE Offload Engine:** On **Qwen4-35B-A3B UD-Q4_K_M** (35.2 GB model), `gojo` reaches **175.9 t/s** on RX 7900 XT (20 GB) and **72.1 t/s** on RTX 3070 Ti Laptop (8 GB), leading `Strata + MTP` by **+43% to +51%** on AMD and **+5% to +8%** (bit-exact) on NVIDIA.
+- **Beats LiquidAI's Official M5 Max Demo in Portable Vulkan:** On **LFM3-1.7B Q4_0 + DFlash2** (15-node candidate tree, GPU `spec_accept`, 2-deep queued cycles), `gojo` hits **`2,447.0 tok/s`** (`3.07 ms/cycle`, **`6.02×`** over plain decode) on an **AMD RX 7900 XT (RADV Vulkan)** with **512/512 exact greedy parity** — beating LiquidAI's Metal 4 M5 Max demo (`2,439.7 tok/s`, `3.185 ms/cycle`).
+- **Fastest Lossless Vulkan MoE Offload Engine:** On an **RX 7900 XT 20 GB** running stock GGUFs with **exact `llama.cpp` parity**, `gojo` reaches **`175.9 t/s`** on **Qwen4-35B-A3B** (+51% vs Strata HIP), **`114.4 t/s`** on **NemoChonk-Nano-95B** (+43% vs Strata CUDA), **`109.1 t/s`** on **Qwen3.8-Flash-Next 125B** (+32% vs Strata HIP), and **`66.5 t/s`** on **Inkling 2 Mini** (+36% vs `llama.cpp`).
 - **Exact `llama.cpp` KLD Parity:** Verified across prefill and decode (`KLD 0.0222–0.0244` on Qwen4-35B-A3B vs `0.0232` for `llama.cpp` Vulkan), with bit-exact multi-token speculative verification (`GOJO_SPEC_CHECK` `mean KL = 0.000000`).
-- **Auto-Dispatched Architectures + Universal Generic Fallback:** Reads `general.architecture` from GGUF metadata and dispatches to specialized fast kernels (`qwen4exp`, `lfm2moe`, `lfm3`) or falls back automatically to raw-GGUF **generic Vulkan kernels** (`--generic`) so new architectures run on day 0 with zero weight repacking.
+- **Auto-Dispatched Architectures + Universal Generic Fallback:** Reads `general.architecture` from GGUF metadata and dispatches to specialized fast kernels (`qwen4exp`, `nemochonk`, `hy_v4_flash`, `inkling2`, `lfm2moe`, `lfm3`, `muse-glimmer`, `dory2`) or falls back automatically to raw-GGUF **generic Vulkan kernels** (`--generic`).
 - **Speculative Decoding:**
   - **Native MTP** (`--draft N`) with cost-aware adaptive draft length (`SpecCost`) and bit-exact rollback.
   - **Context N-gram Lookup** (zero-weight prompt/context lookup drafting).
@@ -29,30 +30,39 @@
 
 ## Benchmarks
 
-### Qwen4-35B-A3B UD-Q4_K_M (35.2 GB, MoE Offload)
+### Testbed Specs
 
-5-prompt interleaved decode means (512 greedy tokens: `q4bench`, `qchat0`, `qchat1`, `qchat3`, `qchat5`). Competitors were run on their **preferred native vendor backends** (**CUDA** on RTX 3070 Ti, **ROCm/HIP** on RX 7900 XT) against `gojo` on pure **Vulkan**:
+| | Tower (AMD) | Laptop (NVIDIA) | Reference (Apple) |
+|---|---|---|---|
+| **GPU** | RX 7900 XT (20 GB GDDR6) | RTX 3070 Ti Laptop (8 GB GDDR6) | Apple M5 Max (Unified) |
+| **Memory BW** | 800 GB/s (~650 GB/s practical RADV) | 448 GB/s | 614 GB/s |
+| **Backend** | `gojo` Vulkan 1.3 (RADV) | `gojo` Vulkan 1.3 | LiquidAI `lfm3-metal` (Metal 4) |
 
-| Engine | Tower (RX 7900 XT 20 GB) | Laptop (RTX 3070 Ti 8 GB) | KLD vs llama.cpp CUDA base |
-|---|---:|---:|---|
-| **gojo `--draft 1` (cold `rep 0`, no profile)** | **166.9 t/s** | 66.5 t/s | `0.0222–0.0226` (lap), `0.0243–0.0244` (tower) |
-| **gojo `--draft 1` (cold `rep 0`, profiled)** | **170.9 t/s** | **70.3 t/s** | same |
-| **gojo `--draft 1` (warm `rep 1`, no prof / prof)** | **175.9** / 173.3 t/s | 70.3 / **71.2 t/s** | same |
-| **gojo `--draft 3` (adaptive, cold / warm)** | **168.4 / 175.8 t/s** | 67.3 / **72.1 t/s** | same |
-| **gojo plain (`--draft 0`, cold / warm)** | **131.6 / 135.6 t/s** | 62.0 / 62.8 t/s | same |
-| Strata + MTP (`--spec 3 --spec-min-p 0.5`, default) | 116.4 t/s | 71.0 t/s *(non-exact `ADAPT_FETCH=2`)* | unmeasurable |
-| Strata + MTP (`STRATA_ADAPT_FETCH=0`, bit-exact) | — | 66.8 t/s | unmeasurable |
-| PolyStrata (default MTP) | 107.8 t/s | 64.2 t/s | `0.0279` |
-| llama.cpp Vulkan | 61.9 t/s | ~19–33 t/s | `0.0232` |
+---
 
-### LFM3-1.7B Q4_0 (Dense, RTX 3070 Ti Laptop 8 GB)
+### LFM3-1.7B + DFlash2 (15-Node Tree, Stock Q4_0 GGUFs, 512/512 Exact Parity)
 
-| Metric | gojo | llama.cpp Vulkan | Delta |
-|---|---:|---:|---:|
-| Prefill `pp512` | 10.10–10.33k t/s | 9.36–10.04k t/s | **+5%** |
-| Decode `tg64` (plain) | 258–262 t/s | 213–218 t/s | **+21%** |
-| Decode (6 chat prompts, DSpark Q8_0) | 318.4 t/s mean (up to **434.9 t/s** code) | 205–213 t/s | **+52% mean / +105% code** |
-| KLD vs BF16 (wikitext, 40×512) | `0.1992` | `0.1994` | same |
+![LFM3-1.7B + DFlash2 Benchmarks](docs/lfm3_dflash2.png)
+
+| Engine / Hardware | `train` (peak / median) | Cycle Time | `qa` | `prose` | `code` | Plain Decode | Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`gojo` (RX 7900 XT · Vulkan)** | **`2,447.0`** / **`2,436 t/s`** (`6.02×`) | **`3.07 ms`** | **`1,429.2 t/s`** | **`1,148.2 t/s`** | **`1,119.3 t/s`** | `406.4 t/s` | **512/512 exact** |
+| **LiquidAI `lfm3-metal` (M5 Max · Metal 4)** | `2,439.7 t/s` (`6.10×`) | `3.185 ms` | — | — | — | `400.0 t/s` | exact |
+| **`gojo` (RTX 3070 Ti Laptop · Vulkan)** | `~1,086 t/s` cool (`4.52×`) | `~6.4 ms` | `549.8 t/s` | `440.5 t/s` | `418.7 t/s` | `240.0 t/s` | **512/512 exact** |
+
+---
+
+### MoE Offload & Large-Model Decode (RX 7900 XT 20 GB · Vulkan vs. Native Vendor Backends)
+
+![MoE Offload Benchmarks](docs/moe_offload.png)
+
+| Engine | Qwen4-35B-A3B (`UD-Q4_K_M`, 35.2 GB) | NemoChonk-Nano-95B (`UD-IQ2_XXS`, 26.8 GB) | Qwen3.8-Flash-Next 125B (`UD-IQ1_S`, 66.4 GB) | Inkling 2 Mini (`UD-Q4_K_M`, Looped) | Qwen4-35B-A3B Laptop (RTX 3070 Ti 8 GB) |
+|---|---:|---:|---:|---:|---:|
+| **`gojo` (Vulkan · Lossless)** | **`175.9 t/s`** *(MTP)* | **`114.4 t/s`** *(MTP · `102.8` base)* | **`109.1 t/s`** *(MTP)* | **`66.5 t/s`** | **`72.1 t/s`** *(MTP)* |
+| **Strata (HIP / CUDA ref)** | `116.4 t/s` *(7900 XT HIP)* | `64–80 t/s` *(3090 CUDA)* | `63.7–82.4 t/s` *(9070 XT HIP)* | `65.4–66.1 t/s` | `66.8 t/s` *(bit-exact)* |
+| **`llama.cpp` (Vulkan)** | `61.9 t/s` | — | `~5 t/s` | `49.0 t/s` | `~19–33 t/s` |
+
+*All `gojo` runs use stock GGUFs with verified lossless `llama.cpp` parity (`KLD 0.022–0.024` on Qwen4-35B-A3B, bit-exact multi-token verification).*
 
 ---
 
