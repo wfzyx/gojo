@@ -55,28 +55,37 @@ void main() {
     uint h = gl_WorkGroupID.x;
     uint q_stride = n_head * 128u;
 
+    // dynamic mode (n_ctx_kv == 0xFFFFFFFF, queued GPU-side cycles): the context end is params.p_pos, s_start carries
+    // the sliding window (0 = none) and n_split the split-count upper bound; the active split count follows the key count
+    uint n_ctx_e = n_ctx_kv, s_start_e = s_start, ns = n_split;
+    if (n_ctx_kv == 0xFFFFFFFFu) {
+        n_ctx_e = p_pos;
+        s_start_e = (s_start > 0u && p_pos > s_start) ? p_pos - s_start : 0u;
+        ns = min((p_pos - s_start_e + B + 63u) / 64u, n_split);
+    }
+
     if (mode == 1u) {
         uint b = gl_WorkGroupID.y;
         // partial headers (m, l) are read by one lane per split, so the o[] loads below issue back to back
-        if (t < n_split) {
+        if (t < ns) {
             uint hb = part_off + ((h * n_split + t) * QB + b) * 130u;
             cm_s[t] = act[hb];
             cl_s[t] = act[hb + 1u];
         }
         barrier();
         float M = -1e30;
-        for (uint sp = 0u; sp < n_split; sp++) M = max(M, cm_s[sp]);
+        for (uint sp = 0u; sp < ns; sp++) M = max(M, cm_s[sp]);
         float L = 0.0;
         vec2 o = vec2(0.0);
-        for (uint s0 = 0u; s0 < n_split; s0 += 4u) {
+        for (uint s0 = 0u; s0 < ns; s0 += 4u) {
             vec2 ov[4];
             [[unroll]] for (uint u = 0u; u < 4u; u++) {
-                uint sp = min(s0 + u, n_split - 1u);
+                uint sp = min(s0 + u, ns - 1u);
                 uint base = part_off + ((h * n_split + sp) * QB + b) * 130u;
                 ov[u] = vec2(act[base + 2u + 2u * t], act[base + 3u + 2u * t]);
             }
             [[unroll]] for (uint u = 0u; u < 4u; u++) {
-                if (s0 + u < n_split) {
+                if (s0 + u < ns) {
                     float w = exp(cm_s[s0 + u] - M);
                     L += w * cl_s[s0 + u];
                     o += w * ov[u];
@@ -95,9 +104,10 @@ void main() {
     }
 
     uint sp = gl_WorkGroupID.y;
+    if (sp >= ns) return;
     uint kvh = h * n_kv / n_head;
     uint row = n_kv * 128u;
-    uint n_ctx = n_ctx_kv - s_start;
+    uint n_ctx = n_ctx_e - s_start_e;
     uint nkeys = n_ctx + B;
 
     uint qg0 = gl_WorkGroupID.z * QG;   // first query of this workgroup's group
@@ -121,14 +131,14 @@ void main() {
         acch[q] = vec4(0.0);
     }
 
-    for (uint c = sp; c * CH < nkeys; c += n_split) {
+    for (uint c = sp; c * CH < nkeys; c += ns) {
         uint j = c * CH + t;
         float sc[QG];
         [[unroll]] for (uint q = 0u; q < QG; q++) sc[q] = 0.0;
         uint ri = 0u;
         if (j < nkeys) {
             if (j < n_ctx) {
-                ri = (s_start + j) % kv_cap;
+                ri = (s_start_e + j) % kv_cap;
                 uint kb = (ck_off + ri * row + kvh * 128u) / 4u;
                 for (uint i0 = 0u; i0 < 32u; i0 += 8u) {
                     vec4 kk[8];

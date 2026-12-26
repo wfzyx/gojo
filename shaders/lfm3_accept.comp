@@ -1,0 +1,99 @@
+#version 460
+// GPU-side tree accept for queued DFlash 2 cycles (LiquidAI lfm.metal spec_accept). Runs after the verify's argmax.
+// Every workgroup replays the greedy walk (a few dozen loads): from the root, follow the child whose token is the
+// target's argmax at the current row. Then
+//   - all workgroups gather the accepted path's tap rows in place into rows 0 .. n (path[d] >= d, columns independent),
+//   - workgroup 0 writes the next cycle's state into params: pos / nkv / keep_row / root token, the K / V compaction
+//     moves (lfm3_tree.glsl TB + 600 ..), the drafter's control words and the host-visible result slot.
+// Control words (p_tokens index CT + ..): 0 inject pos (this cycle's pos), 1 inject rows, 2 next pos, 3 cycle counter,
+// 16 + 20 * (cycle & 3): result slot = [accepted tokens + 1, tokens ...].
+#include "common.glsl"
+#include "lfm3_tree.glsl"
+layout(binding = 4, std430) buffer IOI32 { int io_i[]; };
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint tap_off; // f32 offset of the tap rows in act[]
+    uint rw;      // f32 words per tap row
+};
+
+#define CT (TB + 800u)
+shared int s_path[16];
+shared int s_plen;
+shared int s_cur;
+shared int s_par[16], s_tok[16], s_res[16];
+shared uint s_cyc, s_pos;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint nn = p_ntok; // <= 16
+    // independent loads in parallel, then one thread walks in shared memory
+    if (t < 16u) {
+        int par = -2, tk = 0;
+        if (t < nn) {
+            uint dc = TREE_DEPTH(t);
+            par = dc > 0u ? int(TREE_PATH(t, dc - 1u)) : -1;
+            tk = p_tokens[t];
+        }
+        s_par[t] = par;
+        s_tok[t] = tk;
+        s_res[t] = io_i[t];
+    }
+    if (t == 16u) {
+        s_cyc = uint(p_tokens[CT + 3u]);
+        s_pos = p_pos;
+    }
+    barrier();
+    if (t == 0u) {
+        int plen = 1, cur = 0;
+        s_path[0] = 0;
+        for (;;) {
+            int nxt = -1;
+            for (int c = 1; c < 16; c++)
+                if (s_par[c] == cur && s_tok[c] == s_res[cur]) { nxt = c; break; }
+            if (nxt < 0) break;
+            cur = nxt;
+            s_path[plen++] = cur;
+        }
+        s_plen = plen;
+        s_cur = cur;
+    }
+    barrier();
+    const int plen = s_plen;
+    const int cur = s_cur;
+
+    // in-place gather: row d <- row path[d]; each column is loaded for every d before any store
+    for (uint col = gl_WorkGroupID.x * 256u + t; col < rw; col += gl_NumWorkGroups.x * 256u) {
+        float v[16];
+        [[unroll]] for (int d = 1; d < 16; d++)
+            if (d < plen && s_path[d] != d) v[d] = act[tap_off + uint(s_path[d]) * rw + col];
+        [[unroll]] for (int d = 1; d < 16; d++)
+            if (d < plen && s_path[d] != d) act[tap_off + uint(d) * rw + col] = v[d];
+    }
+
+    if (gl_WorkGroupID.x != 0u || t >= 32u) return;
+    const uint n = uint(plen - 1);
+    const uint pos = s_pos;
+    const int last = s_res[cur];
+    const uint rb = CT + 16u + 20u * (s_cyc & 3u);
+    bool moved = false;
+    for (int d = 1; d < plen; d++) if (s_path[d] != d) moved = true;
+    // result slot + K / V moves (applied at the start of the next verify)
+    if (t >= 1u && t <= n) {
+        p_tokens[rb + t] = s_tok[s_path[t]];
+        if (moved) p_tokens[TB + 601u + t] = s_path[t];
+    }
+    if (t == n + 1u) p_tokens[rb + n + 1u] = last;
+    if (t != 0u) return;
+    p_tokens[rb] = int(n + 1u);
+    p_tokens[TB + 600u] = int(pos);
+    p_tokens[TB + 601u] = moved ? int(n) : 0;
+    p_tokens[CT + 0u] = int(pos);
+    p_tokens[CT + 1u] = int(n + 1u);
+    p_tokens[CT + 2u] = int(pos + n + 1u);
+    p_tokens[CT + 3u] = int(s_cyc + 1u);
+    p_tokens[0] = last;
+    p_aux = uint(cur);
+    p_pos = pos + n + 1u;
+    p_nkv = p_pos + nn;
+}

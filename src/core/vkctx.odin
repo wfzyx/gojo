@@ -593,6 +593,37 @@ submit_wait_n :: proc(ctx: ^VkCtx, cbs: []vk.CommandBuffer) {
 	check(vk.ResetFences(ctx.device, 1, &ctx.fence))
 }
 
+// Queued cycles: submit without waiting (the caller owns `fence`), and wait for / reset one such fence.
+submit_async :: proc(ctx: ^VkCtx, cbs: []vk.CommandBuffer, fence: vk.Fence) {
+	si := vk.SubmitInfo {
+		sType              = .SUBMIT_INFO,
+		commandBufferCount = u32(len(cbs)),
+		pCommandBuffers    = raw_data(cbs),
+	}
+	check(vk.QueueSubmit(ctx.queue, 1, &si, fence))
+}
+
+fence_create :: proc(ctx: ^VkCtx) -> vk.Fence {
+	fci := vk.FenceCreateInfo{sType = .FENCE_CREATE_INFO}
+	f: vk.Fence
+	check(vk.CreateFence(ctx.device, &fci, nil, &f))
+	return f
+}
+
+fence_wait_reset :: proc(ctx: ^VkCtx, fence_in: vk.Fence) {
+	fence := fence_in
+	r := vk.Result.NOT_READY
+	if SPIN_WAIT {
+		for i := 0; i < 200000 && r == .NOT_READY; i += 1 do r = vk.GetFenceStatus(ctx.device, fence)
+	}
+	if r == .NOT_READY do r = vk.WaitForFences(ctx.device, 1, &fence, true, 10_000_000_000)
+	if r != .SUCCESS {
+		fmt.eprintln("fence_wait_reset: fence wait failed:", r)
+		os.exit(1)
+	}
+	check(vk.ResetFences(ctx.device, 1, &fence))
+}
+
 // Upload host bytes to a device buffer via a staging buffer (chunked).
 Uploader :: struct {
 	staging: Buffer,

@@ -213,7 +213,7 @@ void lattice_op() {
     uint tid = gl_LocalInvocationID.x;
     uint r = gl_WorkGroupID.x, pi = gl_WorkGroupID.y;
     uint R = i;
-    uint pred = (r == 0u) ? k : act_u[a + (r - 1u) * SK + pi];
+    uint pred = (r == 0u) ? ((k & 0x80000000u) != 0u ? act_u[k & 0x7FFFFFFFu] : k) : act_u[a + (r - 1u) * SK + pi]; // k bit 31: act u32 offset of the anchor id (queued cycles)
     for (uint x = tid; x < R; x += 256u) sA1[x] = deq_q8(e, f, pred, R, x) * act[d + r * R + x];
     for (uint p = 0u; p < SK; p++) {
         uint succ = act_u[a + r * SK + p];

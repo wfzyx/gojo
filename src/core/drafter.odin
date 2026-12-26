@@ -161,6 +161,8 @@ BlockDrafter :: struct {
 	work_cb:            vk.CommandBuffer,
 	w_bda:              u64, // GPU device address of `weights` (generic_mv reads raw GGUF tensors through 64-bit BDA)
 	ctx_pos:            u32,
+	q_ts:               u32, // queued cycles: timestamp query base (0 = off): [0] start, [1] end of the draft step
+	q_dyn:              bool, // recording queued GPU-driven cycles: pos / anchor come from buffers, not host values
 	kv_cap:             u32,
 	// activation offsets (f32)
 	kv_slot: u32,
@@ -1164,6 +1166,19 @@ ATT_MAX_SPLIT :: 16
 @(private = "file")
 bd_attn :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, L: ^BlockDraftLayer, B: u32, scale: f32, xh_off: u32 = 0) {
 	s_start: u32 = (L.is_swa && bd.swa_win > 0 && bd.ctx_pos > bd.swa_win) ? (bd.ctx_pos - bd.swa_win) : 0
+	if bd.q_dyn {
+		// queued cycles: the shader reads the context end from params.p_pos (see dflash_attn_split.comp)
+		assert(bd.p_attn_split.pipe != 0 && B <= 16)
+		pa := [17]u32{bd.a_q, bd.a_bk, bd.a_bv, L.ck_off, L.cv_off, bd.a_mid, bd.n_head, bd.n_kv, bd.a_part, 0xFFFFFFFF, B, bd.kv_cap, f32w(scale), L.is_swa ? bd.swa_win : 0, ATT_MAX_SPLIT, 0, 0}
+		ap := bd.p_attn_split
+		cmd_dispatch(cb, bd.ctx, ap, bd.n_head, ATT_MAX_SPLIT, (B + 3) / 4, pa[:])
+		cmd_barrier_cs(cb)
+		pa[15] = 1
+		pa[16] = xh_off
+		cmd_dispatch(cb, bd.ctx, ap, bd.n_head, B, 1, pa[:])
+		cmd_barrier_cs(cb)
+		return
+	}
 	if bd.p_attn_split.pipe != 0 && B <= 16 {
 		nkeys := bd.ctx_pos - s_start + B
 		ns := min((nkeys + 63) / 64, ATT_MAX_SPLIT)
@@ -1208,10 +1223,12 @@ dflash_reset :: proc(bd: ^BlockDrafter) {
 
 // Record KV injection for `m_tok` (1..8) tokens whose concatenated target features are in `bd.acts[bd.a_tap]`
 // starting at `inj_pos`. Assumes `bd` buffers are bound.
-dflash_record_inject :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, m_tok: u32, inj_pos: u32) {
-	pos_val := inj_pos
-	vk.CmdUpdateBuffer(cb, bd.params.buf, 0, 4, &pos_val)
-	cmd_barrier(cb)
+dflash_record_inject :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, m_tok: u32, inj_pos: u32, dyn := false) {
+	if !dyn { // dyn: params word 0 already holds the inject position (queued cycles)
+		pos_val := inj_pos
+		vk.CmdUpdateBuffer(cb, bd.params.buf, 0, 4, &pos_val)
+		cmd_barrier(cb)
+	}
 	// 1. fc: [m_tok, n_tap * n_embd] -> a_ctx [m_tok, n_embd]
 	bd_mm(bd, cb, bd.fc, m_tok, bd.a_tap, bd.a_ctx)
 	// 2. hidden_norm (enc.output_norm) in-place on a_ctx
@@ -1618,7 +1635,7 @@ dflash2_record_block :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, anchor_tok
 	bd_df2(bd, cb, bd.n_chunk, R, 2, bd.a_logits, bd.a_chunk, V, bd.n_chunk, 0, 0, 0, 0, 0, 0, 0)
 	bd_df2(bd, cb, R, 1, 3, bd.a_chunk, bd.n_chunk, bd.a_cu, bd.a_cand2, bd.a_cm, bd.io_cand, bd.vmap_off, 0, 0, 0, 0)
 	bd_df2(bd, cb, R, 16, 4, bd.a_cand2, bd.a_cu, bd.a_cm, bd.a_hp,
-		bd.sel_pred.qs_off, bd.sel_pred.d_off, bd.sel_succ.qs_off, bd.sel_succ.d_off, bd.sel_rank, bd.io_lpo, u32(anchor_tok), bd.a_lpo)
+		bd.sel_pred.qs_off, bd.sel_pred.d_off, bd.sel_succ.qs_off, bd.sel_succ.d_off, bd.sel_rank, bd.io_lpo, bd.q_dyn ? (0x80000000 | bd.a_prev) : u32(anchor_tok), bd.a_lpo)
 }
 
 // LiquidAI-style best-first draft tree over the selector's lattice (lfm3-metal df2_tree). Node 0 = the anchor (root);
@@ -1631,10 +1648,77 @@ DraftTree :: struct {
 	depth:  [32]i32,
 }
 
+// Queued GPU-driven cycle (lfm3_accept.comp feeds it): the whole draft step as ONE pre-recorded command buffer. Nothing
+// host-written: the previous cycle's accepted rows (already compacted to tap rows 0 .. n), inject position, next
+// position and anchor token come from `ctl` (the target's params buffer; words in `ctl_words`). The inject always
+// runs the full block of rows (the rows past the accepted ones land in context slots >= pos, rewritten before use).
+//   ctl_words = [inject pos, anchor token, next pos] as word indices into the `ctl` buffer.
+dflash2_record_queued :: proc(bd: ^BlockDrafter, cb: vk.CommandBuffer, fuse: FusedTree, ctl_acts: vk.Buffer, tap_f32_off: u32, ctl_words: [3]u32) {
+	B := bd.block_size
+	n_tap := u32(len(bd.target_layer_ids))
+	assert(bd.variant == .DFlash2 && bd.tied_embd && B == 16)
+	if !bd.set2_bound {
+		vk_bind_buffers_set(bd.ctx, bd.ctx.desc_set2, {&bd.weights, &bd.acts, &bd.kvbuf, &bd.params, &bd.io})
+		bd.set2_bound = true
+	}
+	cmd_begin(bd.ctx, cb, false)
+	vk.CmdBindDescriptorSets(cb, .COMPUTE, bd.ctx.pipe_layout, 0, 1, &bd.ctx.desc_set2, 0, nil)
+	// the previous queued submit (accept + compaction) must be complete and visible
+	mb := vk.MemoryBarrier2 {
+		sType = .MEMORY_BARRIER_2,
+		srcStageMask = {.ALL_COMMANDS}, srcAccessMask = {.MEMORY_WRITE},
+		dstStageMask = {.ALL_COMMANDS}, dstAccessMask = {.MEMORY_READ, .MEMORY_WRITE},
+	}
+	dep := vk.DependencyInfo{sType = .DEPENDENCY_INFO, memoryBarrierCount = 1, pMemoryBarriers = &mb}
+	vk.CmdPipelineBarrier2(cb, &dep)
+	if bd.q_ts != 0 {
+		vk.CmdResetQueryPool(cb, bd.ctx.query_pool, bd.q_ts, 3)
+		vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, bd.ctx.query_pool, bd.q_ts)
+	}
+
+	rw := n_tap * bd.n_embd
+	tap_reg := vk.BufferCopy{srcOffset = vk.DeviceSize(tap_f32_off) * 4, dstOffset = vk.DeviceSize(bd.a_tap) * 4, size = vk.DeviceSize(B * rw) * 4}
+	vk.CmdCopyBuffer(cb, fuse.src_acts, bd.acts.buf, 1, &tap_reg)
+	w0 := vk.BufferCopy{srcOffset = vk.DeviceSize(ctl_words[0]) * 4, dstOffset = 0, size = 4}
+	vk.CmdCopyBuffer(cb, ctl_acts, bd.params.buf, 1, &w0)
+	wa := vk.BufferCopy{srcOffset = vk.DeviceSize(ctl_words[1]) * 4, dstOffset = vk.DeviceSize(bd.a_prev) * 4, size = 4}
+	vk.CmdCopyBuffer(cb, ctl_acts, bd.acts.buf, 1, &wa)
+	cmd_barrier(cb)
+	bd.q_dyn = true
+	dflash_record_inject(bd, cb, u32(atoi(os.get_env("GOJO_Q_INJ", context.temp_allocator)) if os.get_env("GOJO_Q_INJ", context.temp_allocator) != "" else int(B)), 0, true)
+
+	// block embeddings: template (mask rows) + the anchor row looked up from the drafter's Q8 copy of the target embedding
+	treg := vk.BufferCopy{srcOffset = vk.DeviceSize(bd.a_blk0) * 4, dstOffset = vk.DeviceSize(bd.a_x) * 4, size = vk.DeviceSize(B * bd.n_embd) * 4}
+	vk.CmdCopyBuffer(cb, bd.acts.buf, bd.acts.buf, 1, &treg)
+	wp := vk.BufferCopy{srcOffset = vk.DeviceSize(ctl_words[2]) * 4, dstOffset = 0, size = 4}
+	vk.CmdCopyBuffer(cb, ctl_acts, bd.params.buf, 1, &wp)
+	cmd_barrier(cb)
+	pc := [11]u32{bd.lm_head.qs_off, bd.lm_head.d_off, bd.lm_head.gm.N, bd.n_embd, 1, 0, bd.a_x, 0, 0, 3, bd.a_prev}
+	cmd_dispatch(cb, bd.ctx, bd_q8_pipe(bd, 1, 1), 1, 1, 1, pc[:])
+	cmd_barrier_cs(cb)
+
+	dflash2_record_block(bd, cb, 0, false)
+	bd.q_dyn = false
+
+	R := bd.block_size - 1
+	pc6 := [12]u32{6, bd.io_cand, bd.io_lpo, bd.io_tree, R, fuse.nodes, bd.a_cand2, bd.a_lpo, 0, 0, 0, 0}
+	cmd_dispatch(cb, bd.ctx, bd.p_df2, 1, 1, 1, pc6[:])
+	cmd_barrier_cs(cb)
+	regs := [2]vk.BufferCopy{
+		{srcOffset = vk.DeviceSize(bd.io_tree + 1) * 4, dstOffset = vk.DeviceSize(4 + 1) * 4, size = vk.DeviceSize(fuse.nodes) * 4},
+		{srcOffset = vk.DeviceSize(bd.io_tree + 32) * 4, dstOffset = vk.DeviceSize(4 + fuse.tb + 1) * 4, size = 544 * 4},
+	}
+	vk.CmdCopyBuffer(cb, bd.io.buf, fuse.dst, 2, &regs[0])
+	cmd_barrier(cb)
+	if bd.q_ts != 0 do vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, bd.ctx.query_pool, bd.q_ts + 1)
+	cmd_end(cb)
+}
+
 // Fused draft + verify: the draft CB builds the tree on the GPU (op 6) and copies it into the target's params buffer.
 FusedTree :: struct {
 	nodes: u32,       // tree nodes without the root
 	dst:   vk.Buffer, // the target's params buffer
+	src_acts: vk.Buffer, // the target's activations (tap rows; queued cycles)
 	tb:    u32,       // word offset of the verify tree tables inside it (TREE_TB; tokens start at word 4)
 }
 

@@ -958,6 +958,9 @@ model_commit :: proc(m: ^Model, n_keep: u32) {
 
 SPV_COMMIT :: #load("../../build/shaders/commit.spv")
 SPV_KV_COMPACT :: #load("../../build/shaders/kv_compact.spv")
+SPV_LFM3_ACCEPT :: #load("../../build/shaders/lfm3_accept.spv")
+Q_TS: u32 // GOJO_Q_TS=1: GPU timestamps of queued cycles (query base of the slot being recorded)
+Q_CT :: TREE_TB + 800 // queued cycles: control words in params (shaders/lfm3_accept.comp)
 
 // Q4_0 matrix packed as usual, plus (spec builds) a copy in mmv_tcf's fragment order.
 pk_q4x :: proc(m: ^Model, p: ^core.Packer, ts: []^core.GGUF_Tensor, dry: bool) -> core.Q4Mat {
@@ -1203,7 +1206,7 @@ record_cycle_cb :: proc(m: ^Model, commit_p, kvc_p: core.Pipeline, n: u32, tree:
 	return cb
 }
 
-record_cycle_cb_into :: proc(m: ^Model, cb: vk.CommandBuffer, commit_p, kvc_p: core.Pipeline, n: u32, tree: bool) {
+record_cycle_cb_into :: proc(m: ^Model, cb: vk.CommandBuffer, commit_p, kvc_p: core.Pipeline, n: u32, tree: bool, acc_p: core.Pipeline = {}) {
 	core.cmd_begin(m.ctx, cb, false)
 	if CYCLE_TS {
 		vk.CmdResetQueryPool(cb, m.ctx.query_pool, 1020, 2)
@@ -1225,7 +1228,16 @@ record_cycle_cb_into :: proc(m: ^Model, cb: vk.CommandBuffer, commit_p, kvc_p: c
 	m.tree = tree
 	record_verify(m, cb, n)
 	m.tree = false
+	if acc_p.pipe != 0 {
+		// queued cycle: the greedy tree walk, the tap-row gather and the next cycle's state, on the GPU
+		core.cmd_barrier_cs(cb)
+		apc := [2]u32{m.act.tap, u32(len(m.bd.target_layer_ids)) * N_EMBD}
+		core.cmd_dispatch(cb, m.ctx, acc_p, (apc[1] + 255) / 256, 1, 1, apc[:])
+		hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.SHADER_WRITE}, dstAccessMask = {.HOST_READ}}
+		vk.CmdPipelineBarrier(cb, {.COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+	}
 	if CYCLE_TS do vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, m.ctx.query_pool, 1021)
+	if Q_TS != 0 && acc_p.pipe != 0 do vk.CmdWriteTimestamp(cb, {.BOTTOM_OF_PIPE}, m.ctx.query_pool, Q_TS + 2)
 	core.cmd_end(cb)
 }
 
@@ -1349,10 +1361,88 @@ lfm3_dspark_generate :: proc(m: ^Model, prompt: []i32, G: int, C: u32, use_looku
 	B := int(bd.block_size)
 	for i in 1 ..< B do block_toks[i] = bd.mask_token_id
 
+	gpu_accept := tree_on && !use_lookup && diag_ref == nil && !TREE_CMP && !CYCLE_TS && bd.tied_embd && bd.block_size == 16 && tree_nodes <= 15 &&
+		bd.p_attn_split.pipe != 0 && os.get_env("GOJO_NO_GPU_ACCEPT", context.temp_allocator) == ""
+	acc_p: core.Pipeline
+	vq, dq: [2]vk.CommandBuffer
+	fences: [2]vk.Fence
+	q_ts: bool
+	ts_sum: [2]f64
+	ts_n: int
+	if gpu_accept {
+		// GPU-driven cycles: the verify's tail walks the tree, gathers the accepted rows and writes the next cycle's state;
+		// the draft + verify submit is pre-recorded, so the host queues the next cycle before it reads the previous one
+		acc_p = core.pipeline_create(m.ctx, "lfm3_accept", SPV_LFM3_ACCEPT, nil, 32)
+		fz := core.FusedTree{nodes = u32(tree_nodes), dst = m.params.buf, tb = TREE_TB, src_acts = m.acts.buf}
+		core.vk_bind_buffers(m.ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
+		q_ts = os.get_env("GOJO_Q_TS", context.temp_allocator) != ""
+		for i in 0 ..< 2 {
+			Q_TS = q_ts ? u32(1000 + 4 * i) : 0
+			bd.q_ts = Q_TS
+			vq[i] = core.cmd_alloc(m.ctx)
+			record_cycle_cb_into(m, vq[i], commit_p, kvc_p, u32(tree_nodes + 1), true, acc_p)
+			dq[i] = core.cmd_alloc(m.ctx)
+			core.dflash2_record_queued(bd, dq[i], fz, m.params.buf, m.act.tap, {4 + Q_CT, 4, 4 + Q_CT + 2})
+			fences[i] = core.fence_create(m.ctx)
+		}
+		Q_TS = 0
+		bd.q_ts = 0
+		(cast(^u32)&p[0])^ = m.pos
+		(cast(^u32)&p[4])^ = u32(tree_nodes + 1)
+		(cast(^u32)&p[8])^ = m.pos + u32(tree_nodes + 1)
+		(cast(^u32)&p[12])^ = 0
+		pw[0] = last
+		pw[TREE_TB + 600] = 0
+		pw[TREE_TB + 601] = 0
+		pw[Q_CT + 0] = i32(m.pos) - 1
+		pw[Q_CT + 1] = 1
+		pw[Q_CT + 2] = i32(m.pos)
+		pw[Q_CT + 3] = 0
+	}
 	t_dec := time.tick_now()
 	CYCLE_GPU_US = 0; CYCLE_TOT_US = 0; CYCLE_N = 0
 	defer if CYCLE_TS && HOST_GAP_N > 0 do fmt.eprintfln("host gap between fence return and next submit: %.1f us; submit->fence return %.1f us", HOST_GAP_S / f64(HOST_GAP_N) * 1e6, HOST_SUB_S / f64(HOST_GAP_N + 1) * 1e6)
 	defer if CYCLE_TS && CYCLE_N > 0 do fmt.eprintfln("verify cycle GPU time: %.0f us (draft+verify %.0f us) avg over %d tree cycles", CYCLE_GPU_US / f64(CYCLE_N), CYCLE_TOT_US / f64(CYCLE_N), CYCLE_N)
+	if gpu_accept {
+		tq := time.tick_now()
+		nsub, ndone := 0, 0
+		L := len(out)
+		for {
+			for nsub - ndone < 2 {
+				// with one cycle in flight (<= 16 tokens), a second is certain to be needed only while L + 16 < G
+				if nsub - ndone == 1 && L + 16 >= G do break
+				cbs := [2]vk.CommandBuffer{dq[nsub & 1], vq[nsub & 1]}
+				core.submit_async(m.ctx, cbs[:], fences[nsub & 1])
+				nsub += 1
+			}
+			core.fence_wait_reset(m.ctx, fences[ndone & 1])
+			if q_ts {
+				tsv: [3]u64
+				vk.GetQueryPoolResults(m.ctx.device, m.ctx.query_pool, u32(1000 + 4 * (ndone & 1)), 3, 24, &tsv[0], 8, {._64, .WAIT})
+				ts_sum[0] += f64(tsv[1] - tsv[0]) * m.ctx.timestamp_ns / 1000
+				ts_sum[1] += f64(tsv[2] - tsv[1]) * m.ctx.timestamp_ns / 1000
+				ts_n += 1
+			}
+			base := Q_CT + 16 + 20 * (ndone & 3)
+			cnt := int(pw[base])
+			for i in 1 ..< cnt + 1 do append(&out, pw[base + i])
+			st.acc_dspark += cnt - 1
+			st.hist_dspark[cnt - 1] += 1
+			st.n_dspark += 1
+			cycles += 1
+			ndone += 1
+			L = len(out)
+			if L >= G do break
+		}
+		for ndone < nsub {
+			core.fence_wait_reset(m.ctx, fences[ndone & 1])
+			ndone += 1
+		}
+		st.verify_s += time.duration_seconds(time.tick_since(tq))
+		if q_ts && ts_n > 0 do fmt.eprintfln("queued cycle GPU time: draft %.0f us, verify+accept %.0f us (avg over %d)", ts_sum[0] / f64(ts_n), ts_sum[1] / f64(ts_n), ts_n)
+		keep_row = u32((cast(^u32)&p[12])^)
+		m.pos = (cast(^u32)&p[0])^
+	}
 	for len(out) < G {
 		// 1. Check Context N-gram lookup
 		lk := false
