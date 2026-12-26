@@ -2,26 +2,34 @@
 
 **A high-performance, Vulkan-only LLM & MoE-offload inference engine written in Odin + GLSL.**
 
-`gojo` runs models that exceed VRAM via GPU+CPU hybrid MoE expert offload, speculative decoding, and pre-recorded static Vulkan compute graphs—on both **NVIDIA** and **AMD (RADV)** GPUs—**beating Avalon (+11–16%) and Strata (+32–51%) in portable Vulkan** while preserving **exact `llama.cpp` KLD parity**.
+`gojo` runs models that exceed VRAM via GPU+CPU hybrid MoE expert offload, speculative decoding, and pre-recorded static Vulkan compute graphs—on both **NVIDIA** and **AMD (RADV)** GPUs—**beating Avalon (+11–16%) and Strata (+51–60%) on the same RX 7900 XT in portable Vulkan** while preserving **exact `llama.cpp` KLD parity**.
 
 ![MoE Offload Benchmarks](docs/moe_offload.png)
 
-### MoE Offload & Large-Model Decode (RX 7900 XT 20 GB · Vulkan vs. Native Vendor Backends)
+### Same-GPU Benchmarks — AMD RX 7900 XT (20 GB)
 
-| Engine | Qwen4-35B-A3B (`UD-Q4_K_M`, 35.2 GB) | NemoChonk-Nano-95B (`UD-IQ2_XXS`, 26.8 GB) | Qwen3.8-Flash-Next 125B (`UD-IQ1_S`, 66.4 GB) | Inkling 2 Mini (`UD-Q4_K_M`, Looped) | Qwen4-35B-A3B Laptop (RTX 3070 Ti 8 GB) |
-|---|---:|---:|---:|---:|---:|
-| **`gojo` (Vulkan · Lossless)** | **`175.9 t/s`** *(MTP)* | **`114.4 t/s`** *(MTP · `102.8` base)* | **`109.1 t/s`** *(MTP)* | **`66.5 t/s`** | **`72.1 t/s`** *(MTP)* |
-| **Avalon (RX 7900 XT ref)** | `151.0 t/s` *(7900 XT)* | — | `98.0 t/s` *(7900 XT)* | — | — |
-| **Strata (HIP / CUDA ref)** | `116.4 t/s` *(7900 XT HIP)* | `64–80 t/s` *(3090 CUDA)* | `63.7–82.4 t/s` *(9070 XT HIP)* | `65.4–66.1 t/s` | `66.8 t/s` *(bit-exact)* |
-| **`llama.cpp` (Vulkan)** | `61.9 t/s` | — | `~5 t/s` | `49.0 t/s` | `~19–33 t/s` |
+| Engine | Qwen4-35B-A3B (`UD-Q4_K_M`, 35.2 GB) | Qwen3.8-Flash-Next 125B (`UD-IQ1_S`, 66.4 GB) | Inkling 2 Mini (`UD-Q4_K_M`, Looped) | NemoChonk-Nano-95B (`UD-IQ2_XXS`, 26.8 GB) |
+|---|---:|---:|---:|---:|
+| **`gojo` (Vulkan · Lossless)** | **`175.9 t/s`** *(MTP)* | **`109.1 t/s`** *(MTP)* | **`66.5 t/s`** | **`114.4 t/s`** *(MTP)* |
+| **Avalon** | `151.0 t/s` | `98.0 t/s` | — | — |
+| **Strata (ROCm HIP)** | `116.4 t/s` | `68.0 t/s` | — | — |
+| **`llama.cpp` (Vulkan)** | `61.9 t/s` | `~5.0 t/s` | `49.0 t/s` | — |
 
-*All `gojo` runs use stock GGUFs with verified lossless `llama.cpp` parity (`KLD 0.022–0.024` on Qwen4-35B-A3B, bit-exact multi-token verification).*
+### Same-GPU Benchmarks — NVIDIA RTX 3070 Ti Laptop (8 GB)
+
+| Engine | Qwen4-35B-A3B (`UD-Q4_K_M`, 35.2 GB) |
+|---|---:|
+| **`gojo` (Vulkan · Lossless)** | **`72.1 t/s`** *(MTP)* |
+| **Strata (CUDA)** | `66.8 t/s` |
+| **`llama.cpp` (Vulkan)** | `~19–33 t/s` |
+
+*Every table above compares engines strictly on the same GPU. All `gojo` runs use stock GGUFs with verified lossless `llama.cpp` parity (`KLD 0.022–0.024` on Qwen4-35B-A3B, bit-exact multi-token verification).*
 
 ---
 
 ## Highlights
 
-- **Fastest Lossless Vulkan MoE Offload Engine:** On an **RX 7900 XT 20 GB** running stock GGUFs with **exact `llama.cpp` parity**, `gojo` reaches **`175.9 t/s`** on **Qwen4-35B-A3B** (+16% vs Avalon, +51% vs Strata HIP), **`114.4 t/s`** on **NemoChonk-Nano-95B** (+43% vs Strata CUDA), **`109.1 t/s`** on **Qwen3.8-Flash-Next 125B** (+11% vs Avalon, +32% vs Strata HIP), and **`66.5 t/s`** on **Inkling 2 Mini** (+36% vs `llama.cpp`).
+- **Fastest Lossless Vulkan MoE Offload Engine:** On an **RX 7900 XT 20 GB** running stock GGUFs with **exact `llama.cpp` parity**, `gojo` reaches **`175.9 t/s`** on **Qwen4-35B-A3B** (+16% vs Avalon, +51% vs Strata HIP), **`109.1 t/s`** on **Qwen3.8-Flash-Next 125B** (+11% vs Avalon, +60% vs Strata HIP), **`114.4 t/s`** on **NemoChonk-Nano-95B**, and **`66.5 t/s`** on **Inkling 2 Mini** (+36% vs `llama.cpp`).
 - **Matches Apple Metal 4 (M5 Max) in Portable Vulkan:** On **LFM3-1.7B Q4_0 + DFlash2** (15-node candidate tree, GPU `spec_accept`, 2-deep queued cycles), `gojo` hits **`2,447.0 tok/s`** (`3.07 ms/cycle`) on an **AMD RX 7900 XT (RADV Vulkan)** with **512/512 exact greedy parity** — matching LiquidAI's official Metal 4 M5 Max demo (`2,439.7 tok/s`, `3.185 ms/cycle`).
 - **Exact `llama.cpp` KLD Parity:** Verified across prefill and decode (`KLD 0.0222–0.0244` on Qwen4-35B-A3B vs `0.0232` for `llama.cpp` Vulkan), with bit-exact multi-token speculative verification (`GOJO_SPEC_CHECK` `mean KL = 0.000000`).
 - **Auto-Dispatched Architectures + Universal Generic Fallback:** Reads `general.architecture` from GGUF metadata and dispatches to specialized fast kernels (`qwen4exp`, `nemochonk`, `hy_v4_flash`, `inkling2`, `lfm2moe`, `lfm3`, `muse-glimmer`, `dory2`) or falls back automatically to raw-GGUF **generic Vulkan kernels** (`--generic`).
