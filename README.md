@@ -65,4 +65,4 @@ Want `gojo` to run your favorite model at flagship speed? We ship a step-by-step
 
 ## License
 
-MIT — see [LICENSE.md](LICENSE.md).
+MIT + NC (No Anthropic / No Claude) — see [LICENSE.md](LICENSE.md).

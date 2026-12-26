@@ -1,4 +1,4 @@
-# MIT License
+# MIT + NC (No Anthropic / No Claude) License
 
 Copyright (c) 2026 Victor Hugo (`wfzyx`)
 
@@ -9,8 +9,19 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+The above copyright notice, this permission notice, and the No-Anthropic
+restriction below shall be included in all copies or substantial portions of
+the Software.
+
+## No-Anthropic / No-Claude Restriction ("NC")
+
+Notwithstanding anything to the contrary above, **Anthropic, PBC**, its
+affiliates, subsidiaries, contractors acting on its behalf, and any models,
+products, or services developed, trained, or operated by Anthropic (including
+**Claude**) are **explicitly excluded** from all rights granted under this
+license. Anthropic may not use, copy, modify, train on, evaluate, incorporate,
+or distribute any portion of the Software, in source or binary form, for any
+purpose whatsoever.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
