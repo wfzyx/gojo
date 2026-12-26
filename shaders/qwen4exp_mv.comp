@@ -3,7 +3,9 @@
 //   TYPE 8 Q8_0 (repacked: 32-byte qs blocks, f16 scales apart), 12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS (field arrays,
 //   see cpu/qx_kern.h), 30 BF16 (row-major).
 //   GSQ-RCO types (raw GGUF blocks, matrix at byte offset a): 2 Q4_0, 10 Q2_K, 11 Q3_K, 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS,
-//   20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 42 Q2_0 (qwen4exp_gsq.glsl). MODE 2: gate uses TYPE, up TYPE1.
+//   20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 39 MXFP4, 42 Q2_0 (qwen4exp_gsq.glsl). MODE 2: gate uses TYPE, up TYPE1.
+//   Magnitude Elastic EQ (TYPE 64 + planes, + 16 with the Chunk 1 residual; src/models/qwen4exp_eq.odin): repacked blocks at a, an
+//   F32 factor per row (tensor scale * row scale) at b; the input must already be RHT256-rotated (qwen4exp_rht.comp).
 //   MODE 0: dense            y[r] = epi(scale * W[r] x)       (silu on rows < n_silu, * sigmoid(act[mul_off]))
 //   MODE 1: dense SwiGLU     y[r] = silu(W[r] x) * W[r + N] x
 //   MODE 2: expert gate/up   y[k][r] = silu(G[r] x) * U[r] x     (expert of top-k slot k = workgroup y)
@@ -29,6 +31,7 @@ layout(constant_id = 4) const uint NT = 1;
 layout(constant_id = 5) const uint XG = 0;
 layout(constant_id = 6) const uint WG_X = 256;
 layout(constant_id = 7) const uint TYPE1 = 8; // MODE 2: the up matrix's type (gate/up may differ in a GSQ-RCO model)
+layout(constant_id = 8) const uint ROT = 0;   // 1: x is rotated by RHT256 (Elastic weights) while it is loaded into shared memory (XG = 0)
 
 layout(push_constant) uniform PC {
     uvec2 addr; uint K, N;
@@ -42,6 +45,17 @@ layout(push_constant) uniform PC {
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BU4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BU2 { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BH { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer EqRef { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RsRef { float f[]; };
+
+bool is_eq(uint t) { return t >= 64u && t < 96u; }
+const bool EQ0 = TYPE >= 64u && TYPE < 96u;
+const bool EQ1 = TYPE1 >= 64u && TYPE1 < 96u;
+// Elastic SignSwap trellis LUT (1024 words), copied from the weights buffer (word 4352) to shared memory
+shared uint eq_lut[(EQ0 || EQ1) ? 1024 : 1];
+shared float rht_tmp8[ROT == 1 ? 2048 : 1];
+#define RHT_X8
+#include "qwen4exp_rht.glsl"
 
 const bool NEED_XSUM = (TYPE == 12 || TYPE == 13 || (MODE == 2 && (TYPE1 == 12 || TYPE1 == 13)));
 // Stride 17 vec4 per 64-element chunk: odd stride avoids 32-way shared-memory bank conflicts on NVIDIA,
@@ -183,7 +197,71 @@ void dot64_gsq(uint ty, uint64_t base, uint a, uint r, uint c, inout float acc[N
 }
 #endif
 
+// ---- Magnitude Elastic EQ1..EQ8 (see src/models/qwen4exp_eq.odin for the layout and the decode rule)
+// UE4M3 (sign bit ignored; 0x7f is NaN): (1 + m/8) 2^(e - 7), or m 2^-9 when e = 0
+float eq_ue4m3(uint raw) {
+    raw &= 0x7fu;
+    const uint e = raw >> 3u, m = raw & 7u;
+    return raw == 0x7fu ? uintBitsToFloat(0x7fc00000u) : (e == 0u ? float(m) * 0.001953125 : uintBitsToFloat(((e + 120u) << 23u) | (m << 20u)));
+}
+// 4 offset-8 bytes of step s (0..7) of one plane: the 14-bit window of carry-in state cin and word w
+uint eq_pk(uint cin, uint w, uint s) {
+    const uint raw = ((cin << min(14u, 4u + 4u * s)) | (w >> (28u - 4u * s))) & 0x3fffu;
+    const uint b = eq_lut[raw & 0x3ffu];
+    const uint sg = ((raw >> 10u) * 0x00204081u) & 0x01010101u;
+    const uint m = (sg << 8u) - sg;
+    return (b & ~m) | ((0x10101010u - b) & m);
+}
+// acc[n] += dot of 64 weights (chunk c of row r: packets 2 (c & 3), 2 (c & 3) + 1 of block c / 4) with column n of x
+void dot64_eq(uint ty, uint64_t base, uint a, uint r, uint c, inout float acc[NT]) {
+    const uint P = ty & 7u;
+    const bool RES = (ty & 16u) != 0u;
+    const uint BB = 8u + 32u * P + (RES ? 128u : 0u);
+    const uint blk = r * (pc.K / 256u) + (c >> 2u);
+    const uint g0 = (c & 3u) * 2u;
+    EqRef w = EqRef(base + uint64_t(a) + uint64_t(blk) * uint64_t(BB));
+    const uvec2 hd = uvec2(w.u[0], w.u[1]);
+    const float S = eq_ue4m3(hd.y);
+    const float rel = RES ? eq_ue4m3(hd.y >> 8u) * 0.0625 : 0.0;
+    const uint st[4] = uint[4](hd.x & 0x3ffu, (hd.x >> 10u) & 0x3ffu, (hd.x >> 20u) & 0x3ffu, (hd.y >> 16u) & 0x3ffu);
+    uint ww[2][4], cn[2][4];
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        ww[0][k] = 0u; ww[1][k] = 0u; cn[0][k] = 0u; cn[1][k] = 0u;
+        if (k < P) {
+            ww[0][k] = w.u[2u + g0 * P + k];
+            ww[1][k] = w.u[2u + (g0 + 1u) * P + k];
+            cn[0][k] = g0 == 0u ? st[k] : (w.u[2u + max(g0, 1u) * P - P + k] & 0x3ffu);
+            cn[1][k] = ww[0][k] & 0x3ffu;
+        }
+    }
+    const float offs = float(8u * ((1u << P) - 1u));
+    float t[NT], tr[NT];
+    [[unroll]] for (uint n = 0u; n < NT; n++) { t[n] = 0.0; tr[n] = 0.0; }
+    [[unroll]] for (uint pk = 0u; pk < 2u; pk++) {
+        uvec4 rw = uvec4(0u);
+        if (RES) {
+            const uint ri = 2u + 8u * P + (g0 + pk) * 4u;
+            rw = uvec4(w.u[ri], w.u[ri + 1u], w.u[ri + 2u], w.u[ri + 3u]);
+        }
+        [[unroll]] for (uint s = 0u; s < 8u; s++) {
+            uint q = eq_pk(cn[pk][0], ww[pk][0], s);
+            if (P >= 2u) q = (q << 1u) + eq_pk(cn[pk][1], ww[pk][1], s);
+            if (P >= 3u) q = (q << 1u) + eq_pk(cn[pk][2], ww[pk][2], s);
+            if (P >= 4u) q = (q << 1u) + eq_pk(cn[pk][3], ww[pk][3], s);
+            const vec4 cv = vec4(uvec4(q, q >> 8u, q >> 16u, q >> 24u) & 255u) - offs;
+            [[unroll]] for (uint n = 0u; n < NT; n++) t[n] += dot(cv, XV(n, c, 8u * pk + s));
+            if (RES) {
+                const uint h = (rw[s >> 1u] >> (16u * (s & 1u))) & 0xffffu;
+                const vec4 qv = vec4(uvec4(h, h >> 4u, h >> 8u, h >> 12u) & 15u) * 2.0 - 15.0;
+                [[unroll]] for (uint n = 0u; n < NT; n++) tr[n] += dot(qv, XV(n, c, 8u * pk + s));
+            }
+        }
+    }
+    [[unroll]] for (uint n = 0u; n < NT; n++) acc[n] += S * (t[n] + rel * tr[n]);
+}
+
 void dot64(uint ty, uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, inout float acc[NT]) {
+    if (is_eq(ty)) { dot64_eq(ty, base, a, r, c, acc); return; }
 #ifdef QX_GSQ
     if (gsq_is(ty)) { dot64_gsq(ty, base, a, r, c, acc); return; }
 #endif
@@ -310,6 +388,15 @@ void dot64(uint ty, uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, ui
 }
 
 void main() {
+    // the LUT words are fetched now and written to shared memory just before the first barrier of the x set-up below, so
+    // their latency overlaps the x loads (and the barrier that publishes the LUT is the one x needs anyway)
+    uint lut_r[8];
+    if (EQ0 || EQ1) {
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            lut_r[j] = 0u;
+            if (j * WG_X < 1024u) lut_r[j] = w_u32[4352u + j * WG_X + gl_LocalInvocationID.x];
+        }
+    }
     if (TYPE == 23 || (MODE == 2 && TYPE1 == 23)) {
         if (gl_LocalInvocationID.x < 16u) KV_IQ4[gl_LocalInvocationID.x] = float(KV_IQ4_C[gl_LocalInvocationID.x]);
         barrier();
@@ -360,13 +447,46 @@ void main() {
         const uint k4 = pc.K / 4u;
         const uint n_load = MODE >= 2 ? n_tok : NT;
         const uint nv = n_load * k4;
-        for (uint i = gl_LocalInvocationID.x; i < nv; i += WG_X) {
-            const uint n = i / k4, e = i % k4;
-            const uint src = MODE >= 2
-                ? pc.in_off + mtok[n] * pc.fs + (MODE == 3 ? mslot[n] * pc.in_kstride : 0u)
-                : g_in + n * g_cin;
-            xs4[(n * g_cpn + e / 16u) * XSTRIDE + e % 16u] = act4[src / 4u + e];
+        if (ROT == 1) {
+            // RHT256 of every 256-element block of every column (all invocations take part in every block)
+            // (eight blocks per pass: the loads and the rotation chains of the blocks overlap)
+            const uint nbk = pc.K / 256u;
+            const uint t = gl_LocalInvocationID.x;
+            const uint tot = n_load * nbk;
+            for (uint it0 = 0u; it0 < tot; it0 += 8u) {
+                float v[8];
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    const uint it = it0 + j;
+                    v[j] = 0.0;
+                    if (it < tot) {
+                        const uint n = it / nbk, b = it % nbk;
+                        const uint src = MODE >= 2
+                            ? pc.in_off + mtok[n] * pc.fs + (MODE == 3 ? mslot[n] * pc.in_kstride : 0u)
+                            : g_in + n * g_cin;
+                        v[j] = act[src + b * 256u + t];
+                    }
+                }
+                if (it0 == 0u) { if (EQ0 || EQ1) { [[unroll]] for (uint j = 0u; j < 8u; j++) if (j * WG_X < 1024u) eq_lut[j * WG_X + gl_LocalInvocationID.x] = lut_r[j]; } }
+                rht256_x8(v);
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    const uint it = it0 + j;
+                    if (it < tot) {
+                        const uint n = it / nbk, b = it % nbk;
+                        const uint e = b * 256u + t;
+                        xs4[(n * g_cpn + e / 64u) * XSTRIDE + (e % 64u) / 4u][t & 3u] = v[j];
+                    }
+                }
+            }
+        } else {
+            for (uint i = gl_LocalInvocationID.x; i < nv; i += WG_X) {
+                const uint n = i / k4, e = i % k4;
+                const uint src = MODE >= 2
+                    ? pc.in_off + mtok[n] * pc.fs + (MODE == 3 ? mslot[n] * pc.in_kstride : 0u)
+                    : g_in + n * g_cin;
+                xs4[(n * g_cpn + e / 16u) * XSTRIDE + e % 16u] = act4[src / 4u + e];
+            }
         }
+        if (ROT == 0) { if (EQ0 || EQ1) { [[unroll]] for (uint j = 0u; j < 8u; j++) if (j * WG_X < 1024u) eq_lut[j * WG_X + gl_LocalInvocationID.x] = lut_r[j]; } }
         barrier();
         if (NEED_XSUM) {
             for (uint i = gl_LocalInvocationID.x; i < n_load * g_cpn; i += WG_X) {
@@ -378,6 +498,7 @@ void main() {
         }
     }
 
+    if (XG == 1 && (EQ0 || EQ1)) { if (EQ0 || EQ1) { [[unroll]] for (uint j = 0u; j < 8u; j++) if (j * WG_X < 1024u) eq_lut[j * WG_X + gl_LocalInvocationID.x] = lut_r[j]; } barrier(); }
     const uint SG = gl_SubgroupSize, lane = gl_SubgroupInvocationID;
     const uint NC = pc.K / 64u;
     const uint LPR = pc.G >> 8u; // lanes per row: a power of two <= min(SG, NC) (the xor reduction below), chosen on the host
@@ -418,17 +539,25 @@ void main() {
             barrier();
         }
         if (gi != 0u || li != 0u || row >= pc.N) continue;
+        // Elastic: the F32 factor of the row (tensor scale * row scale)
+        float rs0 = 1.0, rs1 = 1.0;
+        if (EQ0) {
+            RsRef rr = RsRef(base + uint64_t(pc.b0));
+            rs0 = rr.f[row];
+            if (MODE == 1) rs1 = rr.f[row + pc.N];
+        }
+        if (MODE == 2 && EQ1) rs1 = RsRef(base + uint64_t(pc.b1)).f[row];
         [[unroll]] for (uint n = 0; n < NT; n++) {
             if (MODE >= 2 && n >= n_tok) continue;
             float y;
             if (MODE == 0) {
-                y = pc.scale * s0[n];
+                y = pc.scale * (s0[n] * rs0);
                 if (row < pc.n_silu) y = silu(y);
                 if (pc.mul_off != 0xFFFFFFFFu) y *= act[pc.mul_off + n * pc.mul_stride];
             } else if (MODE == 1 || MODE == 2) {
-                y = silu(s0[n]) * s1[n];
+                y = silu(s0[n] * rs0) * (s1[n] * rs1);
             } else {
-                y = mwk[n] * s0[n];
+                y = mwk[n] * (s0[n] * rs0);
             }
             const uint o = (MODE >= 2 ? pc.out_off + mtok[n] * pc.fs + mslot[n] * pc.out_kstride : out_off + n * cout) + row;
             if (ACC == 1) y += act[o];

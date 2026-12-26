@@ -4,7 +4,10 @@
 #include "moe_common.glsl"
 #include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform PC { uint part_off, S, qkv_off, out_off; uint fs, pad0, pad1, pad2; } pc;
+layout(push_constant) uniform PC { uint part_off, S, qkv_off, out_off; uint fs, outr_off, pad1, pad2; } pc; // outr_off: 0xFFFFFFFF = no rotated copy
+shared float rht_tmp[256];
+#define RHT_X1
+#include "qwen4exp_rht.glsl"
 void main() {
     const uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, fo = gl_WorkGroupID.z * pc.fs;
     float M = -1e30;
@@ -16,5 +19,8 @@ void main() {
         L += act[b + 257u] * c;
         O += act[b + t] * c;
     }
-    act[pc.out_off + fo + h * 256u + t] = O / L * sigmoid_f(act[pc.qkv_off + fo + h * 512u + 256u + t]);
+    const float y = O / L * sigmoid_f(act[pc.qkv_off + fo + h * 512u + 256u + t]);
+    act[pc.out_off + fo + h * 256u + t] = y;
+    // Elastic weights: the RHT256-rotated attention output (one workgroup = one head = one 256-block)
+    if (pc.outr_off != 0xFFFFFFFFu) act[pc.outr_off + fo + h * 256u + t] = rht256_wg(y);
 }

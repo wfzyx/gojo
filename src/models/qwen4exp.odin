@@ -166,6 +166,7 @@ QxLayer :: struct {
 
 QxAct :: struct {
 	r, xn, lo, gate, mixed, qkvz, ba, cv, gdn_out, part, attn_out, blk_out: u32,
+	rot, rot_b, xnr, mixedr, attn_outr:                                      u32, // Elastic: RHT256-rotated copies of a matrix input (two slots; the fallback for big inputs) and of xn
 	ple_in, ple_key, ple_val, moe_h, sh_h, ypart, ysh, logits:             u32,
 	mtp_in:                                                                 u32, // [4][4096] eh_proj inputs
 	hbuf, mtph, hc_scr:                                                     u32, // trunk h rows [QX_TMAX][8192]; MTP h; hc_di scratch + counters
@@ -217,6 +218,7 @@ QxModel :: struct {
 	hc_head_norm: u32,
 	hc_head_down, hc_head_up, output: QMat,
 	n_vocab:      int,
+	eq:           bool, // Magnitude Elastic weights (RHT256 basis): token-by-token prefill, rotated matrix inputs
 	eps:          f32,
 	rope_base:    f32,
 	n_ctx:        u32,
@@ -229,7 +231,7 @@ QxModel :: struct {
 	weights, acts, kvbuf, params, io: core.Buffer,
 	act:          QxAct,
 	pipes:        map[u64]core.Pipeline,
-	sh:           struct {hc_pre, hc_mix, hc_post, embed, gdn_conv, gdn, attn, attn_comb, router, moe_comb, ple, mtp_in: core.Pipeline, hc_di, hc_up_mix: [QX_TMAX + 1]core.Pipeline},
+	sh:           struct {hc_pre, hc_mix, hc_post, embed, gdn_conv, gdn, attn, attn_comb, router, moe_comb, ple, mtp_in, rht: core.Pipeline, hc_di, hc_up_mix: [QX_TMAX + 1]core.Pipeline},
 	fw:           core.FreeWeights,
 	// experts
 	store:        []core.Buffer,
@@ -295,6 +297,16 @@ qt :: proc(m: ^QxModel, name: string) -> ^core.GGUF_Tensor {
 @(private = "file")
 qn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
 
+// optional tensor lookup (the Elastic companion scales)
+qt_find :: proc(m: ^QxModel, name: string) -> (^core.GGUF_Tensor, bool) {
+	if t, ok := &m.g1.tensors[name]; ok do return t, true
+	for &g in m.gx do if t, ok := &g.tensors[name]; ok do return t, true
+	return nil, false
+}
+
+// the model qx_load is loading (p_mat reads the Elastic companion scales through it)
+qx_loading: rawptr
+
 // A tensor the converter may have merged ([a | b] rows): the merged tensor if the file has it, else the parts in order
 // (llama.cpp's create_merged).
 @(private = "file")
@@ -332,7 +344,7 @@ p_f32 :: proc(p: ^core.Packer, t: ^core.GGUF_Tensor, dry: bool) -> u32 {
 @(private = "file")
 qx_is_raw_type :: proc(t: core.GGML_Type) -> bool {
 	#partial switch t {
-	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .Q2_0: return true
+	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .Q2_0, .MXFP4: return true
 	}
 	return false
 }
@@ -350,7 +362,7 @@ qx_deq_type_ok :: proc(t: core.GGML_Type) -> bool {
 @(private = "file")
 qx_dense_native :: proc(t: core.GGML_Type) -> bool {
 	#partial switch t {
-	case .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS: return true
+	case .BF16, .Q8_0, .Q4_K, .Q5_K, .Q6_K, .IQ4_XS, .Elastic1, .Elastic2, .Elastic3, .Elastic4, .Elastic6, .Elastic8: return true
 	}
 	return qx_is_raw_type(t)
 }
@@ -473,7 +485,40 @@ p_mat :: proc(p: ^core.Packer, base: u64, ts: []^core.GGUF_Tensor, dry: bool) ->
 				copy(core.uploader_alloc(p.ctx, &p.up, p.dst, o + s, n), tmp[s:][:n])
 			}
 		}
-	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .Q2_0:
+	case .Elastic1, .Elastic2, .Elastic3, .Elastic4, .Elastic6, .Elastic8:
+		// Magnitude Elastic: repacked blocks (qwen4exp_eq.odin) at a, one F32 factor per row (tensor scale * row scale) at b
+		code := eq_type_code(ts[0].type)
+		m.type = code
+		bb := eq_block_bytes(code)
+		nb := K / 256
+		wbytes := N * nb * bb
+		rs_off := core.align_up(wbytes, 16)
+		o := core.pk_alloc(p, rs_off + N * 4)
+		m.addr = base + u64(o)
+		m.a = 0
+		m.b = u32(rs_off)
+		if !dry {
+			row0 := 0
+			for t in ts {
+				rows := int(t.dims[1])
+				_, sbytes := core.ggml_block_size(t.type)
+				CH :: 8192
+				for r0 := 0; r0 < rows; r0 += CH {
+					nr := min(CH, rows - r0)
+					dst := core.uploader_alloc(p.ctx, &p.up, p.dst, o + (row0 + r0) * nb * bb, nr * nb * bb)
+					eq_repack(t.type, t.data[r0 * nb * sbytes:][:nr * nb * sbytes], dst, nr * nb)
+				}
+				f := eq_factors((^QxModel)(qx_loading), t, 1, rows)
+				defer delete(f)
+				for r0 := 0; r0 < rows; r0 += 1 << 20 {
+					nr := min(1 << 20, rows - r0)
+					dst := core.uploader_alloc(p.ctx, &p.up, p.dst, o + rs_off + (row0 + r0) * 4, nr * 4)
+					copy(dst, mem.slice_to_bytes(f[r0:][:nr]))
+				}
+				row0 += rows
+			}
+		}
+	case .Q4_0, .Q2_K, .Q3_K, .IQ4_NL, .IQ2_XXS, .IQ2_XS, .IQ2_S, .IQ3_XXS, .IQ3_S, .Q2_0, .MXFP4:
 		// GSQ-RCO: native GGUF blocks, rows of the tensors concatenated (offset a from the base address)
 		size := 0
 		for t in ts do size += len(t.data)
@@ -496,11 +541,38 @@ p_mat :: proc(p: ^core.Packer, base: u64, ts: []^core.GGUF_Tensor, dry: bool) ->
 	return m
 }
 
+// expert types with their own layout (Elastic + F32 row factors, raw MXFP4 blocks), always resident in VRAM
+qx_ex_custom :: proc(t: core.GGML_Type) -> bool {return core.elastic_planes(t) > 0 || t == .MXFP4}
+
+// one expert's matrix (nrows x K) in the record: blocks at f.qs, Elastic row factors (F32) at f.qh; returns the next offset
+qx_ex_layout :: proc(t: core.GGML_Type, code: u32, nrows, K: int, off: u32, f: ^Qx_Fields) -> u32 {
+	o := u32(core.align_up(int(off), 256))
+	f^ = {}
+	f.qs = o
+	if core.elastic_planes(t) > 0 {
+		wb := core.align_up(eq_rows_bytes(code, nrows, K), 16)
+		f.qh = o + u32(wb)
+		return f.qh + u32(nrows * 4)
+	}
+	return o + u32(nrows * K / 32 * 17) // MXFP4: raw GGUF blocks
+}
+
+qx_ex_pack :: proc(t: ^core.GGUF_Tensor, e, nrows, K: int, rec: [^]u8, f: ^Qx_Fields, fac: []f32) {
+	if core.elastic_planes(t.type) > 0 {
+		eq_pack_expert(t, e, nrows, K, rec[f.qs:][:eq_rows_bytes(eq_type_code(t.type), nrows, K)])
+		mem.copy(&rec[f.qh], &fac[e * nrows], nrows * 4)
+	} else {
+		n := nrows * K / 32 * 17
+		mem.copy(&rec[f.qs], raw_data(t.data[e * n:]), n)
+	}
+}
+
 @(private = "file")
 qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
 	// the IQ2/IQ3 lookup grids go first (byte 0 of the weights): cached VRAM, read by shaders/qwen4exp_gsq.glsl via w_u32
-	grids: [4352]u32
+	grids: [QX_EQ_LUT_WORD + 1024]u32
 	qx_copy_iq_grids_c(raw_data(grids[:]))
+	for i in 0 ..< 1024 do grids[QX_EQ_LUT_WORD + i] = QX_ELASTIC_OFF8[i] // Elastic SignSwap trellis LUT, after the IQ grids
 	g_off := p_raw(p, mem.slice_to_bytes(grids[:]), dry)
 	assert(g_off == 0)
 	for il in 0 ..< m.n_moe {
@@ -596,6 +668,7 @@ qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
 // mtp_path: a standalone MTP sidecar GGUF (-md) holding blk.<n_layer>.* when the main GGUF has no MTP block
 qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_mib: int, cpu_threads: int, ub: u32 = 512, mtp := false, mtp_path := "") -> bool {
 	m.ctx = ctx
+	qx_loading = rawptr(m)
 	ok: bool
 	m.g1, ok = core.gguf_open(path)
 	if !ok do return false
@@ -689,6 +762,9 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	qx_load_dense(m, &p, wbase, false)
 	core.uploader_destroy(ctx, &p.up)
 	fmt.eprintfln("dense weights: %.1f MiB in VRAM (%.1fs)", f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
+	m.eq = qx_is_eq_code(m.output.type)
+	if m.eq && QX_E != 2048 do return qfail("Elastic weights are only supported for E = 2048 (got %d)", QX_E)
+	if m.eq do fmt.eprintln("Magnitude Elastic weights (RHT256 basis)")
 	if qx_requant_n > 0 do fmt.eprintfln("note: %d dense matrices mix quantisations (or are F16/F32) and were requantised to Q8_0", qx_requant_n)
 
 	// experts -> pinned host memory, one allocation per layer
@@ -710,6 +786,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		for t in ([]^core.GGUF_Tensor{gt, ut, dt}) {
 			if t.type == .IQ1_M do continue
 			if be, _ := core.ggml_block_size(t.type); int(t.dims[0]) % int(be) != 0 do return qfail("layer %d: expert tensor %s row %d is not a multiple of its %v block size %d", il, t.name, t.dims[0], t.type, be)
+			if qx_ex_custom(t.type) do continue
 			if !qx_deq_type_ok(t.type) || t.type == .F32 || t.type == .F16 || t.type == .BF16 || t.type == .Q4_1 || t.type == .Q5_0 || t.type == .Q5_1 {
 				return qfail("layer %d: expert tensor %s has unsupported type %v", il, t.name, t.type)
 			}
@@ -718,19 +795,29 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		xt :: proc(t: core.GGML_Type) -> u32 {
 			if t == .IQ1_M do return u32(core.GGML_Type.Q4_0)
 			if t == .Q8_0 do return QX_T_Q8_0X // raw Q8_0 expert blocks (the MTP sidecar's experts); 8 is the dense Q8_0 layout
+			if code := eq_type_code(t); code != 0 do return code // Elastic: repacked blocks + F32 row factors (qwen4exp_eq.odin)
 			return u32(t)
 		}
 		ex.gu_t, ex.up_t, ex.dn_t = xt(gt.type), xt(ut.type), xt(dt.type)
 		nb_gu := u32(QX_FE * QX_E / 256)
 		nb_dn := u32(QX_E * QX_FE / 256)
-		off := qx_layout_c(ex.gu_t, nb_gu, 0, &ex.gate)
-		off = qx_layout_c(ex.up_t, nb_gu, off, &ex.up)
-		off = qx_layout_c(ex.dn_t, nb_dn, off, &ex.down)
+		custom := qx_ex_custom(gt.type) || qx_ex_custom(ut.type) || qx_ex_custom(dt.type)
+		off: u32
+		if custom {
+			// Elastic / MXFP4 experts (any mix): own layouts, always VRAM resident
+			off = qx_ex_layout(gt.type, ex.gu_t, QX_FE, QX_E, 0, &ex.gate)
+			off = qx_ex_layout(ut.type, ex.up_t, QX_FE, QX_E, off, &ex.up)
+			off = qx_ex_layout(dt.type, ex.dn_t, QX_E, QX_FE, off, &ex.down)
+		} else {
+			off = qx_layout_c(ex.gu_t, nb_gu, 0, &ex.gate)
+			off = qx_layout_c(ex.up_t, nb_gu, off, &ex.up)
+			off = qx_layout_c(ex.dn_t, nb_dn, off, &ex.down)
+		}
 		L.rec = int(off)
 		m.layers_c[il] = ex^
 		// the sidecar's MTP block (Q8_0, ~2.5 GiB of experts) does not fit in the GTT next to the trunk's pinned experts
 		// (the trunk alone fills ~99% of it): its experts sit in VRAM for good and every lookup hits
-		L.vram = sidecar && il == m.n_layer
+		L.vram = (sidecar && il == m.n_layer) || custom
 		base: [^]u8
 		up: core.Uploader
 		if L.vram {
@@ -750,8 +837,21 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 			fmt.eprintfln("note: layer %d requantising IQ1_M expert tensor(s) to Q4_0", il)
 		}
 		defer if len(qtmp) > 0 do delete(qtmp)
+		fac: [3][]f32
+		if custom {
+			if core.elastic_planes(gt.type) > 0 do fac[0] = eq_factors(m, gt, QX_NE, QX_FE)
+			if core.elastic_planes(ut.type) > 0 do fac[1] = eq_factors(m, ut, QX_NE, QX_FE)
+			if core.elastic_planes(dt.type) > 0 do fac[2] = eq_factors(m, dt, QX_NE, QX_E)
+		}
+		defer for f in fac do if f != nil do delete(f)
 		for e in 0 ..< QX_NE {
 			rec := L.vram ? raw_data(core.uploader_alloc(ctx, &up, &m.store[il], e * L.rec, L.rec)) : base[e * L.rec:]
+			if custom {
+				qx_ex_pack(gt, e, QX_FE, QX_E, rec, &ex.gate, fac[0])
+				qx_ex_pack(ut, e, QX_FE, QX_E, rec, &ex.up, fac[1])
+				qx_ex_pack(dt, e, QX_E, QX_FE, rec, &ex.down, fac[2])
+				continue
+			}
 			if gt.type == .IQ1_M {
 				qx_iq1m_to_q4_0_c(raw_data(gt.data[e * gbytes:]), raw_data(qtmp), nb_gu)
 				qx_repack_c(ex.gu_t, raw_data(qtmp), nb_gu, rec, &ex.gate)
@@ -815,6 +915,11 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	a.ysh = AL(&o, E)
 	a.logits = AL(&o, u32(m.n_vocab))
 	a.mtp_in = AL(&o, QX_HC * 2 * E)
+	a.rot = AL(&o, u32(QX_HC) * E) // Elastic: rotated copies of a matrix input (up to 8192), two slots, and of xn
+	a.rot_b = AL(&o, u32(QX_HC) * E)
+	a.xnr = AL(&o, u32(QX_HC) * E)
+	a.mixedr = AL(&o, E) // the block input / attention output, rotated by hc_mix / attn_comb
+	a.attn_outr = AL(&o, u32(QX_NH * 256))
 	for &L in m.layers do L.sel_off = AL(&o, u32(QX_SEL))
 	m.fs = o
 	o = QX_TMAX * m.fs
@@ -1347,6 +1452,7 @@ qx_la_learn :: proc(m: ^QxModel, T: int) {
 
 // ---------------------------------------------------------------- graph
 
+SPV_QX_RHT :: #load("../../build/shaders/qwen4exp_rht.spv")
 SPV_QX_MV :: #load("../../build/shaders/qwen4exp_mv.spv")
 SPV_QX_MV_GSQ :: #load("../../build/shaders/qwen4exp_mv_gsq.spv")
 SPV_QX_MV_IQ  :: #load("../../build/shaders/qwen4exp_mv_iq.spv")
@@ -1372,17 +1478,18 @@ QX_MV_MODE_EXP_DN :: 3
 
 // x of nt columns of K in shared memory up to 8192 values, else read from the activations (xg)
 // type1: MODE 2's up matrix type when it differs from the gate's (0: same)
-qx_mv_pipe :: proc(m: ^QxModel, type, mode, K: u32, nt: u32 = 1, wg_x: u32 = 256, type1: u32 = 0) -> core.Pipeline {
+qx_mv_pipe :: proc(m: ^QxModel, type, mode, K: u32, nt: u32 = 1, wg_x: u32 = 256, type1: u32 = 0, rot: u32 = 0) -> core.Pipeline {
 	t1 := type1 == 0 ? type : type1
 	need := nt * K
 	xg: u32 = need > QX_MV_XS_MAX ? 1 : 0
 	xcap: u32 = need <= 256 ? 256 : (need <= 512 ? 512 : (need <= 2048 ? 2048 : (need <= 4096 ? 4096 : (need <= 8192 ? 8192 : (need <= 10240 ? 10240 : 12288)))))
-	key := u64(type) << 32 | u64(mode) << 24 | u64(nt) << 20 | u64(xg) << 16 | u64(xcap) | u64(wg_x == 128 ? 1 : 0) << 40 | u64(t1) << 48
+	key := u64(type) << 32 | u64(mode) << 24 | u64(nt) << 20 | u64(xg) << 16 | u64(xcap) | u64(wg_x == 128 ? 1 : 0) << 40 | u64(rot) << 41 | u64(t1) << 48
+	assert(rot == 0 || xg == 0) // the fused rotation fills x in shared memory
 	if p, ok := m.pipes[key]; ok do return p
 	is_iq :: proc(t: u32) -> bool {return t == 16 || t == 17 || t == 18 || t == 21 || t == 22}
-	is_gsq :: proc(t: u32) -> bool {return t == 2 || t == 10 || t == 11 || t == 20 || t == 42 || t == 43}
+	is_gsq :: proc(t: u32) -> bool {return t == 2 || t == 10 || t == 11 || t == 20 || t == 39 || t == 42 || t == 43}
 	spv := (is_iq(type) || (mode == 2 && is_iq(t1))) ? SPV_QX_MV_IQ : (is_gsq(type) || (mode == 2 && is_gsq(t1))) ? SPV_QX_MV_GSQ : SPV_QX_MV
-	p := qx_pipe(m.ctx, fmt.aprintf("mv_t%d%s_m%d_n%d%s%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", mode, nt, xg == 1 ? "g" : "", wg_x == 128 ? "_w4" : ""), spv, {type, mode, xcap, 0, nt, xg, wg_x, t1}, 32)
+	p := qx_pipe(m.ctx, fmt.aprintf("mv_t%d%s_m%d_n%d%s%s%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", mode, nt, xg == 1 ? "g" : "", wg_x == 128 ? "_w4" : "", rot == 1 ? "_rot" : ""), spv, {type, mode, xcap, 0, nt, xg, wg_x, t1, rot}, 32)
 	m.pipes[key] = p
 	return p
 }
@@ -1407,6 +1514,17 @@ qx_pipelines :: proc(m: ^QxModel) {
 	s.moe_comb = qx_pipe(c, "moe_comb", SPV_QX_MOE_COMB, nil, 32)
 	s.ple = qx_pipe(c, "ple", SPV_QX_PLE, nil, 32)
 	s.mtp_in = qx_pipe(c, "mtp_in", SPV_QX_MTP_IN, nil, 32)
+	s.rht = qx_pipe(c, "rht", SPV_QX_RHT, nil, 32)
+}
+
+// the input offset a matrix reads: the RHT256-rotated copy for Elastic weights
+qx_in :: proc(W: QMat, plain, rotated: u32) -> u32 {return qx_is_eq_code(W.type) ? rotated : plain}
+qx_in_t :: proc(t: u32, plain, rotated: u32) -> u32 {return qx_is_eq_code(t) ? rotated : plain}
+
+// RHT256 rotation of `blocks` 256-blocks per row, `rows` rows (stride in_ks / out_ks) of `nt` columns (stride in_cs / out_cs)
+qx_rht :: proc(m: ^QxModel, cb: vk.CommandBuffer, in_off, in_cs, in_ks, out_off, out_cs, out_ks, blocks, rows, nt: u32) {
+	push := [6]u32{in_off, in_cs, in_ks, out_off, out_cs, out_ks}
+	core.cmd_dispatch(cb, m.ctx, m.sh.rht, blocks, rows, nt, push[:])
 }
 
 // lanes of a 32-lane subgroup that share one row: a power of two <= the row's 64-element chunk count (K = 640: 10 -> 8)
@@ -1436,14 +1554,27 @@ QX_MV_XS_MAX: u32 = 12288 // GOJO_MV_XS: most x values (all columns) kept in sha
 
 // Dense matvec over nt token columns (column n: input in_off + n * in_cs, output out_off + n * out_cs, gate
 // mul_off + n * mul_cs): out[r] = epi(scale * W[r] x) (MODE 0) or silu(W[r] x) * W[r + N] x (MODE 1, N = rows / 2).
-qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off: u32, scale: f32 = 1, n_silu: u32 = 0, mul_off: u32 = 0xFFFFFFFF, nt: u32 = 1, in_cs: u32 = 0, out_cs: u32 = 0, mul_cs: u32 = 0, bar := true) {
+qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off: u32, scale: f32 = 1, n_silu: u32 = 0, mul_off: u32 = 0xFFFFFFFF, nt: u32 = 1, in_cs: u32 = 0, out_cs: u32 = 0, mul_cs: u32 = 0, bar := true, rotated := false) {
 	if nt > 1 && nt * W.K > QX_MV_XS_MAX && mode == QX_MV_MODE_DENSE && 2 * W.K <= QX_MV_XS_MAX {
 		// x of all columns would not fit in shared memory (reading it from the activation buffer is slow): two column
 		// groups, each with x in shared memory (every column keeps its own sums, so the result is unchanged)
 		h := (nt + 1) / 2
-		qx_mv(m, cb, W, mode, in_off, out_off, scale, n_silu, mul_off, h, in_cs, out_cs, mul_cs, false)
-		qx_mv(m, cb, W, mode, in_off + h * in_cs, out_off + h * out_cs, scale, n_silu, mul_off == 0xFFFFFFFF ? mul_off : mul_off + h * mul_cs, nt - h, in_cs, out_cs, mul_cs, bar)
+		qx_mv(m, cb, W, mode, in_off, out_off, scale, n_silu, mul_off, h, in_cs, out_cs, mul_cs, false, rotated)
+		qx_mv(m, cb, W, mode, in_off + h * in_cs, out_off + h * out_cs, scale, n_silu, mul_off == 0xFFFFFFFF ? mul_off : mul_off + h * mul_cs, nt - h, in_cs, out_cs, mul_cs, bar, rotated)
 		return
+	}
+	// Elastic weights live in the RHT256 basis: the kernel rotates x as it loads it into shared memory; an input too big
+	// for that (nt * K > QX_MV_XS_MAX) is rotated by a dispatch of its own first (the two slots keep an independent pair apart)
+	rot: u32 = 0
+	if qx_is_eq_code(W.type) && !rotated {
+		if nt * W.K > QX_MV_XS_MAX {
+			slot := bar ? m.act.rot : m.act.rot_b
+			qx_rht(m, cb, in_off, in_cs, 0, slot, m.fs, 0, W.K / 256, 1, nt)
+			core.cmd_barrier(cb)
+			qx_mv(m, cb, W, mode, slot, out_off, scale, n_silu, mul_off, nt, m.fs, out_cs, mul_cs, bar, true)
+			return
+		}
+		rot = 1
 	}
 	N := mode == QX_MV_MODE_SWIGLU ? W.N / 2 : W.N
 	// G subgroups share a row (split K) until there are enough workgroups
@@ -1452,7 +1583,7 @@ qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off:
 	rps := 32 / lpr
 	wg_x: u32 = 256
 	n_sg: u32 = 8
-	if mode == QX_MV_MODE_SWIGLU && N <= 512 && lpr * 2 > nc {
+	if mode == QX_MV_MODE_SWIGLU && N <= 512 && lpr * 2 > nc && rot == 0 {
 		wg_x = 128
 		n_sg = 4
 	}
@@ -1461,17 +1592,19 @@ qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off:
 	rows_wg := rps * (n_sg / G)
 	tiles := (N + rows_wg - 1) / rows_wg
 	push := [24]u32{u32(W.addr), u32(W.addr >> 32), W.K, N, in_off, in_cs, out_off, out_cs, W.a, W.b, W.c, W.d, 0, 0, 0, 0, 0, 0, n_silu, mul_off, core.f32w(scale), mul_cs, m.fs, G | lpr << 8}
-	pipe := qx_mv_pipe(m, W.type, mode, W.K, nt, wg_x)
+	pipe := qx_mv_pipe(m, W.type, mode, W.K, nt, wg_x, 0, rot)
 	if core.prof.enabled do pipe.name = fmt.aprintf("%s_K%d_N%d", pipe.name, W.K, N)
 	core.cmd_dispatch(cb, m.ctx, pipe, min(tiles, QX_MV_GRID), 1, 1, push[:])
 	if bar do core.cmd_barrier(cb) // bar = false: the next dispatch is independent and may overlap this one
 }
 
 // Routed experts of nt tokens (token z in frame z).
-qx_emv :: proc(m: ^QxModel, cb: vk.CommandBuffer, L: ^QxLayer, gu: bool, in_off, in_ks, out_off, out_ks: u32, nt: u32 = 1, bar := true) {
+qx_emv :: proc(m: ^QxModel, cb: vk.CommandBuffer, L: ^QxLayer, gu: bool, in_off_, in_ks_, out_off, out_ks: u32, nt: u32 = 1, bar := true, rotated := false) {
 	ex := &L.ex
 	K: u32 = u32(gu ? QX_E : QX_FE)
 	N: u32 = u32(gu ? QX_FE : QX_E)
+	in_off, in_ks := in_off_, in_ks_
+	rot: u32 = qx_is_eq_code(gu ? ex.gu_t : ex.dn_t) && !rotated ? 1 : 0 // Elastic experts: the kernel rotates x (RHT256) as it loads it
 	f0 := gu ? ex.gate : ex.down
 	f1 := ex.up
 	t := gu ? ex.gu_t : ex.dn_t
@@ -1481,7 +1614,7 @@ qx_emv :: proc(m: ^QxModel, cb: vk.CommandBuffer, L: ^QxLayer, gu: bool, in_off,
 	rows_wg := (32 / lpr) * 8
 	tiles := (N + rows_wg - 1) / rows_wg
 	// Dedupe MODE 3 (down, K=512, small smem) across verify tokens; keep MODE 2 (gate/up, K=2048) at NT=1 for occupancy.
-	core.cmd_dispatch(cb, m.ctx, qx_mv_pipe(m, t, gu ? QX_MV_MODE_EXP_GU : QX_MV_MODE_EXP_DN, K, gu ? 1 : nt, 256, gu ? ex.up_t : 0), tiles, u32(QX_TOPK), nt, push[:])
+	core.cmd_dispatch(cb, m.ctx, qx_mv_pipe(m, t, gu ? QX_MV_MODE_EXP_GU : QX_MV_MODE_EXP_DN, K, gu ? 1 : nt, 256, gu ? ex.up_t : 0, rot), tiles, u32(QX_TOPK), nt, push[:])
 	if bar do core.cmd_barrier(cb)
 }
 
@@ -1501,7 +1634,10 @@ qx_hc_mix :: proc(m: ^QxModel, cb: vk.CommandBuffer, norm: u32, di, up: QMat, nt
 	c := m.ctx
 	a := &m.act
 	fs := m.fs
-	pp := [5]u32{a.r + f0, norm, a.xn + f0, fs, core.f32w(m.eps)}
+	// Elastic down / inject projection: hc_pre also writes the RHT256-rotated normalised streams (K = 8192 would not fit the
+	// matvec kernel's shared memory for several columns)
+	eq_di := qx_is_eq_code(di.type)
+	pp := [6]u32{a.r + f0, norm, a.xn + f0, fs, core.f32w(m.eps), eq_di ? a.xnr + f0 : 0xFFFFFFFF}
 	core.cmd_dispatch(cb, c, m.sh.hc_pre, QX_HC, 1, nt, pp[:])
 	core.cmd_barrier(cb)
 	if di.type == 8 && di.K == u32(QX_HC * QX_E) && di.N <= u32(QX_HCLR + QX_HC) && nt >= 1 && nt <= QX_TMAX {
@@ -1509,7 +1645,7 @@ qx_hc_mix :: proc(m: ^QxModel, cb: vk.CommandBuffer, norm: u32, di, up: QMat, nt
 		core.cmd_dispatch(cb, c, m.sh.hc_di[nt], (di.N + 3) / 4, QX_HC, 1, pd[:])
 		core.cmd_barrier(cb)
 	} else {
-		qx_mv(m, cb, di, QX_MV_MODE_DENSE, a.xn + f0, a.lo + f0, 1.0 / QX_HC, u32(QX_HCLR), nt = nt, in_cs = fs, out_cs = fs)
+		qx_mv(m, cb, di, QX_MV_MODE_DENSE, (eq_di ? a.xnr : a.xn) + f0, a.lo + f0, 1.0 / QX_HC, u32(QX_HCLR), nt = nt, in_cs = fs, out_cs = fs, rotated = eq_di)
 	}
 	if up.type == 8 && up.K == u32(QX_HCLR) && up.N == u32(QX_HC * QX_E) && nt >= 1 && nt <= QX_TMAX {
 		pu := [8]u32{u32(up.addr), u32(up.addr >> 32), up.c, a.lo + f0, a.xn + f0, a.mixed + f0, fs, 0}
@@ -1518,7 +1654,7 @@ qx_hc_mix :: proc(m: ^QxModel, cb: vk.CommandBuffer, norm: u32, di, up: QMat, nt
 		core.cmd_barrier(cb)
 	} else {
 		qx_mv(m, cb, up, QX_MV_MODE_DENSE, a.lo + f0, a.gate + f0, nt = nt, in_cs = fs, out_cs = fs)
-		pm := [4]u32{a.xn + f0, a.gate + f0, a.mixed + f0, fs}
+		pm := [5]u32{a.xn + f0, a.gate + f0, a.mixed + f0, fs, m.eq ? a.mixedr + f0 : 0xFFFFFFFF}
 		core.cmd_dispatch(cb, c, m.sh.hc_mix, u32(QX_E / 256), 1, nt, pm[:])
 		core.cmd_barrier(cb)
 	}
@@ -1558,7 +1694,7 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 	// token mixer
 	qx_hc_mix(m, cb, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, nt)
 	if L.is_attn {
-		qx_mv(m, cb, L.qkv, QX_MV_MODE_DENSE, a.mixed, a.qkvz, nt = nt, in_cs = fs, out_cs = fs)
+		qx_mv(m, cb, L.qkv, QX_MV_MODE_DENSE, qx_in(L.qkv, a.mixed, a.mixedr), a.qkvz, nt = nt, in_cs = fs, out_cs = fs, rotated = qx_is_eq_code(L.qkv.type))
 		if nt == 1 {
 			pa := [16]u32{a.qkvz, L.q_norm, L.k_norm, L.k_off, L.v_off, m.n_ctx, a.part, QX_ATT_SPLITS, core.f32w(m.rope_base), core.f32w(m.eps), core.f32w(1.0 / 16.0), 2, fs, 0, 0, 0}
 			core.cmd_dispatch(cb, c, m.sh.attn, u32(QX_NKV), QX_ATT_SPLITS, 1, pa[:])
@@ -1572,12 +1708,12 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 			core.cmd_dispatch(cb, c, m.sh.attn, u32(QX_NKV), QX_ATT_SPLITS, nt, pa[:])
 			core.cmd_barrier(cb)
 		}
-		pc := [8]u32{a.part, QX_ATT_SPLITS, a.qkvz, a.attn_out, fs, 0, 0, 0}
+		pc := [8]u32{a.part, QX_ATT_SPLITS, a.qkvz, a.attn_out, fs, qx_is_eq_code(L.wo.type) ? a.attn_outr : 0xFFFFFFFF, 0, 0}
 		core.cmd_dispatch(cb, c, m.sh.attn_comb, u32(QX_NH), 1, nt, pc[:])
 		core.cmd_barrier(cb)
-		qx_mv(m, cb, L.wo, QX_MV_MODE_DENSE, a.attn_out, a.blk_out, nt = nt, in_cs = fs, out_cs = fs)
+		qx_mv(m, cb, L.wo, QX_MV_MODE_DENSE, qx_in(L.wo, a.attn_out, a.attn_outr), a.blk_out, nt = nt, in_cs = fs, out_cs = fs, rotated = qx_is_eq_code(L.wo.type))
 	} else {
-		qx_mv(m, cb, L.qkvz, QX_MV_MODE_DENSE, a.mixed, a.qkvz, nt = nt, in_cs = fs, out_cs = fs, bar = false)
+		qx_mv(m, cb, L.qkvz, QX_MV_MODE_DENSE, qx_in(L.qkvz, a.mixed, a.mixedr), a.qkvz, nt = nt, in_cs = fs, out_cs = fs, bar = false, rotated = qx_is_eq_code(L.qkvz.type))
 		qx_mv(m, cb, L.ba, QX_MV_MODE_DENSE, a.mixed, a.ba, nt = nt, in_cs = fs, out_cs = fs)
 		pv := [8]u32{a.qkvz, L.conv_w, L.conv_state, a.cv, fs, nt, L.pend_conv, 0}
 		core.cmd_dispatch(cb, c, m.sh.gdn_conv, u32((2 * QX_NK * 128 + QX_NV * 128) / 256), 1, 1, pv[:])
@@ -1585,7 +1721,12 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 		pg := [12]u32{a.qkvz, a.ba, a.cv, fs, L.dt, L.ssm_a, L.ssm_norm, L.gdn_state, a.gdn_out, nt, L.pend_gdn, core.f32w(m.eps)}
 		core.cmd_dispatch(cb, c, m.sh.gdn, u32(QX_NV), 1, 1, pg[:])
 		core.cmd_barrier(cb)
-		qx_mv(m, cb, L.ssm_out, QX_MV_MODE_DENSE, a.gdn_out, a.blk_out, nt = nt, in_cs = fs, out_cs = fs)
+		if qx_is_eq_code(L.ssm_out.type) {
+			// 4096 inputs a column (gdn_out is written by 32 value-head workgroups of 128, not by blocks of 256): rotate on its own
+			qx_rht(m, cb, a.gdn_out, fs, 0, a.rot, fs, 0, u32(QX_NV * 128 / 256), 1, nt)
+			core.cmd_barrier(cb)
+			qx_mv(m, cb, L.ssm_out, QX_MV_MODE_DENSE, a.rot, a.blk_out, nt = nt, in_cs = fs, out_cs = fs, rotated = true)
+		} else do qx_mv(m, cb, L.ssm_out, QX_MV_MODE_DENSE, a.gdn_out, a.blk_out, nt = nt, in_cs = fs, out_cs = fs)
 	}
 	ph := [4]u32{a.r, a.blk_out, a.lo + u32(QX_HCLR), fs}
 	core.cmd_dispatch(cb, c, m.sh.hc_post, u32(QX_E / 256), 1, nt, ph[:])
@@ -1595,10 +1736,10 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 	tb := u32(QX_TBL_BYTE / 8 + il * QX_NE)
 	pr := [8]u32{a.mixed, L.router, L.shexp_g, L.sel_off, tb, qx_mb_req(m, il), fs, 0}
 	// independent pairs share a barrier: router | shared gate/up, routed down | shared down
-	qx_mv(m, cb, L.sh_gu, QX_MV_MODE_SWIGLU, a.mixed, a.sh_h, nt = nt, in_cs = fs, out_cs = fs, bar = false)
+	qx_mv(m, cb, L.sh_gu, QX_MV_MODE_SWIGLU, qx_in(L.sh_gu, a.mixed, a.mixedr), a.sh_h, nt = nt, in_cs = fs, out_cs = fs, bar = false, rotated = qx_is_eq_code(L.sh_gu.type))
 	core.cmd_dispatch(cb, c, m.sh.router, u32((QX_NE + 1 + 1) / 2), 1, nt, pr[:]) // 2 rows a workgroup (4 subgroups each)
 	core.cmd_barrier(cb)
-	qx_emv(m, cb, L, true, a.mixed, 0, a.moe_h, u32(QX_FE), nt)
+	qx_emv(m, cb, L, true, qx_in_t(L.ex.gu_t, a.mixed, a.mixedr), 0, a.moe_h, u32(QX_FE), nt, rotated = qx_is_eq_code(L.ex.gu_t))
 	qx_emv(m, cb, L, false, a.moe_h, u32(QX_FE), a.ypart, u32(QX_E), nt, bar = false)
 	qx_mv(m, cb, L.sh_down, QX_MV_MODE_DENSE, a.sh_h, a.ysh, mul_off = L.sel_off + u32(2 * QX_TOPK + 1), nt = nt, in_cs = fs, out_cs = fs, mul_cs = fs)
 	pm := [8]u32{a.ypart, a.ysh, L.sel_off, tb, qx_mb_resp(m, il), a.r, a.lo + u32(QX_HCLR), fs}
@@ -1663,7 +1804,7 @@ qx_record_head :: proc(m: ^QxModel, cb: vk.CommandBuffer, nt: u32 = 1, f: u32 = 
 	qx_hc_mix(m, cb, norm, down, up, nt, f0)
 	W := m.output
 	if mtp do W.N = m.draft_vocab // drafts only need a likely argmax: the first (most frequent) token ids
-	qx_mv(m, cb, W, QX_MV_MODE_DENSE, a.mixed + f0, a.logits + f0, nt = nt, in_cs = fs, out_cs = fs)
+	qx_mv(m, cb, W, QX_MV_MODE_DENSE, qx_in(W, a.mixed, a.mixedr) + f0, a.logits + f0, nt = nt, in_cs = fs, out_cs = fs, rotated = qx_is_eq_code(W.type))
 	regions: [QX_TMAX]vk.BufferCopy
 	for t in 0 ..< nt do regions[t] = {srcOffset = vk.DeviceSize(a.logits + f0 + t * fs) * 4, dstOffset = vk.DeviceSize(int(t) * m.n_vocab * 4), size = vk.DeviceSize(W.N * 4)}
 	vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, nt, &regions[0])
@@ -1971,6 +2112,7 @@ qx_stats_print :: proc(m: ^QxModel) {
 		100 * f64(m.hits) / f64(max(m.lookups, 1)), m.hits, m.lookups, ex, ly, f64(ns) / 1000 / f64(max(ly, 1)), m.swaps)
 	if m.la_on do fmt.eprintfln("lookahead: %d prefetched, %d hits (%.1f%%); %d predicted, %d late or unused, %d skipped (no free copy buffer)",
 		m.la_prefetched, m.la_hits, 100 * f64(m.la_hits) / f64(max(m.la_prefetched, 1)), m.la_pred, m.la_late, m.la_skipped)
+	if m.step_s > 0 do fmt.eprintfln("decode step (submit to done, T = 1): %.2f ms", m.step_s * 1e3)
 	ph: [5]u64
 	qx_cpu_phases(&ph)
 	d := 1000 * f64(max(ly, 1))
@@ -2081,8 +2223,15 @@ cmd_qx_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		defer delete(out)
 		t1 := time.tick_now()
 		if draft == 0 {
+			margins := os.get_env("GOJO_MARGINS", context.temp_allocator) != ""
 			for _ in 0 ..< a.n_gen {
 				best := i32(slice.max_index(logits))
+				if margins {
+					// debug: logit gap between the best and the runner-up token (a near-tie flips under float reordering)
+					second := f32(-1e30)
+					for v, i in logits do if i32(i) != best && v > second do second = v
+					fmt.eprintfln("margin %d tok %d gap %.4f", len(out), best, logits[best] - second)
+				}
 				append(&out, best)
 				logits = qx_decode(&m, best)
 			}
@@ -2362,7 +2511,7 @@ qx_batch_stage :: proc(m: ^QxModel) {
 	ctx := m.ctx
 	if v := os.get_env("GOJO_STAGE_MIB", context.temp_allocator); v != "" do QX_STAGE_MIB = core.atoi(v)
 	for L in m.layers do if !L.vram do b.slot_bytes = max(b.slot_bytes, L.rec)
-	b.n_stage = (QX_STAGE_MIB << 20) / b.slot_bytes
+	b.n_stage = b.slot_bytes > 0 ? (QX_STAGE_MIB << 20) / b.slot_bytes : 0
 	nl := m.n_moe
 	b.ring_start = make([]int, nl)
 	b.ring_n = make([]int, nl)
@@ -3011,6 +3160,7 @@ QX_PF_TOK_S :: 1.0 / 2500 // batched compute per token (s), a rough floor
 // zero-copy at about half the rate); decode costs one step per token. Pick the cheaper (needs qx_pf_plan first).
 @(private = "file")
 qx_pf_worth :: proc(m: ^QxModel, n: int) -> bool {
+	if m.eq do return false // Elastic weights have no batched (GEMM) kernels yet: the prompt runs as decode steps
 	if v := os.get_env("GOJO_PF_MIN", context.temp_allocator); v != "" do QX_PF_MIN = core.atoi(v)
 	if QX_PF_MIN >= 0 do return n >= QX_PF_MIN
 	b := &m.pf

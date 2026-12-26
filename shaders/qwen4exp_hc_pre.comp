@@ -4,8 +4,11 @@
 #include "moe_common.glsl"
 #include "qwen4exp_common.glsl"
 layout(local_size_x = 256) in;
-layout(push_constant) uniform PC { uint r_off, w_off, xn_off, fs; float eps; } pc;
+layout(push_constant) uniform PC { uint r_off, w_off, xn_off, fs; float eps; uint xnr_off; } pc; // xnr_off: 0xFFFFFFFF = no rotated copy
 shared float red[32];
+shared float rht_tmp8[2048];
+#define RHT_X8
+#include "qwen4exp_rht.glsl"
 void main() {
     const uint s = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, fo = gl_WorkGroupID.z * pc.fs;
     float v[QE / 256u];
@@ -17,8 +20,19 @@ void main() {
     float tot = 0.0;
     for (uint i = 0; i < gl_NumSubgroups; i++) tot += red[i];
     const float sc = inversesqrt(tot / float(QE) + pc.eps);
+    // Elastic weights: the RHT256-rotated copy the down / inject projection reads (QE = 2048: 8 blocks a stream)
+    float xv[QE / 256u];
     [[unroll]] for (uint i = 0; i < QE / 256u; i++) {
         const uint e = s * QE + t + 256u * i;
-        act[pc.xn_off + fo + e] = v[i] * sc * w_f32[pc.w_off + e];
+        xv[i] = v[i] * sc * w_f32[pc.w_off + e];
+        act[pc.xn_off + fo + e] = xv[i];
+    }
+    if (pc.xnr_off != 0xFFFFFFFFu) {
+        if (QE == 2048u) {
+            float x8[8];
+            [[unroll]] for (uint i = 0; i < 8u; i++) x8[i] = xv[min(i, QE / 256u - 1u)];
+            rht256_x8(x8);
+            [[unroll]] for (uint i = 0; i < QE / 256u; i++) act[pc.xnr_off + fo + s * QE + t + 256u * i] = x8[min(i, 7u)];
+        }
     }
 }

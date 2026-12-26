@@ -18,15 +18,18 @@ uint ksign_iq2xs(uint s) { return s | (uint(bitCount(s) & 1) << 7u); }
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GsqRef { uint u[]; };
 
 bool gsq_is(uint ty) {
-    return ty == 2u || ty == 10u || ty == 11u || ty == 16u || ty == 17u || ty == 18u || ty == 20u || ty == 21u || ty == 22u || ty == 42u || ty == 43u;
+    return ty == 2u || ty == 10u || ty == 11u || ty == 16u || ty == 17u || ty == 18u || ty == 20u || ty == 21u || ty == 22u || ty == 39u || ty == 42u || ty == 43u;
 }
 
 const float GSQ_KV_IQ4NL[16] = float[16](-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+
+const int GSQ_KV_MXFP4[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
 
 // bytes of one row of K elements
 uint gsq_rowbytes(uint ty, uint K) {
     if (ty == 2u || ty == 20u) return (K / 32u) * 18u;
     if (ty == 42u) return (K / 64u) * 18u; // Q2_0: K need only be a multiple of 64
+    if (ty == 39u) return (K / 32u) * 17u; // MXFP4: u8 E8M0 scale, 16 bytes of nibbles
     if (ty == 43u) return (K / 32u) * 34u; // Q8_0 experts (internal code 43; 8 is the dense field-split Q8_0)
     if (ty == 10u) return (K / 256u) * 84u;
     if (ty == 11u || ty == 21u) return (K / 256u) * 110u;
@@ -48,6 +51,13 @@ float gsq_elem(GsqRef w, uint ty, uint rb, uint k) {
         const float d = gsq_f16(w, p);
         const uint q = gsq_u8(w, p + 2u + (j & 15u)), nib = j < 16u ? (q & 15u) : (q >> 4u);
         return ty == 2u ? d * float(int(nib) - 8) : d * GSQ_KV_IQ4NL[nib];
+    }
+    if (ty == 39u) { // MXFP4: 32 elements / 17 bytes: E8M0 scale e (half: 2^(e-128)), nibble j of byte j & 15 (j < 16: low, else high)
+        const uint j = k & 31u, p = rb + (k >> 5u) * 17u;
+        const uint e = gsq_u8(w, p);
+        const uint q = gsq_u8(w, p + 1u + (j & 15u)), nib = j < 16u ? (q & 15u) : (q >> 4u);
+        const float d = uintBitsToFloat(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23u));
+        return float(GSQ_KV_MXFP4[nib]) * d;
     }
     if (ty == 43u) { // Q8_0: 32 elements / 34 bytes: f16 d, 32 int8
         const uint j = k & 31u, p = rb + (k >> 5u) * 34u;

@@ -1,0 +1,16 @@
+#version 450
+// RHT256 rotation of whole vectors (the fallback when a matrix input is too large for the matvec kernel's fused rotation):
+//   out[out_off + z out_cs + y out_ks + x 256 + i] = R in[in_off + z in_cs + y in_ks + x 256 + i]   (see qwen4exp_rht.glsl)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint in_off, in_cs, in_ks, out_off, out_cs, out_ks;
+} pc;
+shared float rht_tmp[256];
+#define RHT_X1
+#include "qwen4exp_rht.glsl"
+void main() {
+    const uint blk = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const float v = act[pc.in_off + gl_WorkGroupID.z * pc.in_cs + gl_WorkGroupID.y * pc.in_ks + blk];
+    act[pc.out_off + gl_WorkGroupID.z * pc.out_cs + gl_WorkGroupID.y * pc.out_ks + blk] = rht256_wg(v);
+}

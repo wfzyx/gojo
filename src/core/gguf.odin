@@ -41,7 +41,31 @@ GGML_Type :: enum u32 {
 	NVFP4  = 40,
 	Q1_0   = 41,
 	Q2_0   = 42,
+	F8_E4M3 = 43, // OCP E4M3, one byte a value, no block scale (a weight's scales live in companion tensors)
+	// Magnitude Elastic Matryoshka SignSwap trellis (EQ1..EQ8): 256 weights per block, private 10100 + bits id space.
+	// [UE4M3 scale | ceil(10 p / 8) B packed 10-bit init states | p planes x 32 B MSB-first 4-bit symbols]; EQ6 / EQ8 append
+	// [UE4M3 relative scale | 128 B 4-bit residual] to the 2 / 4 plane block (10105 / 10107 are reserved for EQ5 / EQ7).
+	Elastic1 = 10101,
+	Elastic2 = 10102,
+	Elastic3 = 10103,
+	Elastic4 = 10104,
+	Elastic6 = 10106,
+	Elastic8 = 10108,
 }
+
+// number of binary trellis planes of an Elastic type (0: not an Elastic type)
+elastic_planes :: proc(t: GGML_Type) -> int {
+	#partial switch t {
+	case .Elastic1: return 1
+	case .Elastic2, .Elastic6: return 2
+	case .Elastic3: return 3
+	case .Elastic4, .Elastic8: return 4
+	}
+	return 0
+}
+
+// whether an Elastic type carries the Chunk 1 residual (EQ6 / EQ8)
+elastic_residual :: proc(t: GGML_Type) -> bool {return t == .Elastic6 || t == .Elastic8}
 
 ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
 	#partial switch t {
@@ -75,6 +99,13 @@ ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
 	case .NVFP4:  return 64, 36
 	case .Q1_0:   return 128, 18
 	case .Q2_0:   return 64, 18
+	case .F8_E4M3: return 1, 1
+	case .Elastic1: return 256, 35
+	case .Elastic2: return 256, 68
+	case .Elastic3: return 256, 101
+	case .Elastic4: return 256, 134
+	case .Elastic6: return 256, 197
+	case .Elastic8: return 256, 263
 	}
 	fmt.panicf("unsupported ggml type %v", t)
 }
