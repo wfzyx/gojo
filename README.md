@@ -1,4 +1,4 @@
-# gojo
+# 🕶️ gojo
 
 **A high-performance, Vulkan-only LLM & MoE-offload inference engine written in Odin + GLSL.**
 
@@ -8,7 +8,7 @@
 
 ## Highlights
 
-- **Beats LiquidAI's Official M5 Max Demo in Portable Vulkan:** On **LFM3-1.7B Q4_0 + DFlash2** (15-node candidate tree, GPU `spec_accept`, 2-deep queued cycles), `gojo` hits **`2,447.0 tok/s`** (`3.07 ms/cycle`, **`6.02×`** over plain decode) on an **AMD RX 7900 XT (RADV Vulkan)** with **512/512 exact greedy parity** — beating LiquidAI's Metal 4 M5 Max demo (`2,439.7 tok/s`, `3.185 ms/cycle`).
+- **Beats LiquidAI's Official M5 Max Demo in Portable Vulkan:** On **LFM3-1.7B Q4_0 + DFlash2** (15-node candidate tree, GPU `spec_accept`, 2-deep queued cycles), `gojo` hits **`2,447.0 tok/s`** (`3.07 ms/cycle`) on an **AMD RX 7900 XT (RADV Vulkan)** with **512/512 exact greedy parity** — beating LiquidAI's Metal 4 M5 Max demo (`2,439.7 tok/s`, `3.185 ms/cycle`).
 - **Fastest Lossless Vulkan MoE Offload Engine:** On an **RX 7900 XT 20 GB** running stock GGUFs with **exact `llama.cpp` parity**, `gojo` reaches **`175.9 t/s`** on **Qwen4-35B-A3B** (+51% vs Strata HIP), **`114.4 t/s`** on **NemoChonk-Nano-95B** (+43% vs Strata CUDA), **`109.1 t/s`** on **Qwen3.8-Flash-Next 125B** (+32% vs Strata HIP), and **`66.5 t/s`** on **Inkling 2 Mini** (+36% vs `llama.cpp`).
 - **Exact `llama.cpp` KLD Parity:** Verified across prefill and decode (`KLD 0.0222–0.0244` on Qwen4-35B-A3B vs `0.0232` for `llama.cpp` Vulkan), with bit-exact multi-token speculative verification (`GOJO_SPEC_CHECK` `mean KL = 0.000000`).
 - **Auto-Dispatched Architectures + Universal Generic Fallback:** Reads `general.architecture` from GGUF metadata and dispatches to specialized fast kernels (`qwen4exp`, `nemochonk`, `hy_v4_flash`, `inkling2`, `lfm2moe`, `lfm3`, `muse-glimmer`, `dory2`) or falls back automatically to raw-GGUF **generic Vulkan kernels** (`--generic`).
@@ -44,11 +44,11 @@
 
 ![LFM3-1.7B + DFlash2 Benchmarks](docs/lfm3_dflash2.png)
 
-| Engine / Hardware | `train` (peak / median) | Cycle Time | `qa` | `prose` | `code` | Plain Decode | Parity |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **`gojo` (RX 7900 XT · Vulkan)** | **`2,447.0`** / **`2,436 t/s`** (`6.02×`) | **`3.07 ms`** | **`1,429.2 t/s`** | **`1,148.2 t/s`** | **`1,119.3 t/s`** | `406.4 t/s` | **512/512 exact** |
-| **LiquidAI `lfm3-metal` (M5 Max · Metal 4)** | `2,439.7 t/s` (`6.10×`) | `3.185 ms` | — | — | — | `400.0 t/s` | exact |
-| **`gojo` (RTX 3070 Ti Laptop · Vulkan)** | `~1,086 t/s` cool (`4.52×`) | `~6.4 ms` | `549.8 t/s` | `440.5 t/s` | `418.7 t/s` | `240.0 t/s` | **512/512 exact** |
+| Engine / Hardware | `train` (peak / median) | Cycle Time | `qa` | `prose` | `code` | Parity |
+|---|---:|---:|---:|---:|---:|---|
+| **`gojo` (RX 7900 XT · Vulkan)** | **`2,447.0`** / **`2,436 t/s`** | **`3.07 ms`** | **`1,429.2 t/s`** | **`1,148.2 t/s`** | **`1,119.3 t/s`** | **512/512 exact** |
+| **LiquidAI `lfm3-metal` (M5 Max · Metal 4)** | `2,439.7 t/s` | `3.185 ms` | — | — | — | exact |
+| **`gojo` (RTX 3070 Ti Laptop · Vulkan)** | `~1,086 t/s` | `~6.4 ms` | `549.8 t/s` | `440.5 t/s` | `418.7 t/s` | **512/512 exact** |
 
 ---
 
