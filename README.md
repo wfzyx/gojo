@@ -1,6 +1,6 @@
 # 🕶️ gojo
 
-**Run massive MoE & dense LLMs on a single AMD or NVIDIA GPU in pure Vulkan — faster than Strata, Avalon, and `llama.cpp`, with exact `llama.cpp` output quality.**
+**Run massive MoE & dense LLMs on a single AMD or NVIDIA GPU in pure Vulkan — faster than Strata, Avalon, Magnitude, and `llama.cpp`, with exact `llama.cpp` output quality.**
 
 Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no quality-degrading shortcuts.
 
@@ -8,12 +8,13 @@ Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no 
 
 ### Same-GPU Benchmarks — AMD RX 7900 XT (20 GB)
 
-| Engine | Qwen4-35B-A3B (`UD-Q4_K_M`, 35.2 GB) | Qwen3.8-Flash-Next 125B (`UD-IQ1_S`, 66.4 GB) | Inkling 2 Mini (`UD-Q4_K_M`, Looped) | NemoChonk-Nano-95B (`UD-IQ2_XXS`, 26.8 GB) |
-|---|---:|---:|---:|---:|
-| **`gojo` (Vulkan · Lossless)** | **`175.9 t/s`** | **`109.1 t/s`** | **`66.5 t/s`** | **`114.4 t/s`** |
-| **Avalon** | `151.0 t/s` | `98.0 t/s` | — | — |
-| **Strata (ROCm HIP)** | `116.4 t/s` | `68.0 t/s` | — | — |
-| **`llama.cpp` (Vulkan)** | `61.9 t/s` | `~5.0 t/s` | `49.0 t/s` | — |
+| Engine | Qwen4-35B-A3B (`UD-Q4_K_M`, 35.2 GB) | Qwen4-35B-A3B (`EQ3`, 15.6 GB) | Qwen3.8-Flash-Next 125B (`UD-IQ1_S`, 66.4 GB) | Inkling 2 Mini (`UD-Q4_K_M`, Looped) | NemoChonk-Nano-95B (`UD-IQ2_XXS`, 26.8 GB) |
+|---|---:|---:|---:|---:|---:|
+| **`gojo` (Vulkan · Lossless)** | **`175.9 t/s`** | **`127.0 t/s`** | **`109.1 t/s`** | **`66.5 t/s`** | **`114.4 t/s`** |
+| **Avalon** | `151.0 t/s` | — | `98.0 t/s` | — | — |
+| **Magnitude** | — | `93.2 t/s` *(DFlash2)* · `76.9 t/s` *(plain)* | — | — | — |
+| **Strata (ROCm HIP)** | `116.4 t/s` | — | `68.0 t/s` | — | — |
+| **`llama.cpp` (Vulkan)** | `61.9 t/s` | — | `~5.0 t/s` | `49.0 t/s` | — |
 
 ### Same-GPU Benchmarks — NVIDIA RTX 3070 Ti Laptop (8 GB)
 
@@ -29,7 +30,7 @@ Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no 
 
 ## Why `gojo`?
 
-- **Beats Strata (+51–60%) & Avalon (+11–16%) — Losslessly:** Every model runs stock GGUFs with verified `llama.cpp` KLD parity. Fast without making your model dumber.
+- **Beats Strata (+51–60%), Magnitude (+36% on its own EQ3 format), & Avalon (+11–16%) — Losslessly:** Every model runs stock GGUFs (including GSQ-RCO & Magnitude `EQ1–EQ8` + `RHT256`) with verified `llama.cpp` KLD parity. Fast without making your model dumber.
 - **Built-In Opt-Out Abliteration (`freeweights`):** Drop a compatible `.gguf` direction map next to your model (or in `~/.cache/llama-decensor/`) and `gojo` applies runtime orthogonal projection automatically — zero weight edits, zero overhead when absent, and instant opt-out with `GOJO_FW_SCALE=0`.
 - **Works on AMD & NVIDIA via Vulkan 1.3:** One codebase, one binary, both vendors. Includes fast specialized kernels for `qwen4exp`, `nemochonk`, `hy_v4_flash`, `inkling2`, `lfm2moe`, `lfm3`, `muse-glimmer`, and `dory2`, plus an automatic `--generic` fallback for other GGUFs.
 - **Speculative Decoding Built In:** Native MTP (`--draft 3`), DFlash 2 / DSpark (`-md draft.gguf`), and zero-weight N-gram lookup.
