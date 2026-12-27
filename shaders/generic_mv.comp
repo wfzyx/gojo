@@ -19,6 +19,15 @@
 #include "common.glsl"
 #extension GL_EXT_buffer_reference : require
 
+// -DMB=8 / -DMB=16 (generic_mv_mb8 / generic_mv_mb16): token-batched matvec for shared-prefix multi-agent decode.  Each workgroup walks
+// its weight rows ONCE and dequantizes every weight element once for MB tokens (dispatch (ceil(N / ROWS_PER_WG), ceil(M / MB), 1), the
+// real token count M is passed in `split_off`, SPLIT_K must be 1, mode 0 / 2 only).  Per token the arithmetic (dequant_elem * x, 4-element
+// tile partial, tile accumulation, subgroup + cross-subgroup reduction) is the same sequence as the FORCE_REF / un-specialized kernel, so the
+// result is bit-identical to running the reference matvec once per token.
+#ifndef MB
+#define MB 1
+#endif
+
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { uint u[]; };
 
 layout(local_size_x_id = 0, local_size_x = 64, local_size_y = 1, local_size_z = 1) in; // same id as WG_X; x = 64 is its default
@@ -414,8 +423,8 @@ uint ld32(WRef w, uint64_t b) { // 32-bit load at any byte offset
 uint ld16(WRef w, uint64_t b) { return (w.u[uint(b >> 2ul)] >> ((uint(b) & 2u) * 8u)) & 0xFFFFu; } // b even
 float ldh(WRef w, uint64_t b) { return unpackHalf2x16(ld16(w, b)).x; }                              // b even
 
-shared float s_x[256];
-shared float s_red[8][16];
+shared float s_x[256 * MB];
+shared float s_red[8 * MB][16];
 
 float i8x4(uint q, uint i) { return float(bitfieldExtract(int(q), int(8u * i), 8)); }
 float u8x4(uint q, uint i) { return float((q >> (8u * i)) & 255u); }
@@ -596,6 +605,7 @@ void main() {
         k_hi = min(k_lo + chunk, K);
     }
 
+#if MB == 1
     // Grid-stride over row groups: host clamps gl_NumWorkGroups.x to <= 65535 (maxComputeWorkGroupCount[0]).
     // Trip counts depend only on WG id / count, so every barrier below is reached uniformly.
     for (uint rg = gl_WorkGroupID.x; rg * ROWS_PER_WG < N; rg += gl_NumWorkGroups.x) {
@@ -647,4 +657,70 @@ void main() {
         }
         if (n_sg > 1u) barrier(); // s_red reuse across row groups
     }
+#else
+    // Token-batched path: workgroup.y covers tokens [MB * y, MB * y + MB) (all < n_tok are valid).
+    uint n_tok = split_off;
+    uint t0 = gl_WorkGroupID.y * MB;
+    for (uint rg = gl_WorkGroupID.x; rg * ROWS_PER_WG < N; rg += gl_NumWorkGroups.x) {
+        uint n0 = rg * ROWS_PER_WG;
+        float acc[8 * MB];
+        [[unroll]] for (uint r = 0u; r < 8u * MB; r++) acc[r] = 0.0;
+
+        for (uint kt = 0u; kt < K; kt += 256u) {
+            barrier();
+            for (uint mt = 0u; mt < MB; mt++)
+                for (uint i = tid; i < 256u; i += WG_X)
+                    s_x[mt * 256u + i] = (t0 + mt < n_tok && kt + i < K) ? act[x_off + (t0 + mt) * xs + kt + i] : 0.0;
+            barrier();
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r++) {
+                uint n = n0 + r;
+                if ((r % NG) == grp && n < N) {
+                    uint64_t rowb = uint64_t(n) * rb;
+                    float part[MB];
+                    [[unroll]] for (uint mt = 0u; mt < MB; mt++) part[mt] = 0.0;
+                    for (uint i = 0u; i < 4u; i++) {
+                        uint k = kt + lane + 64u * i;
+                        if (k < K) {
+                            float wv = dequant_elem(w, wt, rowb, k);
+                            [[unroll]] for (uint mt = 0u; mt < MB; mt++) part[mt] += wv * s_x[mt * 256u + lane + 64u * i];
+                        }
+                    }
+                    [[unroll]] for (uint mt = 0u; mt < MB; mt++) acc[r * MB + mt] += part[mt];
+                }
+            }
+        }
+
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_WG * MB; r++) acc[r] = subgroupAdd(acc[r]);
+        if (n_sg > 1u) {
+            if (subgroupElect()) {
+                [[unroll]] for (uint r = 0u; r < ROWS_PER_WG * MB; r++) s_red[r][gl_SubgroupID] = acc[r];
+            }
+            barrier();
+            if (tid == 0u) {
+                [[unroll]] for (uint r = 0u; r < ROWS_PER_WG * MB; r++) {
+                    float tot = 0.0;
+                    for (uint s = 0u; s < n_sg; s++) tot += s_red[r][s];
+                    acc[r] = tot;
+                }
+            }
+        }
+        if (tid == 0u) {
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r++) {
+                uint n = n0 + r;
+                if (n < N) {
+                    [[unroll]] for (uint mt = 0u; mt < MB; mt++) {
+                        if (t0 + mt < n_tok) {
+                            float val = acc[r * MB + mt] * scale;
+                            if (bias_off != 0xFFFFFFFFu) val += w_f32[bias_off + n];
+                            uint dst = y_off + (t0 + mt) * ys + n;
+                            if (mode == 2u) act[dst] += val;
+                            else            act[dst] = val;
+                        }
+                    }
+                }
+            }
+        }
+        if (n_sg > 1u) barrier();
+    }
+#endif
 }
