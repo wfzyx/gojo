@@ -58,7 +58,11 @@ Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no 
 - **MXFP4** MTP (native multi-token prediction heads).
 
 ### Freehands / Freeweights — orthogonal subspace projection
-Always-on runtime orthogonal projection against a drop-in direction map (zero weight edits, zero overhead when no map is present). Disable with `--disable-freehands` (alias `--disable-freeweights`) or `GOJO_DISABLE_FREEHANDS=1`; scale with `GOJO_FW_SCALE`. Verify with `gojo fw-test`.
+Always-on runtime orthogonal projection against a drop-in `.decensor.gguf` direction map (zero weight edits, zero overhead when no map is present). Disable with `--disable-freehands` (alias `--disable-freeweights`) or `GOJO_DISABLE_FREEHANDS=1`; scale with `GOJO_FW_SCALE`. Verify with `gojo fw-test`, or extract your own per-layer direction map from any two prompt files (`--pos` / `--neg`):
+
+```bash
+./build/gojo fw-extract -m model.gguf --pos pos.txt --neg neg.txt --chat   # auto-saves to ~/.cache/llama-decensor/<family>.decensor.gguf
+```
 
 ### HorizonKV — constant-VRAM long context (`--horizon-kv`, opt-in)
 Run `64K–1M` token contexts on an 8–20 GB GPU: the GPU holds a **fixed `--horizon-kv-budget` tokens per full-attention layer** (default `1024` = 64 sinks + 448 recalled + 512 recent) no matter how large `-c` is.

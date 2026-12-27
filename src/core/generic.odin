@@ -166,6 +166,8 @@ GenModel :: struct {
 	rope_freqs:   u32, // 0xFFFFFFFF if none
 	h_rope_freqs: []f32,
 	n_gpu:        u32, // layers [0 .. n_gpu - 1] on GPU; [n_gpu .. n_layer - 1] on CPU (dense layer-split)
+	cap:          Buffer, // fw-extract: host-visible [n_layer, n_embd] f32 residual of the last token after each layer
+	cap_on:       bool,   // fw-extract: record `cap` during generic_forward (off by default: zero cost)
 	cpu_threads:  i32,
 	tok_embd:     GenMat,
 	output_norm:  u32,
@@ -1329,6 +1331,15 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 
 		// Always-on freeweights orthogonal projection (0 dispatches if no map loaded)
 		freeweights_apply(&m.fw, cb, c, il, a.x, m.n_embd, M)
+		if m.cap_on {
+			cmd_barrier(cb)
+			rg := vk.BufferCopy{
+				srcOffset = vk.DeviceSize((int(a.x) + int(M - 1) * int(m.n_embd)) * 4),
+				dstOffset = vk.DeviceSize(il * int(m.n_embd) * 4),
+				size      = vk.DeviceSize(m.n_embd * 4),
+			}
+			vk.CmdCopyBuffer(cb, m.acts.buf, m.cap.buf, 1, &rg)
+		}
 		if m.engram.enabled && il == m.engram.inj_layer {
 			engram_record_dump(&m.engram, cb, a.x, M, 1)
 			engram_record_inject(&m.engram, cb, a.x, M)
@@ -1349,6 +1360,10 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 		copy(m.hx[:n_x], slice.reinterpret([]f32, m.io.mapped[:n_x * 4]))
 		for il in int(m.n_gpu) ..< int(m.n_layer) {
 			gen_cpu_layer(m, il, int(M))
+			if m.cap_on {
+				D := int(m.n_embd)
+				copy(slice.reinterpret([]f32, m.cap.mapped[:int(m.n_layer) * D * 4])[il * D:(il + 1) * D], m.hx[(int(M) - 1) * D:int(M) * D])
+			}
 		}
 		copy(slice.reinterpret([]f32, m.io.mapped[:n_x * 4]), m.hx[:n_x])
 
@@ -1456,6 +1471,7 @@ generic_destroy :: proc(m: ^GenModel) {
 	buffer_destroy(m.ctx, &m.kvbuf)
 	buffer_destroy(m.ctx, &m.params)
 	buffer_destroy(m.ctx, &m.io)
+	if m.cap.size > 0 do buffer_destroy(m.ctx, &m.cap)
 	if m.n_gpu < m.n_layer || m.n_expert > 0 || m.has_mla || m.has_gdn do gguf_close(&m.gguf)
 }
 

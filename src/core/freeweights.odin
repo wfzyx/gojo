@@ -3,7 +3,7 @@ package gojo_core
 // Always-on runtime orthogonal subspace projection (freeweights compatible).
 //
 // Compatible with portable GGUF direction maps (general.architecture == "controlvector",
-// tensors "direction.<1-based-layer>" of type F32 and shape [n_embd] or [n_embd, n_dir]).
+// (also "decensor", as written by `gojo fw-extract`), tensors "direction.<1-based-layer>" of type F32 and shape [n_embd] or [n_embd, n_dir]).
 //
 // Always active whenever a matching direction map is discovered:
 //   1. Explicit --freeweights <path> or GOJO_FREEWEIGHTS=<path>
@@ -133,7 +133,7 @@ fw_try_load :: proc(fw: ^FreeWeights, path: string, arch: string, n_embd, n_laye
 	defer gguf_close(&g)
 
 	if ga, has := g.kv["general.architecture"]; has {
-		if s, is_s := ga.(string); is_s && s != "controlvector" do return false
+		if s, is_s := ga.(string); is_s && s != "controlvector" && s != "decensor" do return false
 	}
 	if ne, has := g.kv["decensor.n_embd"]; has {
 		if u32(gv_int(ne)) != n_embd do return false

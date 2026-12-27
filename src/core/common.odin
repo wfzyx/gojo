@@ -51,6 +51,14 @@ Args :: struct {
 	horizon_kv_budget:  int, // --horizon-kv-budget: active GPU KV tokens per full-attention layer (default 1024)
 	horizon_kv_refresh: int, // --horizon-kv-refresh: decode steps between cold DC-Box refreshes (default 16)
 	horizon_kv_dir: string, // --horizon-kv-dir: NVMe spill directory for cold int8 blocks (empty = Host RAM)
+	fw_pos:         string, // fw-extract: newline-separated "positive" prompt file (--pos)
+	fw_neg:         string, // fw-extract: newline-separated "negative" prompt file (--neg)
+	fw_out:         string, // fw-extract: output .decensor.gguf (-o)
+	fw_scale:       f32,    // fw-extract: scale stored in the file (--scale, default 1.0)
+	fw_full_proj:   bool,   // fw-extract: store pos_only=false (--full-proj)
+	fw_layer_min:   int,    // fw-extract: first layer (--layer-min, -1 = 0)
+	fw_layer_max:   int,    // fw-extract: last layer, inclusive (--layer-max, -1 = n_layer-1)
+	fw_max_pairs:   int,    // fw-extract: use at most N prompts per file (--max-pairs, 0 = all)
 	parallel:       int,    // serve: concurrent agent slots 1..16 (--parallel / -np), default 1
 }
 

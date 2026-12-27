@@ -19,6 +19,8 @@ usage:
   gojo specgen     -m target.gguf -md draft.gguf [--prompt TEXT | --prompt-file F [--chat] | --tokens 1,2,3] [-n 256]
   gojo bench       -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
   gojo mem         -m model.gguf [-c ctx]
+  gojo fw-extract  -m model.gguf --pos pos.txt --neg neg.txt [-o out.decensor.gguf] [--layer-min N] [--layer-max N] [--scale 1.0]
+                   [--pos-only | --full-proj] [--chat] [--max-pairs N] [--generic]  (write a freeweights direction map; always uses the generic backend)
   gojo fw-test      (verify freeweights orthogonal subspace projection kernel on GPU)
   gojo draft-test   (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
   gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
@@ -76,6 +78,9 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 	a.horizon_kv_budget = 1024
 	a.horizon_kv_refresh = 16
 	a.host = "127.0.0.1"
+	a.fw_scale = 1.0
+	a.fw_layer_min = -1
+	a.fw_layer_max = -1
 	for i := start; i < len(args); i += 1 {
 		k := args[i]
 		v := i + 1 < len(args) ? args[i + 1] : ""
@@ -132,6 +137,17 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--port": a.port = core.atoi(v); i += 1
 		case "--host": a.host = v; i += 1
 		case "--gemm": a.gemm = v; i += 1
+		case "--pos": a.fw_pos = v; i += 1
+		case "--neg": a.fw_neg = v; i += 1
+		case "-o", "--output": a.fw_out = v; i += 1
+		case "--scale":
+			if f, fok := strconv.parse_f32(v); fok do a.fw_scale = f
+			i += 1
+		case "--pos-only": a.fw_full_proj = false
+		case "--full-proj": a.fw_full_proj = true
+		case "--layer-min": a.fw_layer_min = core.atoi(v); i += 1
+		case "--layer-max": a.fw_layer_max = core.atoi(v); i += 1
+		case "--max-pairs": a.fw_max_pairs = core.atoi(v); i += 1
 		case "--tune": a.tune = true
 		case "--no-tune": a.no_tune = true
 		case "--tune-refresh": a.tune_refresh = true
@@ -331,6 +347,7 @@ main :: proc() {
 			}
 		}
 	case "fw-test":      core.cmd_fw_test(&ctx)
+	case "fw-extract":   core.cmd_fw_extract(&ctx, a)
 	case "draft-test":   core.cmd_draft_test(&ctx)
 	case "generic-test": core.cmd_generic_test(&ctx)
 	case "pulsar-test":  core.cmd_pulsar_test(&ctx)
