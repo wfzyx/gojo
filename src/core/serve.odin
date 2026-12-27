@@ -100,6 +100,7 @@ Tool_Style :: enum {
 	LFM,      // <|tool_call_start|>[fn(a=1, b="x")]<|tool_call_end|>          (LFM2.x)
 	Atem,     // <atem:function_calls><atem:invoke name="n"><atem:parameter name="k">v</atem:parameter></atem:invoke></atem:function_calls> (Muse Glimmer)
 	Inkling,  // <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|> (Inkling 2)
+	Mistral,  // [TOOL_CALLS]name[ARGS]{...}</s> (Mistral v7 / Tekken, repeated per call)
 }
 
 @(private = "file")
@@ -120,6 +121,8 @@ Serve_Cfg :: struct {
 	qwen4:            bool,   // Qwen4 template flavour (preserve <think>...</think> in assistant history for prefix cache hits)
 	muse:             bool,   // Muse Glimmer template flavour (<|start|>role<|message|>...<|eot|>/<|eom|>)
 	inkling:          bool,   // Inkling 2 template flavour (<|message_user|><|content_text|>...<|end_message|>)
+	model_settings:   bool,   // vocabulary has [MODEL_SETTINGS] (Mistral reasoning_effort block)
+	mistral:          bool,   // Mistral v7 / Tekken template flavour ([INST]...[/INST], [THINK]...[/THINK], [TOOL_CALLS]name[ARGS]{...})
 	sampling:         Sampling_Params, // GGUF general.sampling.* values (greedy base; only used when gguf_has_sampling)
 	arch:             string, // GGUF general.architecture (keys vendor_sampling_defaults)
 	gguf_has_sampling: bool,  // at least one general.sampling.* key is present
@@ -460,7 +463,7 @@ render_tool_call :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, fn: json.Value) {
 			fmt.sbprintf(b, "<parameter=%s>\n%s\n</parameter>\n", k, is_s ? s : jmarshal(v))
 		}
 		strings.write_string(b, "</function>\n</tool_call>")
-	case .Hermes, .Atem, .Inkling, .None:
+	case .Hermes, .Atem, .Inkling, .Mistral, .None:
 		obj := make(json.Object, allocator = context.temp_allocator)
 		obj["name"] = json.String(name)
 		obj["arguments"] = args == nil ? json.Object{} : json.Value(args)
@@ -499,7 +502,7 @@ tools_system_block :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, tools: json.Arr
 			"- Required parameters MUST be specified\n" +
 			"- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n" +
 			"- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
-	case .Hermes, .Atem, .Inkling, .None:
+	case .Hermes, .Atem, .Inkling, .Mistral, .None:
 		strings.write_string(b, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" +
 			"You are provided with function signatures within <tools></tools> XML tags:\n<tools>")
 		for t in tools do fmt.sbprintf(b, "\n%s", jmarshal(t))
@@ -798,9 +801,77 @@ render_chat_inkling :: proc(cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array
 }
 
 @(private = "file")
+render_chat_mistral :: proc(cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array, enable_thinking: bool, reasoning_effort: string) -> string {
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	strings.write_string(&b, cfg.bos)
+
+	effort := "high"
+	switch strings.to_lower(strings.trim_space(reasoning_effort), context.temp_allocator) {
+	case "low":  effort = "low"
+	case "max", "xhigh": effort = "max"
+	}
+	if !enable_thinking do effort = "low"
+
+	prelude_done := false
+	prelude :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, tools: json.Array, effort: string) {
+		if len(tools) > 0 {
+			strings.write_string(b, "[AVAILABLE_TOOLS][")
+			for t, i in tools {
+				fn := jget(t, "function")
+				if fn == nil do fn = t
+				name, _ := jstr(jget(fn, "name"))
+				desc, _ := jstr(jget(fn, "description"))
+				params := jget(fn, "parameters")
+				if params == nil do params = json.Object{}
+				if i > 0 do strings.write_string(b, ", ")
+				fmt.sbprintf(b, `{{"type": "function", "function": {{"name": "%s", "description": "%s", "parameters": %s}}}}`,
+					json_escape(name), json_escape(desc), jmarshal(params))
+			}
+			strings.write_string(b, "][/AVAILABLE_TOOLS]")
+		}
+		if cfg.model_settings do fmt.sbprintf(b, `[MODEL_SETTINGS]{{"reasoning_effort": "%s"}}[/MODEL_SETTINGS]`, effort)
+	}
+	for m in msgs {
+		role, _ := jstr(jget(m, "role"))
+		if role == "developer" do role = "system"
+		content := content_text(jget(m, "content"))
+		if !prelude_done && role != "system" {
+			prelude(&b, cfg, tools, effort)
+			prelude_done = true
+		}
+		switch role {
+		case "system":
+			fmt.sbprintf(&b, "[SYSTEM_PROMPT]%s[/SYSTEM_PROMPT]", content)
+		case "user":
+			fmt.sbprintf(&b, "[INST]%s[/INST]", content)
+		case "tool":
+			fmt.sbprintf(&b, "[TOOL_RESULTS]%s[/TOOL_RESULTS]", content)
+		case "assistant":
+			if r, ok := jstr(jget(m, "reasoning_content")); ok && r != "" {
+				fmt.sbprintf(&b, "[THINK]%s[/THINK]", r)
+			}
+			if idx := strings.last_index(content, "[/THINK]"); idx >= 0 do content = content[idx + len("[/THINK]"):]
+			strings.write_string(&b, content)
+			for tc in jarr(jget(m, "tool_calls")) {
+				fn := jget(tc, "function")
+				if fn == nil do fn = tc
+				name, _ := jstr(jget(fn, "name"))
+				args := call_args(fn)
+				fmt.sbprintf(&b, "[TOOL_CALLS]%s[ARGS]%s", name, args == nil ? "{}" : jmarshal(args))
+			}
+			strings.write_string(&b, "</s>")
+		}
+	}
+	if !prelude_done do prelude(&b, cfg, tools, effort)
+	return strings.to_string(b)
+}
+
+@(private = "file")
 render_chat :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array, enable_thinking: bool, reasoning_effort: string = "") -> string {
 	use_tools := len(tools) > 0 && cfg.style != .None
 	if cfg.inkling do return render_chat_inkling(cfg, msgs, tools, enable_thinking, reasoning_effort)
+	if cfg.mistral do return render_chat_mistral(cfg, msgs, tools, enable_thinking, reasoning_effort)
 	if cfg.muse do return render_chat_muse(cfg, msgs, tools, enable_thinking, reasoning_effort)
 	if !cfg.chatml {
 		// Non-ChatML templates: plain role/content through the tokenizer's built-in formats.
@@ -1277,15 +1348,50 @@ parse_inkling_call :: proc(blk: Tool_Block, out: ^[dynamic]Tool_Call) -> bool {
 	return true
 }
 
+// `name[ARGS]{json}` (one call, text between [TOOL_CALLS] and the next marker / EOS).
+@(private = "file")
+parse_mistral_call :: proc(text: string, out: ^[dynamic]Tool_Call) -> bool {
+	t := strings.trim_space(text)
+	if i := strings.index(t, "[ARGS]"); i >= 0 {
+		name := strings.trim_space(t[:i])
+		if name == "" do return false
+		raw := strings.trim_space(t[i + len("[ARGS]"):])
+		args := "{}"
+		if raw != "" {
+			val, err := json.parse(transmute([]u8)raw, parse_integers = true, allocator = context.temp_allocator)
+			args = err == nil ? jmarshal(val) : raw
+		}
+		append(out, Tool_Call{name = name, args = args})
+		return true
+	}
+	// Older Mistral form: [TOOL_CALLS][{"name":..,"arguments":{..}}, ...]
+	val, err := json.parse(transmute([]u8)t, parse_integers = true, allocator = context.temp_allocator)
+	if err != nil do return false
+	n0 := len(out)
+	items, is_arr := val.(json.Array)
+	if !is_arr {
+		items = make(json.Array, 0, 1, context.temp_allocator)
+		append(&items, val)
+	}
+	for it in items {
+		name, ok := jstr(jget(it, "name"))
+		if !ok do continue
+		append(out, Tool_Call{name = name, args = args_json(jget(it, "arguments"))})
+	}
+	return len(out) > n0
+}
+
 @(private = "file")
 parse_tool_block :: proc(cfg: ^Serve_Cfg, blk: Tool_Block, tools: json.Array, out: ^[dynamic]Tool_Call) -> bool {
 	if cfg.inkling do return parse_inkling_call(blk, out)
+	if cfg.mistral do return parse_mistral_call(blk.text, out)
 	if cfg.muse do return parse_atem_call(blk.text, blk.recipient, tools, out)
 	text := blk.text
 	switch cfg.style {
 	case .LFM: return parse_lfm_calls(text, out)
 	case .Atem: return parse_atem_call(text, blk.recipient, tools, out)
 	case .Inkling: return parse_inkling_call(blk, out)
+	case .Mistral: return parse_mistral_call(text, out)
 	case .Qwen_XML:
 		if parse_xml_call(text, tools, out) do return true
 		fallthrough
@@ -1521,6 +1627,19 @@ process :: proc(sp: ^Splitter, final: bool) {
 			sp.pend = sp.pend[cut:]
 			continue
 		}
+		if sp.mode == .Tool && cfg.mistral {
+			// Calls are not closed: each runs to the next [TOOL_CALLS] or to EOS (</s>).
+			if i := strings.index(sp.pend, cfg.tool_start); i >= 0 {
+				append(&sp.tool_blocks, Tool_Block{text = sp.pend[:i]})
+				sp.pend = sp.pend[i + len(cfg.tool_start):]
+				continue
+			}
+			if final {
+				append(&sp.tool_blocks, Tool_Block{text = sp.pend})
+				sp.pend = ""
+			}
+			return
+		}
 		if sp.mode == .Tool {
 			if i := strings.index(sp.pend, cfg.tool_end); i >= 0 {
 				append(&sp.tool_blocks, Tool_Block{text = sp.pend[:i]})
@@ -1535,11 +1654,12 @@ process :: proc(sp: ^Splitter, final: bool) {
 			return
 		}
 		// Content / Reasoning: find the earliest marker.
+		think_open, think_close := cfg.mistral ? "[THINK]" : "<think>", cfg.mistral ? "[/THINK]" : "</think>"
 		pats: [8]string
 		n := 0
 		if !sp.raw && cfg.has_think {
-			pats[n] = sp.mode == .Reasoning ? "</think>" : "<think>"; n += 1
-			if sp.mode == .Content {pats[n] = "</think>"; n += 1}
+			pats[n] = sp.mode == .Reasoning ? think_close : think_open; n += 1
+			if sp.mode == .Content {pats[n] = think_close; n += 1}
 		}
 		if sp.tools_on && sp.mode == .Content {pats[n] = cfg.tool_start; n += 1}
 		nm := n
@@ -1556,8 +1676,8 @@ process :: proc(sp: ^Splitter, final: bool) {
 			sp.pend = sp.pend[best + len(m):]
 			switch {
 			case which >= nm:      sp.stopped = true
-			case m == "<think>":   sp.mode = .Reasoning
-			case m == "</think>":  sp.mode = .Content
+			case m == think_open:  sp.mode = .Reasoning
+			case m == think_close: sp.mode = .Content
 			case:                  sp.mode = .Tool
 			}
 			continue
@@ -2042,7 +2162,19 @@ detect_cfg :: proc(tok: ^Tokenizer, model_path: string, n_ctx: int, alias: strin
 		cfg.has_think = true
 		cfg.think_in_prompt = false
 	}
+	if !cfg.inkling && !cfg.muse && has(tok, "[INST]") && has(tok, "[/INST]") && (has(tok, "[TOOL_CALLS]") || has(tok, "[THINK]")) {
+		cfg.mistral = true
+		cfg.chatml = false
+		cfg.style = .Mistral
+		cfg.tool_start = "[TOOL_CALLS]"
+		cfg.bos = has(tok, "<s>") ? "<s>" : ""
+		cfg.has_think = has(tok, "[THINK]") && has(tok, "[/THINK]")
+		cfg.think_in_prompt = false
+		cfg.model_settings = has(tok, "[MODEL_SETTINGS]")
+	}
 	switch {
+	case cfg.mistral:
+		// Reasoning is delimited by [THINK]/[/THINK] emitted by the model itself.
 	case cfg.muse || cfg.inkling:
 		// Reasoning and answer are split by channel headers, not <think> tags.
 	case cfg.lfm3 || is_qwen4:

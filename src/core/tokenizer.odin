@@ -189,6 +189,9 @@ tok_encode :: proc(t: ^Tokenizer, text: string, add_bos := false) -> [dynamic]i3
 		"<|content_text|>", "<|content_thinking|>", "<|content_xml|>", "<|content_image|>",
 		"<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>",
 		"<|end_message|>", "<|content_model_end_sampling|>",
+		"[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+		"[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[ARGS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
+		"[THINK]", "[/THINK]",
 	}
 	is_bpe := t.model_type == "gpt2" || len(t.merges) > 0
 	rem := text
@@ -288,6 +291,33 @@ tok_format_chat :: proc(t: ^Tokenizer, msgs: []ChatMessage, allocator := context
 			fmt.sbprintf(&b, "<|start_header_id|>%s<|end_header_id|>\n\n%s<|eot_id|>", m.role, m.content)
 		}
 		strings.write_string(&b, "<|start_header_id|>assistant<|end_header_id|>\n\n")
+	} else if _, has_inst := t.token_to_id["[INST]"]; has_inst && "[/INST]" in t.token_to_id {
+		// Mistral v7 / Tekken
+		if _, has_bos := t.token_to_id["<s>"]; has_bos do strings.write_string(&b, "<s>")
+		_, has_sp := t.token_to_id["[SYSTEM_PROMPT]"]
+		_, has_set := t.token_to_id["[MODEL_SETTINGS]"]
+		pending_sys := ""
+		settings_done := false
+		for m in msgs {
+			switch m.role {
+			case "system", "developer":
+				if has_sp do fmt.sbprintf(&b, "[SYSTEM_PROMPT]%s[/SYSTEM_PROMPT]", m.content)
+				else do pending_sys = m.content
+			case "assistant":
+				fmt.sbprintf(&b, "%s</s>", m.content)
+			case:
+				if has_set && !settings_done {
+					strings.write_string(&b, `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]`)
+				}
+				settings_done = true
+				if pending_sys != "" {
+					fmt.sbprintf(&b, "[INST]%s\n\n%s[/INST]", pending_sys, m.content)
+					pending_sys = ""
+				} else {
+					fmt.sbprintf(&b, "[INST]%s[/INST]", m.content)
+				}
+			}
+		}
 	} else {
 		for m in msgs {
 			fmt.sbprintf(&b, "%s: %s\n", m.role, m.content)
