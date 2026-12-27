@@ -824,6 +824,9 @@ nemochonk_load :: proc(ctx: ^core.VkCtx, path: string, n_ctx_req: int, ubatch_re
 
 	m.p_ops  = core.pipeline_create(ctx, "nemochonk_ops", SPV_NC_OPS)
 	m.p_attn = core.pipeline_create(ctx, "nemochonk_attn", SPV_NC_ATTN)
+	m.dmv_off = os.get_env("GOJO_NC_DMV", context.temp_allocator) == "0"
+	m.dmv_mask = 511
+	if v := os.get_env("GOJO_NC_DMV_MASK", context.temp_allocator); v != "" do m.dmv_mask = u32(strconv.parse_uint(v, 10) or_else 511)
 	core.gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true, exact = os.get_env("GOJO_NC_EXACT", context.temp_allocator) != "0")
 	core.freeweights_pipeline(&m.fw, ctx)
 	m.cb = core.cmd_alloc(ctx)
@@ -1839,9 +1842,6 @@ cmd_nemochonk_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	reps := max(a.reps, 1)
 	nc_kp_on = os.get_env("GOJO_NC_KPROF", context.temp_allocator) != ""
 	nc_kp_ser = os.get_env("GOJO_NC_KPROF", context.temp_allocator) == "2"
-	m.dmv_off = os.get_env("GOJO_NC_DMV", context.temp_allocator) == "0"
-	m.dmv_mask = 511
-	if v := os.get_env("GOJO_NC_DMV_MASK", context.temp_allocator); v != "" do m.dmv_mask = u32(strconv.parse_uint(v, 10) or_else 511)
 	for rep in 0 ..< reps {
 		nemochonk_reset(&m)
 		if rep == reps - 1 {clear(&nc_kp_tot); clear(&nc_kp_cnt); clear(&nc_kp_wall); clear(&nc_kp_fwd)}
