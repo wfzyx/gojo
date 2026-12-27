@@ -20,7 +20,7 @@ package gojo_models
 //
 // Q4_K matmuls use the portable FP16 kernels for every batch size (gemm `exact`; GOJO_NC_EXACT=0 restores the dp4a kernels):
 // that makes a row's logits bit-identical whatever the batch it is computed in, which speculative verify batches rely on.
-// Dense matmuls with M <= NC_MAX_T tokens (decode, MTP draft, verify) use nemochonk_dmv.comp (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS: wave-per-row-group
+// Dense matmuls with M <= NC_MAX_T tokens (decode, MTP draft, verify) use nemochonk_dmv.comp (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/IQ3_S/IQ3_XXS/IQ2_S/IQ2_XXS: wave-per-row-group
 // matvec, weights read once for all tokens, FP16-rounded operands + FP32 accumulate like the GEMMs it replaces; GOJO_NC_DMV=0 disables);
 // larger batches (prefill) and other types go through core.gemm_mat (coopmat / dp4a kernels per type). Embeddings and routed experts use
 // nemochonk_mv.comp, which decodes every GGML type listed in nemochonk_dq_ext.glsl straight from the mapped bytes.
@@ -73,6 +73,7 @@ NcSwap :: struct {
 NcCache :: struct {
 	on:                      bool,
 	ne, n_moe:               int,
+	n_pinned:                int,   // MoE layers resident in VRAM for good (excluded from the hot cache)
 	slot_bytes:              u64,
 	n_slots, per_chunk:      int,
 	bufs:                    [dynamic]core.Buffer,
@@ -112,6 +113,7 @@ NcLayer :: struct {
 	sh_up, sh_down, lat_down, lat_up:    core.GenMat,
 	up_exps, down_exps:                  NcExp,
 	mi:                                  int, // MoE layer ordinal (-1: no routed experts)
+	resident:                            bool, // routed experts live in VRAM for good (no host copy, no hot-cache slots)
 	dn_off:                              u32, // down expert offset inside a cache slot
 	// persistent state
 	conv_state, ssm_state: u32, // act[] f32 offsets (GDP layers)
@@ -179,14 +181,14 @@ NemoChonkModel :: struct {
 	p_mv:                            [768]core.Pipeline, // by (type, activation staging size class, NT - 1)
 	p_dmv:                           map[u64]core.Pipeline, // dense small-batch matvec by (type, K, NT, lanes per row)
 	dmv_off:                         bool,
-	dmv_mask:                        u32, // bit per type: 0 Q4_K, 1 Q5_K, 2 Q6_K, 3 Q8_0, 4 IQ4_XS (GOJO_NC_DMV_MASK, debug)
+	dmv_mask:                        u32, // bit per type: 0 Q4_K, 1 Q5_K, 2 Q6_K, 3 Q8_0, 4 IQ4_XS, 5 IQ3_S, 6 IQ3_XXS, 7 IQ2_S, 8 IQ2_XXS (GOJO_NC_DMV_MASK, debug)
 	gemm:                            core.GemmCtx,
 	cb:                              vk.CommandBuffer,
 	pos:                             u32,
 	mtp:                             NcMtp,
 	fin_all, snap:                   bool, // keep every row of the final hidden state / snapshot the GDP state per prefix
 	rb_k:                            u32,  // pending GDP rollback: restore the snapshot taken after this many batch tokens (0: none)
-	exp_host, dense_bytes:           int,
+	exp_host, dense_bytes, exp_res:  int, // exp_res: routed-expert bytes pinned in VRAM (layers kept out of host GTT)
 	c:                               NcCache,
 	ns_record, ns_gpu, ns_end:       i64, // host record / submit+GPU wait / cache bookkeeping time
 }
@@ -437,6 +439,17 @@ nc_vram_heap :: proc(ctx: ^core.VkCtx) -> int {
 	for i in 0 ..< ctx.mem_props.memoryHeapCount {
 		h := ctx.mem_props.memoryHeaps[i]
 		if .DEVICE_LOCAL in h.flags do best = max(best, int(h.size))
+	}
+	return best
+}
+
+// Largest non-device-local Vulkan heap (GTT on AMD): the ceiling for pinned host expert copies.
+@(private = "file")
+nc_host_heap :: proc(ctx: ^core.VkCtx) -> int {
+	best := 0
+	for i in 0 ..< ctx.mem_props.memoryHeapCount {
+		h := ctx.mem_props.memoryHeaps[i]
+		if .DEVICE_LOCAL not_in h.flags do best = max(best, int(h.size))
 	}
 	return best
 }
@@ -756,16 +769,42 @@ nemochonk_load :: proc(ctx: ^core.VkCtx, path: string, n_ctx_req: int, ubatch_re
 	{
 		c := &m.c
 		c.ne = int(m.n_expert)
+		// Host budget: pinned copies of routed experts must fit the host heap (GTT) with headroom for command buffers/staging/OS.
+		// Whole MoE layers (from layer 0) that do not fit are kept in VRAM for good instead (0 bytes of GTT).
+		host_budget := nc_host_heap(ctx) / 4 * 3
+		if v := os.get_env("GOJO_NC_HOST_MIB", context.temp_allocator); v != "" do host_budget = core.atoi(v) << 20
+		exp_total := 0
+		for i in 0 ..< n_layer {
+			if !m.layers[i].is_moe do continue
+			exp_total += len(core.gguf_tensor(gp, nc_tn(i, "ffn_up_exps.weight")).data) + len(core.gguf_tensor(gp, nc_tn(i, "ffn_down_exps.weight")).data)
+		}
+		need_res := max(exp_total - host_budget, 0)
+		if need_res > 0 {
+			fmt.eprintfln("nemochonk: routed experts %.1f MiB exceed host budget %.1f MiB (host heap %.1f MiB): pinning layers in VRAM",
+				f64(exp_total) / (1 << 20), f64(host_budget) / (1 << 20), f64(nc_host_heap(ctx)) / (1 << 20))
+		}
 		for i in 0 ..< n_layer {
 			L := &m.layers[i]
 			L.mi = -1
 			if !L.is_moe do continue
 			L.mi = c.n_moe
 			c.n_moe += 1
-			L.up_exps   = nc_place_expert(&m, core.gguf_tensor(gp, nc_tn(i, "ffn_up_exps.weight")))
-			L.down_exps = nc_place_expert(&m, core.gguf_tensor(gp, nc_tn(i, "ffn_down_exps.weight")))
-			L.dn_off    = u32(core.align_up(int(L.up_exps.stride), 256))
-			c.slot_bytes = max(c.slot_bytes, u64(core.align_up(int(L.dn_off + L.down_exps.stride), 256)))
+			tu := core.gguf_tensor(gp, nc_tn(i, "ffn_up_exps.weight"))
+			td := core.gguf_tensor(gp, nc_tn(i, "ffn_down_exps.weight"))
+			if m.exp_res < need_res {
+				L.resident  = true
+				L.up_exps   = nc_place_expert_dev(&m, &pk.up, tu)
+				L.down_exps = nc_place_expert_dev(&m, &pk.up, td)
+				m.exp_res  += len(tu.data) + len(td.data)
+				c.n_pinned += 1
+			} else {
+				L.up_exps   = nc_place_expert(&m, tu)
+				L.down_exps = nc_place_expert(&m, td)
+				L.dn_off    = u32(core.align_up(int(L.up_exps.stride), 256))
+				c.slot_bytes = max(c.slot_bytes, u64(core.align_up(int(L.dn_off + L.down_exps.stride), 256)))
+				continue
+			}
+			L.dn_off = u32(core.align_up(int(L.up_exps.stride), 256))
 		}
 		if m.mtp.on { // the MTP block's MXFP4 experts are the last "MoE layer" of the shared hot cache
 			il := int(m.n_layer)
@@ -836,6 +875,7 @@ nc_cache_init :: proc(m: ^NemoChonkModel, cache_mib: int) {
 	ne := c.ne
 	nw := c.n_moe * ne
 	if nw == 0 do return
+	nw_swap := nw - c.n_pinned * ne - (m.mtp.on ? ne : 0) // experts the hot cache can hold (resident layers never take slots)
 
 	// address table: u64 per (moe layer, up/down, expert), initially the pinned host copy
 	c.tab = core.buffer_create(ctx, max(nw * 2 * 8, 256), .Device_Host, bda = true)
@@ -863,12 +903,13 @@ nc_cache_init :: proc(m: ^NemoChonkModel, cache_mib: int) {
 	} else {
 		budget = max(nc_vram_heap(ctx) - ctx.allocated - (2048 << 20), 0)
 	}
-	n_slots := min(budget / int(c.slot_bytes), nw)
+	n_slots := c.slot_bytes > 0 ? min(budget / int(c.slot_bytes), nw_swap) : 0
 
 	c.slot_of = make([]i32, nw)
 	c.state   = make([]u8, nw)
 	c.score   = make([]f32, nw)
 	if m.mtp.on do for e in 0 ..< ne do c.state[m.mtp.L.mi * ne + e] = 3 // VRAM-pinned: never planned, promoted or evicted
+	for &L in m.layers do if L.resident do for e in 0 ..< ne do c.state[L.mi * ne + e] = 3
 	for &x in c.slot_of do x = -1
 	if n_slots < 8 do return // cache disabled: every expert is read from host RAM
 
@@ -887,7 +928,7 @@ nc_cache_init :: proc(m: ^NemoChonkModel, cache_mib: int) {
 		c.owner[i] = -1
 		append(&c.spare, i)
 	}
-	c.reserve = n_slots >= nw ? 0 : min(NC_MAX_SWAPS, n_slots / 4)
+	c.reserve = n_slots >= nw_swap ? 0 : min(NC_MAX_SWAPS, n_slots / 4)
 
 	cbai := vk.CommandBufferAllocateInfo{sType = .COMMAND_BUFFER_ALLOCATE_INFO, commandPool = ctx.xfer_pool, level = .PRIMARY, commandBufferCount = 1}
 	_ = vk.AllocateCommandBuffers(ctx.device, &cbai, &c.xfer_cb)
@@ -1255,6 +1296,7 @@ nc_mv :: proc(m: ^NemoChonkModel, cb: vk.CommandBuffer, gx, gy, gz: u32, pc: NcM
 // Y[M, N] = X[M, K] @ W^T for a quantized dense matrix (Q4_K needs the Q8_1 activation pre-pass on its own scratch).
 NcDmvPC :: struct {
 	addr_lo, addr_hi, N, x_off4, x_tok4, y_off, y_tok: u32,
+	grid_lo, grid_hi:                                  u32,
 }
 
 // Small-batch (M <= NC_MAX_T) dense matvec with weight reuse across the batch (nemochonk_dmv.comp). false: type / shape not covered.
@@ -1268,6 +1310,10 @@ nc_dmv :: proc(m: ^NemoChonkModel, cb: vk.CommandBuffer, W: core.GenMat, x_off, 
 		if m.dmv_mask & bit == 0 do return false
 	case .Q8_0:
 		if W.K % 32 != 0 || m.dmv_mask & 8 == 0 do return false
+	case .IQ3_S, .IQ3_XXS, .IQ2_S, .IQ2_XXS:
+		if W.K % 256 != 0 do return false
+		bit: u32 = W.type == .IQ3_S ? 32 : (W.type == .IQ3_XXS ? 64 : (W.type == .IQ2_S ? 128 : 256))
+		if m.dmv_mask & bit == 0 do return false
 	case:
 		return false
 	}
@@ -1279,7 +1325,7 @@ nc_dmv :: proc(m: ^NemoChonkModel, cb: vk.CommandBuffer, W: core.GenMat, x_off, 
 		pl = core.pipeline_create(m.ctx, "nemochonk_dmv", SPV_NC_DMV, spec[:])
 		m.p_dmv[key] = pl
 	}
-	pc := NcDmvPC{u32(W.byte_off), u32(W.byte_off >> 32), W.N, x_off / 4, W.K / 4, y_off, W.N}
+	pc := NcDmvPC{u32(W.byte_off), u32(W.byte_off >> 32), W.N, x_off / 4, W.K / 4, y_off, W.N, u32(m.grid_addr), u32(m.grid_addr >> 32)}
 	core.cmd_dispatch(cb, m.ctx, pl, (W.N + (64 / lpr) - 1) / (64 / lpr), 1, 1, slice.from_ptr(cast(^u32)&pc, size_of(NcDmvPC) / 4))
 	if nc_kp_on do nc_kp_ts(m, cb, fmt.tprintf("dmv %v N%d K%d", W.type, W.N, W.K))
 	return true
@@ -1782,8 +1828,8 @@ cmd_nemochonk_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	nc_kp_on = os.get_env("GOJO_NC_KPROF", context.temp_allocator) != ""
 	nc_kp_ser = os.get_env("GOJO_NC_KPROF", context.temp_allocator) == "2"
 	m.dmv_off = os.get_env("GOJO_NC_DMV", context.temp_allocator) == "0"
-	m.dmv_mask = 31
-	if v := os.get_env("GOJO_NC_DMV_MASK", context.temp_allocator); v != "" do m.dmv_mask = u32(strconv.parse_uint(v, 10) or_else 31)
+	m.dmv_mask = 511
+	if v := os.get_env("GOJO_NC_DMV_MASK", context.temp_allocator); v != "" do m.dmv_mask = u32(strconv.parse_uint(v, 10) or_else 511)
 	for rep in 0 ..< reps {
 		nemochonk_reset(&m)
 		if rep == reps - 1 {clear(&nc_kp_tot); clear(&nc_kp_cnt); clear(&nc_kp_wall); clear(&nc_kp_fwd)}

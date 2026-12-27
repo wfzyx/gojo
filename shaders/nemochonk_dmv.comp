@@ -27,7 +27,9 @@ layout(push_constant) uniform PC {
     uint x_tok4;   // token stride in vec4 units
     uint y_off;    // output offset (floats)
     uint y_tok;    // token stride (floats)
+    uint grid_lo, grid_hi; // BDA of the IQ grid table (layout: nemochonk_dq.glsl)
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GRef { uint u[]; };
 
 const uint RPW = 64u / LPR;
 
@@ -63,6 +65,8 @@ uint ld32(uint64_t a) {
 // The dense GEMMs this kernel replaces (shaders/gemm/quant_cm_f16.comp, q4k_cm_f16.comp) multiply FP16 operands (weights rounded
 // once with packHalf2x16, activations rounded with packHalf2x16) and accumulate in FP32. Doing the same here keeps the logits
 // within f32 summation-order noise of that path, so greedy tokens do not change (pure-FP32 operands flip near-tied tokens).
+uint ldb(uint64_t a) { return (ld32(a & ~1ul) >> ((uint(a) & 1u) * 8u)) & 255u; }
+
 vec4 h4(vec4 v) {
     return vec4(unpackHalf2x16(packHalf2x16(v.xy)), unpackHalf2x16(packHalf2x16(v.zw)));
 }
@@ -166,6 +170,84 @@ void main() {
                             float a = acc[t];
                             a = fma(vL.x, xl.x, a); a = fma(vL.y, xl.y, a); a = fma(vL.z, xl.z, a); a = fma(vL.w, xl.w, a);
                             a = fma(vH.x, xh.x, a); a = fma(vH.y, xh.y, a); a = fma(vH.z, xh.z, a); a = fma(vH.w, xh.w, a);
+                            acc[t] = a;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (W_TYPE == 16u || W_TYPE == 18u || W_TYPE == 21u || W_TYPE == 22u) { // IQ2_XXS (66 B) / IQ3_XXS (98 B) / IQ3_S (110 B) / IQ2_S (82 B)
+        // 8 lanes cover one 256-element block, lane = 32-element group ib32; blocks are only 2-byte aligned (ld32).
+        // Grid words / sign bytes / scales match nemochonk_dq.glsl dequant_elem and quant_cm_f16.comp bit for bit.
+        const uint BB = W_TYPE == 16u ? 66u : (W_TYPE == 18u ? 98u : (W_TYPE == 21u ? 110u : 82u));
+        const uint NB = KC / 256u;
+        const uint PH = LPR / 8u;
+        uint sb = lane & 7u;
+        GRef gr = GRef((uint64_t(grid_hi) << 32ul) | uint64_t(grid_lo));
+        uint64_t rb = wb + uint64_t(row) * uint64_t(NB * BB);
+        for (uint b0 = 0u; b0 < NB; b0 += PH * 2u) {
+            [[unroll]] for (uint u2 = 0u; u2 < 2u; u2++) {
+                uint b = b0 + (lane >> 3u) + u2 * PH;
+                if (b < NB) {
+                    uint64_t ba = rb + uint64_t(b) * uint64_t(BB);
+                    float d = unpackHalf2x16(ld32(ba) & 0xFFFFu).x;
+                    uint qa0 = 0u, qa1 = 0u, sgw = 0u, qh = 0u;
+                    float db0 = 0.0, db1 = 0.0;
+                    if (W_TYPE == 21u) {
+                        qa0 = ld32(ba + 2ul + uint64_t(sb * 8u)); qa1 = ld32(ba + 6ul + uint64_t(sb * 8u));
+                        sgw = ld32(ba + 74ul + uint64_t(sb * 4u));
+                        qh = ldb(ba + 66ul + uint64_t(sb));
+                        uint sc = ldb(ba + 106ul + uint64_t(sb >> 1u));
+                        sc = (sb & 1u) == 0u ? (sc & 15u) : (sc >> 4u);
+                        db0 = d * float(1u + 2u * sc); db1 = db0;
+                    } else if (W_TYPE == 18u) {
+                        qa0 = ld32(ba + 2ul + uint64_t(sb * 8u)); qa1 = ld32(ba + 6ul + uint64_t(sb * 8u));
+                        sgw = ld32(ba + 66ul + uint64_t(sb * 4u));
+                        db0 = d * (0.5 + float(sgw >> 28u)) * 0.5; db1 = db0;
+                    } else if (W_TYPE == 16u) {
+                        qa0 = ld32(ba + 2ul + uint64_t(sb * 8u));
+                        sgw = ld32(ba + 6ul + uint64_t(sb * 8u));
+                        db0 = d * (0.5 + float(sgw >> 28u)) * 0.25; db1 = db0;
+                    } else {
+                        qa0 = ld32(ba + 2ul + uint64_t(sb * 4u));
+                        sgw = ld32(ba + 34ul + uint64_t(sb * 4u));
+                        qh = ldb(ba + 66ul + uint64_t(sb));
+                        uint scb = ldb(ba + 74ul + uint64_t(sb));
+                        db0 = d * (0.5 + float(scb & 15u)) * 0.25;
+                        db1 = d * (0.5 + float(scb >> 4u)) * 0.25;
+                    }
+                    uint xb = (b * 256u + sb * 32u) >> 2u;
+                    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                        const uint l = j >> 1u, hf = j & 1u;
+                        uint grid, sg;
+                        float db = db0;
+                        if (W_TYPE == 21u) {
+                            uint qb = ((j < 4u ? qa0 : qa1) >> ((j & 3u) * 8u)) & 255u;
+                            grid = gr.u[qb | ((qh << (8u - j)) & 256u)];
+                            sg = (sgw >> (8u * l)) & 255u;
+                        } else if (W_TYPE == 18u) {
+                            uint qb = ((j < 4u ? qa0 : qa1) >> ((j & 3u) * 8u)) & 255u;
+                            grid = gr.u[2048u + qb];
+                            sg = gr.u[8448u + ((sgw >> (7u * l)) & 127u)];
+                        } else if (W_TYPE == 16u) {
+                            grid = gr.u[512u + 2u * ((qa0 >> (8u * l)) & 255u) + hf];
+                            sg = gr.u[8448u + ((sgw >> (7u * l)) & 127u)];
+                        } else {
+                            uint gi = ((qa0 >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
+                            grid = gr.u[2304u + 2u * gi + hf];
+                            sg = (sgw >> (8u * l)) & 255u;
+                            if (l >= 2u) db = db1;
+                        }
+                        vec4 v;
+                        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                            float mg = db * float((grid >> (8u * i)) & 255u);
+                            v[i] = (((sg >> (hf * 4u + i)) & 1u) != 0u) ? -mg : mg;
+                        }
+                        v = h4(v);
+                        [[unroll]] for (uint t = 0u; t < NT; t++) {
+                            vec4 x = xld(t, xb + j);
+                            float a = acc[t];
+                            a = fma(v.x, x.x, a); a = fma(v.y, x.y, a); a = fma(v.z, x.z, a); a = fma(v.w, x.w, a);
                             acc[t] = a;
                         }
                     }
