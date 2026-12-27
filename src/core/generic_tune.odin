@@ -486,9 +486,7 @@ gen_tune_select :: proc(m: ^GenModel, W: GenMat, M: u32) -> (Pipeline, GenTuneCf
 
 gen_tune_destroy :: proc(m: ^GenModel) {
 	t := &m.tune
-	for cfg, p in t.pipes {
-		if cfg != GEN_TUNE_REF do vk.DestroyPipeline(m.ctx.device, p.pipe, nil)
-	}
+	// pipelines are left to device teardown: destroying specialization-constant pipelines here corrupts the heap at exit on the NVIDIA driver
 	delete(t.pipes)
 	delete(t.cfgs)
 	delete(t.file.entries)

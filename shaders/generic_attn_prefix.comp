@@ -1,0 +1,216 @@
+#version 460
+// Shared-prefix multi-agent batched GQA attention (FP32, exact online softmax, no float atomics, no subgroup-size assumptions).
+//
+// KV layout in kv[] (f16):
+//   shared prefix  : position s (0 .. P-1) in slot s % kv_cap at k_off + slot * (n_kv*HD)  (V at v_off + ...)   -- stored ONCE
+//                    (with SWA only the last swa_win prefix positions are read, so a wrapped ring is fine)
+//   private tails  : agent b, entry j (0..tl-1)   at tk_off + (b * tail_cap + j) * (n_kv*HD)  (V at tv_off + ...)
+// tail_len[b] = p_tokens[len_base + b] = number of valid private entries of agent b. Agent b's query sees
+// nk = P + tail_len[b] keys (prefix first, then its own tail); SWA keeps only the last swa_win of them.
+//
+// Two compiled variants (build.sh):
+//   generic_attn_prefix       : PASS 0, dispatch (n_kv, nsplit, 1).  Each workgroup streams one block of shared prefix K/V
+//                               through shared memory ONCE and scores the queries of ALL B agents x GQA group heads against
+//                               it, writing per-query partial (m, l, o[HD]) into act[part_off ...].
+//   generic_attn_prefix_tail  : PASS 1 (-DPASS_TAIL), dispatch (n_head, B, 1).  Attends to the agent's private tail, merges the
+//                               prefix partials with exact online softmax (m = max(m_p, m_t)), applies the optional head gate and
+//                               writes out[b, h, :].
+// HD is a specialization constant (spec id 0).
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HD = 64;
+
+layout(push_constant) uniform PC {
+    uint  q_off;       // f32 offset of Q in act[] [B, q_stride]
+    uint  q_stride;
+    uint  k_off;       // f16 offset of the shared prefix K region in kv[]
+    uint  v_off;
+    uint  tk_off;      // f16 offset of the private-tail K region (agent-major, tail_cap rows each)
+    uint  tv_off;
+    uint  out_off;     // f32 offset of output [B, n_head*HD]
+    uint  gate_off;    // f32 offset of optional per-head attn gate [B, gate_stride] (0xFFFFFFFF = none)
+    uint  gate_stride;
+    uint  part_off;    // f32 offset of the partials scratch [B*n_head*nsplit, HD + 2]
+    uint  n_head;
+    uint  n_kv;
+    uint  B;           // agents
+    uint  P;           // shared prefix length
+    uint  tail_cap;
+    uint  swa_win;     // 0 = full
+    uint  nsplit;      // split-K blocks over the prefix
+    uint  blk;         // prefix keys per block
+    uint  len_base;    // index into p_tokens[] of tail_len[0]
+    uint  kv_cap;      // prefix ring capacity: prefix position s lives in slot s % kv_cap (SWA layers; == P when not wrapped)
+    float scale;
+    float softcap;
+};
+
+uint start_key(uint nk) { return (swa_win != 0u && nk > swa_win) ? (nk - swa_win) : 0u; }
+
+#ifndef PASS_TAIL
+// ------------------------------------------------------------------------------------------------ PASS 0
+const uint T = 16u;
+shared float s_k[T * HD];
+shared float s_v[T * HD];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint kvh = gl_WorkGroupID.x;
+    uint sp  = gl_WorkGroupID.y;
+    uint G   = n_head / n_kv;
+    uint nq  = B * G;
+    uint row = n_kv * HD;
+    uint p_lo = (swa_win != 0u && P > swa_win) ? (P - swa_win) : 0u; // oldest prefix position any agent can still see
+    uint k0  = p_lo + sp * blk;
+    uint k1  = min(k0 + blk, P);
+
+    for (uint qbase = 0u; qbase < nq; qbase += 64u) {
+        uint qi = qbase + tid;
+        bool aq = qi < nq;
+        uint b = aq ? qi / G : 0u;
+        uint h = kvh * G + (aq ? qi % G : 0u);
+
+        float q[HD];
+        float acc[HD];
+        float m = -1e30;
+        float l = 0.0;
+        uint start = 0u;
+        if (aq) {
+            uint qb = q_off + b * q_stride + h * HD;
+            for (uint i = 0u; i < HD; i++) { q[i] = act[qb + i]; acc[i] = 0.0; }
+            start = start_key(P + uint(p_tokens[len_base + b]));
+        }
+
+        for (uint t0 = k0; t0 < k1; t0 += T) {
+            uint nt = min(T, k1 - t0);
+            barrier();
+            for (uint e = tid; e < nt * HD; e += 64u) {
+                uint j = e / HD;
+                uint d = e - j * HD;
+                uint o = ((t0 + j) % kv_cap) * row + kvh * HD + d;
+                s_k[e] = float(kv[k_off + o]);
+                s_v[e] = float(kv[v_off + o]);
+            }
+            barrier();
+            if (aq) {
+                float sc[T];
+                float tm = -1e30;
+                for (uint j = 0u; j < nt; j++) {
+                    float s = -1e30;
+                    if (t0 + j >= start) {
+                        float dot = 0.0;
+                        for (uint i = 0u; i < HD; i++) dot += q[i] * s_k[j * HD + i];
+                        s = dot * scale;
+                        if (softcap > 0.0) s = softcap * tanh(s / softcap);
+                        tm = max(tm, s);
+                    }
+                    sc[j] = s;
+                }
+                float m_new = max(m, tm);
+                float alpha = exp(m - m_new);
+                l *= alpha;
+                for (uint i = 0u; i < HD; i++) acc[i] *= alpha;
+                for (uint j = 0u; j < nt; j++) {
+                    if (t0 + j >= start) {
+                        float p = exp(sc[j] - m_new);
+                        l += p;
+                        for (uint i = 0u; i < HD; i++) acc[i] += p * s_v[j * HD + i];
+                    }
+                }
+                m = m_new;
+            }
+        }
+        if (aq) {
+            uint pb = part_off + ((b * n_head + h) * nsplit + sp) * (HD + 2u);
+            act[pb] = m;
+            act[pb + 1u] = l;
+            for (uint i = 0u; i < HD; i++) act[pb + 2u + i] = acc[i];
+        }
+    }
+}
+
+#else
+// ------------------------------------------------------------------------------------------------ PASS 1
+shared float s_red[4];
+shared float s_q[HD];
+const uint NR = (HD + 63u) / 64u;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint kvh = h * n_kv / n_head;
+    uint n_sg = 64u / gl_SubgroupSize;
+    uint row = n_kv * HD;
+
+    for (uint i = tid; i < HD; i += 64u) s_q[i] = act[q_off + b * q_stride + h * HD + i];
+    barrier();
+
+    uint tl = uint(p_tokens[len_base + b]);
+    uint nk = P + tl;
+    uint start = start_key(nk);
+    uint tstart = start > P ? start - P : 0u;
+
+    float m = -1e30;
+    float l = 0.0;
+    float acc[NR];
+    for (uint r = 0u; r < NR; r++) acc[r] = 0.0;
+
+    for (uint j = tstart; j < tl; j++) {
+        uint slot = b * tail_cap + j;
+        uint kbase = tk_off + slot * row + kvh * HD;
+        float dot = 0.0;
+        for (uint i = tid; i < HD; i += 64u) dot += s_q[i] * float(kv[kbase + i]);
+        dot = subgroupAdd(dot);
+        if (n_sg > 1u) {
+            if (subgroupElect()) s_red[gl_SubgroupID] = dot;
+            barrier();
+            dot = 0.0;
+            for (uint g = 0u; g < n_sg; g++) dot += s_red[g];
+            barrier();
+        }
+        float score = dot * scale;
+        if (softcap > 0.0) score = softcap * tanh(score / softcap);
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+        uint vbase = tv_off + slot * row + kvh * HD;
+        for (uint r = 0u; r < NR; r++) {
+            uint i = tid + r * 64u;
+            if (i < HD) acc[r] = acc[r] * alpha + p * float(kv[vbase + i]);
+        }
+    }
+
+    // merge prefix partials (exact online-softmax combine)
+    uint pb0 = part_off + (b * n_head + h) * nsplit * (HD + 2u);
+    float m_tot = m;
+    for (uint s = 0u; s < nsplit; s++) m_tot = max(m_tot, act[pb0 + s * (HD + 2u)]);
+    float w_t = exp(m - m_tot);
+    float l_tot = l * w_t;
+    for (uint r = 0u; r < NR; r++) acc[r] *= w_t;
+    for (uint s = 0u; s < nsplit; s++) {
+        uint pb = pb0 + s * (HD + 2u);
+        float ls = act[pb + 1u];
+        if (ls > 0.0) {
+            float w = exp(act[pb] - m_tot);
+            l_tot += w * ls;
+            for (uint r = 0u; r < NR; r++) {
+                uint i = tid + r * 64u;
+                if (i < HD) acc[r] += w * act[pb + 2u + i];
+            }
+        }
+    }
+
+    float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+    float gate = 1.0;
+    if (gate_off != 0xFFFFFFFFu) gate = sigmoid_f(act[gate_off + b * gate_stride + h]);
+    uint obase = out_off + b * (n_head * HD) + h * HD;
+    for (uint r = 0u; r < NR; r++) {
+        uint i = tid + r * 64u;
+        if (i < HD) act[obase + i] = acc[r] * inv_l * gate;
+    }
+}
+#endif

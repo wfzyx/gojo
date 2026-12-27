@@ -53,6 +53,17 @@ ServeBackend :: struct {
 	prefill_embeds_logits: proc(ud: rawptr, toks: []i32, spans: []MM_Embed_Span) -> []f32,
 	mm:       ServeMM,
 	n_embd:   int, // embedding width expected by prefill_embeds (validates encoder output)
+	// Optional disk-backed prompt KV snapshots (--kv-cache-dir). kv_save stores the state, which must hold exactly `toks`;
+	// kv_load resets the backend and restores a snapshot whose tokens are a strict prefix of `toks` (loaded_len tokens).
+	kv_save:  proc(ud: rawptr, path: string, toks: []i32) -> bool,
+	kv_load:  proc(ud: rawptr, path: string, toks: []i32) -> (loaded_len: int, ok: bool),
+	kv_fp:    u64, // model fingerprint used to name snapshot files
+	// Optional shared-prefix multi-agent batching (--parallel N): prefill the shared prefix once, then step up to
+	// `batch_max` agents together (one weight read + one shared-prefix KV read per step). out_logits = [len(toks) * n_vocab].
+	batch_max:            int,
+	batch_prefill_prefix: proc(ud: rawptr, prefix: []i32) -> bool,
+	batch_step:           proc(ud: rawptr, agent_toks: []i32, out_logits: []f32) -> bool,
+	batch_reset:          proc(ud: rawptr),
 }
 
 // Per-request multimodal collector: content_text() replaces each media part by a sentinel and records the encoded item.
@@ -1608,6 +1619,7 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 		if len(tok.tokens) > 0 && len(lg) > len(tok.tokens) do lg = lg[:len(tok.tokens)]
 		return sample_token(lg, &sampler, p)
 	}
+	disk_hit := 0
 	if len(spans) == 0 && len(prefix_cache) > 0 && len(prompt_ids) > len(prefix_cache) && slice.equal(prompt_ids[:len(prefix_cache)], prefix_cache[:]) {
 		cache_hit = len(prefix_cache)
 		suffix := prompt_ids[cache_hit:]
@@ -1617,14 +1629,45 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 	} else {
 		be.reset(be.userdata)
 		clear(&prefix_cache)
-		if len(spans) > 0 && be.prefill_embeds != nil {
-			if use_logits && be.prefill_embeds_logits != nil do next_id = pick(tok, be.prefill_embeds_logits(be.userdata, prompt_ids, spans), rq.sampling)
-			else do next_id = be.prefill_embeds(be.userdata, prompt_ids, spans)
-		} else if use_logits do next_id = pick(tok, be.prefill_logits(be.userdata, prompt_ids), rq.sampling)
-		else do next_id = be.prefill(be.userdata, prompt_ids)
-		if len(spans) == 0 do append(&prefix_cache, ..prompt_ids)
+		// Disk-backed prompt KV cache: reload the longest saved prefix of this prompt, then prefill only the suffix.
+		if serve_kv_cache_dir != "" && be.kv_load != nil && len(spans) == 0 && len(prompt_ids) > KV_MIN_TOKS {
+			for c in kv_find_candidates(serve_kv_cache_dir, prompt_ids) {
+				if n, lok := be.kv_load(be.userdata, c.path, prompt_ids); lok && n > 0 && n < len(prompt_ids) {
+					disk_hit = n
+					break
+				}
+				be.reset(be.userdata)
+			}
+		}
+		if disk_hit > 0 {
+			cache_hit = disk_hit
+			append(&prefix_cache, ..prompt_ids[:disk_hit])
+			suffix := prompt_ids[disk_hit:]
+			if use_logits do next_id = pick(tok, be.prefill_logits(be.userdata, suffix), rq.sampling)
+			else do next_id = be.prefill(be.userdata, suffix)
+			append(&prefix_cache, ..suffix)
+		} else {
+			if len(spans) > 0 && be.prefill_embeds != nil {
+				if use_logits && be.prefill_embeds_logits != nil do next_id = pick(tok, be.prefill_embeds_logits(be.userdata, prompt_ids, spans), rq.sampling)
+				else do next_id = be.prefill_embeds(be.userdata, prompt_ids, spans)
+			} else if use_logits do next_id = pick(tok, be.prefill_logits(be.userdata, prompt_ids), rq.sampling)
+			else do next_id = be.prefill(be.userdata, prompt_ids)
+			if len(spans) == 0 do append(&prefix_cache, ..prompt_ids)
+		}
 	}
 	t_pf := time.tick_since(t0)
+	// Save a snapshot of this prompt (state now holds exactly prompt_ids) when >= KV_MIN_TOKS tokens were newly prefilled.
+	if serve_kv_cache_dir != "" && be.kv_save != nil && len(spans) == 0 && len(prompt_ids) - cache_hit >= KV_MIN_TOKS {
+		path := kv_cache_path(serve_kv_cache_dir, be.kv_fp, prompt_ids)
+		if !os.exists(path) {
+			t_sv := time.tick_now()
+			sok := be.kv_save(be.userdata, path, prompt_ids)
+			fmt.eprintfln("serve: kv-cache %s %d tokens in %.0f ms%s", sok ? "saved" : "SAVE FAILED for", len(prompt_ids),
+				time.duration_milliseconds(time.tick_since(t_sv)), disk_hit > 0 ? fmt.tprintf(" (disk hit %d tokens)", disk_hit) : "")
+		}
+	} else if disk_hit > 0 {
+		fmt.eprintfln("serve: kv-cache disk hit %d / %d tokens", disk_hit, len(prompt_ids))
+	}
 
 	if rq.stream {
 		hdr := fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%sConnection: close\r\n\r\n", CORS)
@@ -2077,6 +2120,14 @@ serve_run :: proc(tok: ^Tokenizer, be: ServeBackend, model_path, host: string, p
 	_, samp_src := resolve_sampling_defaults(&cfg, true)
 	fmt.eprintfln("gojo serve: listening on http://%s:%d (model=%s, vocab=%d, n_ctx=%d, tools=%v, think=%v, arch=%s, sampling=%s)",
 		host == "" ? "127.0.0.1" : host, ep.port, cfg.model_name, len(tok.tokens), n_ctx, cfg.style, cfg.has_think, cfg.arch, samp_src)
+	if serve_kv_cache_dir != "" {
+		if be.kv_save != nil && be.kv_load != nil do fmt.eprintfln("gojo serve: disk prompt-KV cache enabled: %s (prompts >= %d tokens)", serve_kv_cache_dir, KV_MIN_TOKS)
+		else do fmt.eprintln("gojo serve: --kv-cache-dir ignored: this backend has no KV snapshot hooks (use --generic)")
+	}
+	if serve_parallel > 1 {
+		if be.batch_step != nil && be.batch_prefill_prefix != nil do fmt.eprintfln("gojo serve: --parallel %d: shared-prefix batched decode available (see `gojo batch-test`); HTTP requests are still handled one at a time", min(serve_parallel, be.batch_max))
+		else do fmt.eprintfln("gojo serve: --parallel %d ignored: this backend has no shared-prefix batch hooks (use --generic with a dense attention / ShortConv model)", serve_parallel)
+	}
 
 	for {
 		client, _, aerr := net.accept_tcp(lsock)

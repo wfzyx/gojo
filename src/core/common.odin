@@ -46,6 +46,8 @@ Args :: struct {
 	no_tune:        bool,   // --no-tune: ignore the tuning cache
 	tune_refresh:   bool,   // --tune-refresh: discard the cache for this GPU and re-tune
 	gemm:           string, // GEMM backend override: auto (default), portable, or explicit kernel name
+	kv_cache_dir:   string, // serve: directory of disk-backed prompt-KV snapshots (--kv-cache-dir / --slot-save-path)
+	parallel:       int,    // serve: concurrent agent slots 1..16 (--parallel / -np), default 1
 }
 
 atoi :: proc(s: string) -> int {

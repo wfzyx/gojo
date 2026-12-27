@@ -24,6 +24,7 @@ usage:
   gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
   gojo quant-test   (GPTQ INT4 + NanoQuant kernels: GPU vs CPU exactness and GB/s microbenchmarks)
   gojo tune-test    (Seismic-lite: generic_mv tuned-config parity + speedup benchmark; fills the per-GPU tune cache)
+  gojo batch-test  [-m model.gguf]  (shared-prefix multi-agent attention parity + speedup; with -m: B=8 batched decode == 8 independent decodes, tok/s, --kv-cache-dir save/reload)
   gojo pulsar-test  (Pulsar MT12 lossless audit + GPU mv/mm parity; set GOJO_PULSAR_MODEL / GOJO_PULSAR_MODEL_Q4_0 for real tensors)
 
 Architectures are auto-dispatched from GGUF general.architecture:
@@ -33,6 +34,9 @@ Architectures are auto-dispatched from GGUF general.architecture:
   Unsupported architectures (and lfm3 without Q4_0 weights) require an explicit --generic.
 
 Options:
+  --kv-cache-dir DIR   serve: disk-backed prompt KV cache (alias --slot-save-path): snapshots of prompts >= 64 tokens are saved
+                       and the longest matching prefix is reloaded so only the suffix is prefilled (generic backend)
+  --parallel N         serve: agent slots 1..16 for shared-prefix batched decode (default 1; alias -np)
   --tune / --no-tune / --tune-refresh  --generic matmul auto-tuner: benchmark + cache configs on load (or GOJO_TUNE=1);
                        a cached config set for this GPU is used automatically unless --no-tune
   --disable-freehands  disable orthogonal subspace projection on all backends
@@ -61,6 +65,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 	a.max_kld = 0.005
 	a.min_speedup = 1.0
 	a.port = 8080
+	a.parallel = 1
 	a.host = "127.0.0.1"
 	for i := start; i < len(args); i += 1 {
 		k := args[i]
@@ -73,8 +78,10 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--n-gpu-layers": a.gpu_layers = core.atoi(v); i += 1
 		case "--ubatch-size": a.ubatch = core.atoi(v); a.ubatch_set = true; i += 1
 		case "--jinja", "--flash-attn", "--metrics", "--no-warmup", "-cmoe", "--cont-batching", "--mlock", "--no-mmap", "--embeddings":
-		case "--fit", "--parallel", "-np", "-b", "--batch-size", "-fa", "-ctk", "-ctv", "--cache-type-k", "--cache-type-v", "-lm", "--moe-cache-mib", "--log-format", "--threads-batch", "-t", "--slot-save-path", "--chat-template":
+		case "--fit", "-b", "--batch-size", "-fa", "-ctk", "-ctv", "--cache-type-k", "--cache-type-v", "-lm", "--moe-cache-mib", "--log-format", "--threads-batch", "-t", "--chat-template":
 			i += 1
+		case "--kv-cache-dir", "--slot-save-path": a.kv_cache_dir = v; i += 1
+		case "--parallel", "-np": a.parallel = clamp(core.atoi(v), 1, 16); i += 1
 		case "-f": a.file = v; i += 1
 		case "-p": a.n_prompt = core.atoi(v); i += 1
 		case "-n": a.n_gen = core.atoi(v); i += 1
@@ -118,7 +125,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
+	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "batch-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
 	return
 }
 
@@ -239,6 +246,8 @@ main :: proc() {
 	core.freeweights_disabled = a.disable_freehands
 	core.pulsar_disabled = a.disable_pulsar
 	core.pulsar_force_q4k = a.pulsar
+	core.serve_kv_cache_dir = a.kv_cache_dir
+	core.serve_parallel = a.parallel
 	core.gen_tune_req = {tune = a.tune, no_tune = a.no_tune, refresh = a.tune_refresh}
 	ctx: core.VkCtx
 	core.vk_init(&ctx, a.device)
@@ -313,6 +322,7 @@ main :: proc() {
 	case "pulsar-test":  core.cmd_pulsar_test(&ctx)
 	case "quant-test":   core.cmd_quant_test(&ctx)
 	case "tune-test":    core.cmd_tune_test(&ctx)
+	case "batch-test":   core.cmd_batch_test(&ctx, a)
 	case "pcieprobe":  core.cmd_pcieprobe(&ctx)
 	case "cmprobe":    models.cmd_cmprobe(&ctx)
 	case "mem":        models.cmd_mem(&ctx, a)

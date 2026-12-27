@@ -194,6 +194,7 @@ GenModel :: struct {
 	mat_hook_data: rawptr,
 	acts_bda:      bool, // create `acts` with a device address (needed by mat_hook)
 	xq, xd, xs:   u32, // Q8_1 activation scratch (f32 units in acts) for the Q4_K int8 kernels
+	batch:        ^GenBatch, // shared-prefix multi-agent state (generic_batch.odin); nil until generic_batch_init
 	dory:         ^Dory2, // non-nil: arch dory2 CPU path (generic_dory2.odin); all GPU members above stay unused
 }
 
@@ -811,7 +812,6 @@ generic_reset :: proc(m: ^GenModel) {
 	}
 }
 
-@(private = "file")
 gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, mode: u32 = 0, scale: f32 = 1.0) {
 	addr := m.w_bda + W.byte_off
 	if W.type == .GPTQ_4 || W.type == .NANOQUANT {
@@ -851,7 +851,6 @@ qx_record :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, addr: u64, x_of
 	qx_dispatch(m.ctx, cb, m.p_gptq, m.p_nq, W.type, addr, W.N, W.K, W.rank, x_off, y_off, m.qx_t, M, mode, scale, W.bias_off)
 }
 
-@(private = "file")
 gen_rmsnorm :: proc(m: ^GenModel, cb: vk.CommandBuffer, x_off, y_off, w_off, D, M: u32, add_off: u32 = 0, post_add: bool = false, eps: f32 = -1) {
 	e := eps > 0 ? eps : m.eps
 	push := [12]u32{0, x_off, add_off, y_off, w_off, 0xFFFFFFFF, D, 0, 0, post_add ? 1 : 0, f32w(e), 0}
@@ -859,7 +858,6 @@ gen_rmsnorm :: proc(m: ^GenModel, cb: vk.CommandBuffer, x_off, y_off, w_off, D, 
 	cmd_barrier(cb)
 }
 
-@(private = "file")
 gen_add :: proc(m: ^GenModel, cb: vk.CommandBuffer, a_off, b_off, c_off, N: u32, scale: f32 = 1.0) {
 	push := [12]u32{1, a_off, b_off, c_off, 0xFFFFFFFF, 0xFFFFFFFF, N, 0, 0, 0, f32w(scale), 0}
 	cmd_dispatch(cb, m.ctx, m.p_ops, (N + 255) / 256, 1, 1, push[:])
@@ -1369,7 +1367,6 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 	return out
 }
 
-@(private = "file")
 gen_argmax :: proc(v: []f32) -> int {
 	bi := 0
 	bv := v[0]
@@ -1425,6 +1422,7 @@ generic_save_state :: proc(m: ^GenModel, restore: bool) {
 
 generic_destroy :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_destroy(m); return}
+	generic_batch_destroy(m)
 	engram_destroy(&m.engram)
 	gen_tune_destroy(m)
 	gemm_mt12_destroy(&m.gemm.mt12)

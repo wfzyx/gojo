@@ -139,7 +139,7 @@ void main() {
 
         // RoPE (skipped if p3 bit 1 is set -> NoPE global layer)
         if ((p3 & 2u) == 0u) {
-            uint pos = p_pos + t;
+            uint pos = (p3 & 8u) != 0u ? uint(p_tokens[p_aux + t]) : (p_pos + t); // bit 3: per-row absolute positions (batched agents)
             bool neox = (p3 & 1u) != 0u;
             for (uint i = tid; i < half_d; i += 256u) {
                 float freq = pow(f0, -float(2u * i) / float(hd));
@@ -172,7 +172,7 @@ void main() {
         uint t = gl_WorkGroupID.y;
         uint idx = gl_WorkGroupID.x * 256u + tid;
         if (idx < p0) {
-            uint slot = (p_pos + t) % p2;
+            uint slot = (p3 & 1u) != 0u ? uint(p_tokens[p_aux + 32u + t]) : ((p_pos + t) % p2); // p3 bit 0: explicit per-row slot (batched agent tails)
             uint st = (p1 != 0u) ? p1 : p0;
             kv[c_off + slot * p0 + idx] = float16_t(act[a_off + t * st + idx]);
             kv[w_off + slot * p0 + idx] = float16_t(act[b_off + t * st + idx]);
@@ -204,6 +204,32 @@ void main() {
             for (uint k = 0u; k + 1u < T; k++) {
                 act[st_base + k] = act[st_base + k + 1u];
             }
+            if (T > 0u) act[st_base + T - 1u] = bx;
+            act[c_off + t * D + d] = C * y;
+        }
+        return;
+    }
+
+    if (op == 8u) {
+        // Batched ShortConv: p_ntok independent agents, one token each, each with its own rolling state.
+        // a_off = in_proj [B, 3*D], c_off = out [B, D], w_off = conv_w; p0 = D, p1 = l_cache, p2 = per-agent state stride (f32),
+        // p3 = state base (agent 0) in act[].  Dispatch ((D + 255)/256, 1, 1).
+        uint d = gl_WorkGroupID.x * 256u + tid;
+        uint D = p0;
+        if (d >= D) return;
+        uint L = p1;
+        uint T = L - 1u;
+        uint w_base = w_off + d * L;
+        for (uint t = 0u; t < p_ntok; t++) {
+            uint st_base = p3 + t * p2 + d * T;
+            uint row = a_off + t * 3u * D;
+            float B = act[row + d];
+            float C = act[row + D + d];
+            float x = act[row + 2u * D + d];
+            float bx = B * x;
+            float y = bx * w_f32[w_base + T];
+            for (uint k = 0u; k < T; k++) y += act[st_base + k] * w_f32[w_base + k];
+            for (uint k = 0u; k + 1u < T; k++) act[st_base + k] = act[st_base + k + 1u];
             if (T > 0u) act[st_base + T - 1u] = bx;
             act[c_off + t * D + d] = C * y;
         }
