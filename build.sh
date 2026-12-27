@@ -39,6 +39,9 @@ compile_variant qwen4exp_mm_gsq shaders/qwen4exp_mm.comp  -DQX_GSQ -DGSQ_NO_IQ
 compile_variant qwen4exp_mm_iq  shaders/qwen4exp_mm.comp  -DQX_GSQ
 compile_variant qwen4exp_mv_gsq shaders/qwen4exp_mv.comp  -DQX_GSQ -DGSQ_NO_IQ
 compile_variant qwen4exp_mv_iq  shaders/qwen4exp_mv.comp  -DQX_GSQ
+compile_variant generic_mv_ref      shaders/generic_mv.comp  -DFORCE_REF
+compile_variant generic_mv_fast     shaders/generic_mv.comp  -DNO_IQ
+compile_variant generic_mv_ref_fast shaders/generic_mv.comp  -DFORCE_REF -DNO_IQ
 compile_variant matvec_q4h      shaders/matvec_q4.comp    -DHALF
 
 # 3. Compile all C CPU worker pools (auto-discovered from cpu/*.c)

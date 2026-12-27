@@ -74,7 +74,7 @@ qx_info :: proc(t: ^GGUF_Tensor) -> (inf: QX_Info, ok: bool) {
 	case t.type == .NANOQUANT && h[0] == QX_NQ_MAGIC:
 		inf.kind = .NanoQuant
 		inf.rank = int(h[5])
-		if inf.rank < 1 || inf.rank > 8192 do return // nanoquant_mv.comp keeps t[] in LDS (T_MAX)
+		if inf.rank < 1 || inf.rank > 4096 do return // nanoquant_mv.comp keeps t[] in LDS (T_MAX)
 	case: return
 	}
 	if int(t.dims[0]) != inf.K || int(t.dims[1]) != inf.N do return
@@ -251,16 +251,29 @@ _ :: math
 
 // Records y[t] (+)= scale * W x[t] (t < M) for a GPTQ_4 / NANOQUANT blob at device address `addr`, followed by a barrier.
 // x_off / y_off / t_off are f32 offsets in the activation buffer (binding 1); t_off needs M * rank floats (NanoQuant only).
+QX_KSPLIT_MAX :: 8 // NanoQuant stage-0 K splits: the scratch needs M * rank * QX_KSPLIT_MAX floats
+
+qx_nq_ksplit :: proc(K, rank: u32) -> u32 {
+	// aim for >= 256 stage-0 workgroups (the GPU has ~84 CUs), at least 512 k per split
+	rows := (rank + 3) / 4
+	s := (256 + rows - 1) / rows
+	return clamp(min(s, K / 512), 1, QX_KSPLIT_MAX)
+}
+
+qx_dbg_stage := -1 // quant-test diagnosis (env GOJO_QX_STAGE=0|1): record only that NanoQuant stage
+
 qx_dispatch :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer, p_gptq, p_nq: Pipeline, type: GGML_Type, addr: u64,
-	N, rank, x_off, y_off, t_off, M, mode: u32, scale: f32, bias_off: u32 = 0xFFFFFFFF) {
-	push := [11]u32{u32(addr), u32(addr >> 32), x_off, y_off, mode, f32w(scale), bias_off, t_off, 0, 0, 0}
+	N, K, rank, x_off, y_off, t_off, M, mode: u32, scale: f32, bias_off: u32 = 0xFFFFFFFF) {
+	push := [12]u32{u32(addr), u32(addr >> 32), x_off, y_off, mode, f32w(scale), bias_off, t_off, 0, 0, 0, 1}
 	if type == .GPTQ_4 {
 		cmd_dispatch(cb, ctx, p_gptq, (N + 31) / 32, M, 1, push[:])
 	} else {
-		cmd_dispatch(cb, ctx, p_nq, (rank + 3) / 4, M, 1, push[:])
-		cmd_barrier(cb)
+		S := qx_nq_ksplit(K, rank)
+		push[11] = S
+		if qx_dbg_stage != 1 do cmd_dispatch(cb, ctx, p_nq, (rank + 3) / 4, M, S, push[:])
+		if qx_dbg_stage < 0 do cmd_barrier(cb)
 		push[8] = 1
-		cmd_dispatch(cb, ctx, p_nq, (N + 63) / 64, M, 1, push[:])
+		if qx_dbg_stage != 0 do cmd_dispatch(cb, ctx, p_nq, (N + 31) / 32, M, 1, push[:])
 	}
 	cmd_barrier(cb)
 }

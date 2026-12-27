@@ -248,16 +248,16 @@ void dot64_eq(uint ty, uint64_t base, uint a, uint r, uint c, inout float acc[NT
             if (P >= 2u) q = (q << 1u) + eq_pk(cn[pk][1], ww[pk][1], s);
             if (P >= 3u) q = (q << 1u) + eq_pk(cn[pk][2], ww[pk][2], s);
             if (P >= 4u) q = (q << 1u) + eq_pk(cn[pk][3], ww[pk][3], s);
-            vec4 cv = vec4(uvec4(q, q >> 8u, q >> 16u, q >> 24u) & 255u) - offs;
+            const vec4 cv = vec4(uvec4(q, q >> 8u, q >> 16u, q >> 24u) & 255u) - offs;
+            [[unroll]] for (uint n = 0u; n < NT; n++) t[n] += dot(cv, XV(n, c, 8u * pk + s));
             if (RES) {
                 const uint h = (rw[s >> 1u] >> (16u * (s & 1u))) & 0xffffu;
                 const vec4 qv = vec4(uvec4(h, h >> 4u, h >> 8u, h >> 12u) & 15u) * 2.0 - 15.0;
-                cv = fma(qv, vec4(rel), cv);
+                [[unroll]] for (uint n = 0u; n < NT; n++) tr[n] += dot(qv, XV(n, c, 8u * pk + s));
             }
-            [[unroll]] for (uint n = 0u; n < NT; n++) t[n] += dot(cv, XV(n, c, 8u * pk + s));
         }
     }
-    [[unroll]] for (uint n = 0u; n < NT; n++) acc[n] += S * t[n];
+    [[unroll]] for (uint n = 0u; n < NT; n++) acc[n] += S * (t[n] + rel * tr[n]);
 }
 
 void dot64(uint ty, uint64_t base, uint a, uint b_, uint cc, uint dd, uint r, uint c, inout float acc[NT]) {

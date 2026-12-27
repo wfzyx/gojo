@@ -4,15 +4,29 @@
 // Supports any (M, N, K) and GGML types: F32, F16, BF16, Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S,
 // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS.
 //
+// Specialization constants (defaults = the legacy 1-row / 64-thread kernel, so un-specialized users are unchanged):
+//   WG_X        (id 0) threads per workgroup, a multiple of 64 (64, 128, 256)
+//   ROWS_PER_WG (id 1) output rows per workgroup (1, 2, 4, 8); they share one LDS copy of X
+//   W_TYPE      (id 3) GGML type baked in at pipeline creation (0xFFFFFFFF = read it from the push constant)
+//   SPLIT_K     (id 2) K is cut into SPLIT_K chunks (aligned to 256) handled by gl_WorkGroupID.z; partial sums go to
+//                      act[split_off + (z * M + t) * N + n] and mode 3 / 4 reduces them (no float atomics)
+//
 // Dispatch:
-//   mode == 0 (matvec/matmul): (N, M, 1), local_size_x = 64. Y[t, n] = dot(W[n, :], X[t, :]) (+ optional bias/add)
-//   mode == 1 (embed lookup):  (1, M, 1), local_size_x = 64. Y[t, 0..K-1] = dequant(W[p_tokens[t], :])
+//   mode == 0 (matvec/matmul): (ceil(N / ROWS_PER_WG), M, SPLIT_K). Y[t, n] = dot(W[n, :], X[t, :]) (+ optional bias/add)
+//   mode == 2: as mode 0, but Y += result
+//   mode == 1 (embed lookup):  (1, M, 1). Y[t, 0..K-1] = dequant(W[p_tokens[t], :])
+//   mode == 3 / 4 (split-K reduce): (ceil(N / WG_X), M, 1). Y[t, n] (=|+=) scale * sum_z partial[z] + bias
 #include "common.glsl"
 #extension GL_EXT_buffer_reference : require
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { uint u[]; };
 
-layout(local_size_x = 64) in;
+layout(local_size_x_id = 0, local_size_x = 64, local_size_y = 1, local_size_z = 1) in; // same id as WG_X; x = 64 is its default
+layout(constant_id = 0) const uint WG_X = 64;
+layout(constant_id = 1) const uint ROWS_PER_WG = 1;
+layout(constant_id = 2) const uint SPLIT_K = 1;
+layout(constant_id = 3) const uint W_TYPE = 0xFFFFFFFFu; // 0xFFFFFFFF = dynamic (push-constant w_type); else a baked GGML type so the compiler drops every other decoder
+const uint NG = WG_X / 64u; // lane groups: each group of 64 threads walks the 256-element K tile of its own rows
 
 layout(push_constant) uniform PC {
     uint  w_byte_lo; // 64-bit GPU BDA of weight tensor (low 32 bits)
@@ -22,11 +36,12 @@ layout(push_constant) uniform PC {
     uint  K;         // inner dimension
     uint  x_off;     // f32 offset of X in act[] (unused in embed mode)
     uint  y_off;     // f32 offset of Y in act[]
-    uint  mode;      // 0 = matvec, 1 = embed, 2 = matvec + add to Y (accumulate)
+    uint  mode;      // 0 = matvec, 1 = embed, 2 = matvec + add to Y, 3 / 4 = split-K reduce (store / add)
     uint  x_stride;  // f32 stride of X per token (0 => K)
     uint  y_stride;  // f32 stride of Y per token (0 => N, or K in embed mode)
     float scale;     // output multiplier (1.0 normally, or router weight for MoE)
     uint  bias_off;  // f32 offset of optional bias in w_f32[] (0xFFFFFFFF = none)
+    uint  split_off; // f32 offset of the split-K partial-sum region in act[] (SPLIT_K > 1 and mode 0/2/3/4 only)
 };
 
 const float KVALUES_IQ4NL[16] = float[16](
@@ -34,6 +49,7 @@ const float KVALUES_IQ4NL[16] = float[16](
        1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
 );
 
+#ifndef NO_IQ
 // iq3s_grid[512] from ggml-common.h (each entry = 4 packed u8 magnitudes, little-endian)
 const uint IQ3S_GRID[512] = uint[512](
     0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
@@ -103,6 +119,7 @@ const uint IQ3S_GRID[512] = uint[512](
 );
 
 #include "iq_grids.glsl"
+#endif
 
 // Read bytes via 64-bit BDA (no 4 GiB maxStorageBufferRange limit)
 uint rd_u8(WRef w, uint64_t b)  { return (w.u[uint(b >> 2ul)] >> ((uint(b) & 3u) * 8u)) & 255u; }
@@ -268,6 +285,7 @@ float dequant_elem(WRef w, uint ty, uint64_t row_b, uint k) {
         int q = int((qb >> (2u * jq)) & 3u) - (((hm >> (n * 4u + jq)) & 1u) != 0u ? 0 : 4);
         return d * float(sc) * float(q);
     }
+#ifndef NO_IQ
     if (ty == 21u) {
         // IQ3_S: 256 elems / 110 bytes: f16 d (0), qs[64] (2), qh[8] (66), signs[32] (74), scales[4] (106)
         uint blk = k >> 8u;
@@ -288,6 +306,7 @@ float dequant_elem(WRef w, uint ty, uint64_t row_b, uint k) {
         uint sg = rd_u8(w, p + 74ul + uint64_t(ib32 * 4u + l));
         return (((sg >> e) & 1u) != 0u) ? -db * float(mag) : db * float(mag);
     }
+#endif
     if (ty == 10u) {
         // Q2_K: 256 elems / 84 bytes: scales[16] (0), qs[64] (16), f16 d (80), f16 dmin (82)
         uint blk = k >> 8u;
@@ -305,6 +324,7 @@ float dequant_elem(WRef w, uint ty, uint64_t row_b, uint k) {
         float ml = dmin * float(sc >> 4u);
         return dl * float((qb >> (2u * jq)) & 3u) - ml;
     }
+#ifndef NO_IQ
     if (ty == 16u) {
         // IQ2_XXS: 256 elems / 66 bytes: f16 d (0), qs u16[32] (2): per 32-elem group 2 x u32 (grid idx x4, signs|scale)
         uint blk = k >> 8u;
@@ -376,16 +396,163 @@ float dequant_elem(WRef w, uint ty, uint64_t row_b, uint k) {
         float v = db * float(mag);
         return (((sg >> e) & 1u) != 0u) ? -v : v;
     }
+#endif
     return 0.0;
 }
 
-shared float s_red[4];
+// ---------------------------------------------------------------------------------------------------------------
+// Fast paths. All of them process one 256-element K tile for one row per 64 lanes: lane l owns 4 elements.
+// Weight bytes come in as 32-bit words (ld32 handles any byte alignment); a block's scale is read once per lane.
+// ---------------------------------------------------------------------------------------------------------------
+uint ld32(WRef w, uint64_t b) { // 32-bit load at any byte offset
+    uint i = uint(b >> 2ul);
+    uint sh = (uint(b) & 3u) * 8u;
+    uint lo = w.u[i];
+    if (sh == 0u) return lo;
+    return (lo >> sh) | (w.u[i + 1u] << (32u - sh));
+}
+uint ld16(WRef w, uint64_t b) { return (w.u[uint(b >> 2ul)] >> ((uint(b) & 2u) * 8u)) & 0xFFFFu; } // b even
+float ldh(WRef w, uint64_t b) { return unpackHalf2x16(ld16(w, b)).x; }                              // b even
+
+shared float s_x[256];
+shared float s_red[8][16];
+
+float i8x4(uint q, uint i) { return float(bitfieldExtract(int(q), int(8u * i), 8)); }
+float u8x4(uint q, uint i) { return float((q >> (8u * i)) & 255u); }
+
+// Q4_K / Q5_K 6-bit scale and min of sub-block sb from the three words of scales[12]
+void scale_min_k4(uint u0, uint u1, uint u2, uint sb, out float sc, out float mn) {
+    uint s, m;
+    if (sb < 4u) {
+        s = (u0 >> (8u * sb)) & 63u;
+        m = (u1 >> (8u * sb)) & 63u;
+    } else {
+        uint j = sb - 4u;
+        s = ((u2 >> (8u * j)) & 15u) | (((u0 >> (8u * j + 6u)) & 3u) << 4u);
+        m = ((u2 >> (8u * j + 4u)) & 15u) | (((u1 >> (8u * j + 6u)) & 3u) << 4u);
+    }
+    sc = float(s);
+    mn = float(m);
+}
+
+// partial dot of the 256-element tile [kt, kt + 256) of the row at relative byte `rowb` with s_x[], for lane `l`.
+float dot_tile(WRef w, uint ty_in, uint64_t rowb, uint kt, uint l, uint kend) {
+    float acc = 0.0;
+    uint ty = ty_in;
+#ifdef FORCE_REF
+    ty = 0xFFFFu; // oracle build (generic_mv_ref): every type takes the per-element dequant_elem path
+#endif
+    if (ty == 0u) { // F32
+        uint k0 = kt + 4u * l;
+        uint wi = uint(rowb >> 2ul) + k0;
+        for (uint i = 0u; i < 4u; i++)
+            if (k0 + i < kend) acc += uintBitsToFloat(w.u[wi + i]) * s_x[4u * l + i];
+    } else if (ty == 1u || ty == 30u) { // F16 / BF16
+        uint k0 = kt + 4u * l;
+        if (k0 + 4u <= kend) {
+            uint a = ld32(w, rowb + uint64_t(k0) * 2ul);
+            uint b = ld32(w, rowb + uint64_t(k0) * 2ul + 4ul);
+            vec2 va, vb;
+            if (ty == 1u) { va = unpackHalf2x16(a); vb = unpackHalf2x16(b); }
+            else { va = vec2(uintBitsToFloat(a << 16u), uintBitsToFloat(a & 0xFFFF0000u));
+                   vb = vec2(uintBitsToFloat(b << 16u), uintBitsToFloat(b & 0xFFFF0000u)); }
+            acc = va.x * s_x[4u * l] + va.y * s_x[4u * l + 1u] + vb.x * s_x[4u * l + 2u] + vb.y * s_x[4u * l + 3u];
+        } else {
+            for (uint i = 0u; i < 4u; i++)
+                if (k0 + i < kend) acc += (ty == 1u ? rd_f16(w, rowb + uint64_t(k0 + i) * 2ul) : rd_bf16(w, rowb + uint64_t(k0 + i) * 2ul)) * s_x[4u * l + i];
+        }
+    } else if (ty == 8u) { // Q8_0: 8 lanes per 32-element block
+        uint bi = l >> 3u, wq = l & 7u;
+        uint kb = kt + 32u * bi;
+        if (kb < kend) {
+            uint64_t p = rowb + uint64_t(kb >> 5u) * 34ul;
+            uint q = ld32(w, p + 2ul + uint64_t(4u * wq));
+            uint e = 32u * bi + 4u * wq;
+            float s = i8x4(q, 0u) * s_x[e] + i8x4(q, 1u) * s_x[e + 1u] + i8x4(q, 2u) * s_x[e + 2u] + i8x4(q, 3u) * s_x[e + 3u];
+            acc = ldh(w, p) * s;
+        }
+    } else if (ty == 2u || ty == 20u) { // Q4_0 / IQ4_NL: 8 lanes per block = 4 words x (low | high nibbles)
+        uint bi = l >> 3u, w4 = (l & 7u) >> 1u, hi = l & 1u;
+        uint kb = kt + 32u * bi;
+        if (kb < kend) {
+            uint64_t p = rowb + uint64_t(kb >> 5u) * 18ul;
+            uint q = ld32(w, p + 2ul + uint64_t(4u * w4));
+            q = (q >> (4u * hi)) & 0x0F0F0F0Fu;
+            uint e = 32u * bi + 16u * hi + 4u * w4;
+            float s;
+            if (ty == 2u) {
+                s = (float((q & 255u)) - 8.0) * s_x[e] + (float((q >> 8u) & 255u) - 8.0) * s_x[e + 1u] +
+                    (float((q >> 16u) & 255u) - 8.0) * s_x[e + 2u] + (float(q >> 24u) - 8.0) * s_x[e + 3u];
+            } else {
+                s = KVALUES_IQ4NL[q & 255u] * s_x[e] + KVALUES_IQ4NL[(q >> 8u) & 255u] * s_x[e + 1u] +
+                    KVALUES_IQ4NL[(q >> 16u) & 255u] * s_x[e + 2u] + KVALUES_IQ4NL[q >> 24u] * s_x[e + 3u];
+            }
+            acc = ldh(w, p) * s;
+        }
+    } else if (ty == 12u || ty == 13u) { // Q4_K / Q5_K: one block per tile; 16 lanes per 64-element pair
+        if (kt < kend) {
+            uint pr = l >> 4u, wg = (l >> 1u) & 7u, hi = l & 1u, sb = 2u * pr + hi;
+            uint bsz = (ty == 12u) ? 144u : 176u;
+            uint pw = uint((rowb + uint64_t(kt >> 8u) * uint64_t(bsz)) >> 2ul); // word index of the block
+            vec2 dm = unpackHalf2x16(w.u[pw]);
+            float sc, mn;
+            scale_min_k4(w.u[pw + 1u], w.u[pw + 2u], w.u[pw + 3u], sb, sc, mn);
+            uint qoff = (ty == 12u) ? 4u : 12u; // word offset of qs
+            uint q = w.u[pw + qoff + 8u * pr + wg];
+            q = (q >> (4u * hi)) & 0x0F0F0F0Fu;
+            if (ty == 13u) q |= (((w.u[pw + 4u + wg] >> sb) & 0x01010101u) << 4u);
+            uint e = 64u * pr + 32u * hi + 4u * wg;
+            float x0 = s_x[e], x1 = s_x[e + 1u], x2 = s_x[e + 2u], x3 = s_x[e + 3u];
+            float sqx = u8x4(q, 0u) * x0 + u8x4(q, 1u) * x1 + u8x4(q, 2u) * x2 + u8x4(q, 3u) * x3;
+            acc = dm.x * sc * sqx - dm.y * mn * (x0 + x1 + x2 + x3);
+        }
+    } else if (ty == 14u) { // Q6_K: lane = (half, quarter, group of 4)
+        if (kt < kend) {
+            uint h = l >> 5u, qd = (l >> 3u) & 3u, l0 = 4u * (l & 7u);
+            uint64_t p = rowb + uint64_t(kt >> 8u) * 210ul;
+            uint ql = ld32(w, p + uint64_t(64u * h + 32u * (qd & 1u) + l0));
+            uint qh = ld32(w, p + 128ul + uint64_t(32u * h + l0));
+            ql = (qd < 2u) ? (ql & 0x0F0F0F0Fu) : ((ql >> 4u) & 0x0F0F0F0Fu);
+            qh = ((qh >> (2u * qd)) & 0x03030303u) << 4u;
+            uint q = ql | qh;
+            uint sidx = 8u * h + 2u * qd + (l0 >> 4u);
+            uint sw = ld32(w, p + 192ul + uint64_t(sidx & ~3u));
+            float sc = float(bitfieldExtract(int(sw), int(8u * (sidx & 3u)), 8));
+            uint e = 128u * h + 32u * qd + l0;
+            float s = (u8x4(q, 0u) - 32.0) * s_x[e] + (u8x4(q, 1u) - 32.0) * s_x[e + 1u] +
+                      (u8x4(q, 2u) - 32.0) * s_x[e + 2u] + (u8x4(q, 3u) - 32.0) * s_x[e + 3u];
+            acc = ldh(w, p + 208ul) * sc * s;
+        }
+    } else if (ty == 23u) { // IQ4_XS: 8 lanes per 32-element sub-block
+        if (kt < kend) {
+            uint sb = l >> 3u, w4 = (l & 7u) >> 1u, hi = l & 1u;
+            uint pw = uint((rowb + uint64_t(kt >> 8u) * 136ul) >> 2ul);
+            uint dh = w.u[pw];
+            float d = unpackHalf2x16(dh).x;
+            uint sl = (w.u[pw + 1u] >> (8u * (sb >> 1u))) & 255u;
+            uint sl4 = ((sb & 1u) == 0u) ? (sl & 15u) : (sl >> 4u);
+            int ls = int(sl4 | (((dh >> (16u + 2u * sb)) & 3u) << 4u)) - 32;
+            uint q = (w.u[pw + 2u + 4u * sb + w4] >> (4u * hi)) & 0x0F0F0F0Fu;
+            uint e = 32u * sb + 16u * hi + 4u * w4;
+            float s = KVALUES_IQ4NL[q & 255u] * s_x[e] + KVALUES_IQ4NL[(q >> 8u) & 255u] * s_x[e + 1u] +
+                      KVALUES_IQ4NL[(q >> 16u) & 255u] * s_x[e + 2u] + KVALUES_IQ4NL[q >> 24u] * s_x[e + 3u];
+            acc = d * float(ls) * s;
+        }
+    } else { // Q2_K, Q3_K, IQ2_*, IQ3_*: exact per-element reference
+        for (uint i = 0u; i < 4u; i++) {
+            uint k = kt + l + 64u * i;
+            if (k < kend) acc += dequant_elem(w, ty_in, rowb, k) * s_x[l + 64u * i];
+        }
+    }
+    return acc;
+}
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint t = gl_WorkGroupID.y;
     WRef w = WRef((uint64_t(w_byte_hi) << 32ul) | uint64_t(w_byte_lo));
-    uint64_t rb = uint64_t(row_bytes(w_type, K));
+    const uint wt = (W_TYPE != 0xFFFFFFFFu) ? W_TYPE : w_type;
+    uint64_t rb = uint64_t(row_bytes(wt, K));
 
     if (mode == 1u) {
         // Embed lookup: row = p_tokens[t]
@@ -393,42 +560,91 @@ void main() {
         uint64_t row_b = uint64_t(tok) * rb;
         uint ys = (y_stride != 0u) ? y_stride : K;
         uint ybase = y_off + t * ys;
-        for (uint k = tid; k < K; k += 64u) {
-            act[ybase + k] = dequant_elem(w, w_type, row_b, k) * scale;
+        for (uint k = tid; k < K; k += WG_X) {
+            act[ybase + k] = dequant_elem(w, wt, row_b, k) * scale;
+        }
+        return;
+    }
+
+    uint ys = (y_stride != 0u) ? y_stride : N;
+
+    if (mode >= 3u) {
+        // Split-K reduce: sum the SPLIT_K partials, apply scale + bias.
+        uint M = gl_NumWorkGroups.y;
+        for (uint n = gl_WorkGroupID.x * WG_X + tid; n < N; n += gl_NumWorkGroups.x * WG_X) {
+            float s = 0.0;
+            for (uint z = 0u; z < SPLIT_K; z++) s += act[split_off + (z * M + t) * N + n];
+            float val = s * scale;
+            if (bias_off != 0xFFFFFFFFu) val += w_f32[bias_off + n];
+            uint dst = y_off + t * ys + n;
+            if (mode == 4u) act[dst] += val;
+            else            act[dst] = val;
         }
         return;
     }
 
     uint xs = (x_stride != 0u) ? x_stride : K;
-    uint ys = (y_stride != 0u) ? y_stride : N;
     uint xbase = x_off + t * xs;
-    uint n_sg = 64u / gl_SubgroupSize;
+    uint lane = tid & 63u;
+    uint grp = tid >> 6u;
+    uint n_sg = (WG_X + gl_SubgroupSize - 1u) / gl_SubgroupSize;
 
-    // Grid-stride over rows: host clamps gl_NumWorkGroups.x to <= 65535 (maxComputeWorkGroupCount[0]).
-    // Loop trip count depends only on WG id / count, so it is uniform across the workgroup.
-    for (uint n = gl_WorkGroupID.x; n < N; n += gl_NumWorkGroups.x) {
-        uint64_t row_b = uint64_t(n) * rb;
-        float acc = 0.0;
-        for (uint k = tid; k < K; k += 64u) {
-            acc += dequant_elem(w, w_type, row_b, k) * act[xbase + k];
+    uint k_lo = 0u, k_hi = K;
+    if (SPLIT_K > 1u) {
+        uint chunk = (((K + 255u) >> 8u) + SPLIT_K - 1u) / SPLIT_K * 256u;
+        k_lo = min(gl_WorkGroupID.z * chunk, K);
+        k_hi = min(k_lo + chunk, K);
+    }
+
+    // Grid-stride over row groups: host clamps gl_NumWorkGroups.x to <= 65535 (maxComputeWorkGroupCount[0]).
+    // Trip counts depend only on WG id / count, so every barrier below is reached uniformly.
+    for (uint rg = gl_WorkGroupID.x; rg * ROWS_PER_WG < N; rg += gl_NumWorkGroups.x) {
+        uint n0 = rg * ROWS_PER_WG;
+        float acc[8];
+        [[unroll]] for (uint r = 0u; r < 8u; r++) acc[r] = 0.0;
+
+        for (uint kt = k_lo; kt < k_hi; kt += 256u) {
+            barrier(); // previous tile's readers are done with s_x
+            for (uint i = tid; i < 256u; i += WG_X)
+                s_x[i] = (kt + i < k_hi) ? act[xbase + kt + i] : 0.0;
+            barrier();
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r++) {
+                uint n = n0 + r;
+                if ((r % NG) == grp && n < N)
+                    acc[r] += dot_tile(w, wt, uint64_t(n) * rb, kt, lane, k_hi);
+            }
         }
-        acc = subgroupAdd(acc);
+
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r++) acc[r] = subgroupAdd(acc[r]);
         if (n_sg > 1u) {
-            if (subgroupElect()) s_red[gl_SubgroupID] = acc;
+            if (subgroupElect()) {
+                [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r++) s_red[r][gl_SubgroupID] = acc[r];
+            }
             barrier();
             if (tid == 0u) {
-                float tot = 0.0;
-                for (uint s = 0u; s < n_sg; s++) tot += s_red[s];
-                acc = tot;
+                [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r++) {
+                    float tot = 0.0;
+                    for (uint s = 0u; s < n_sg; s++) tot += s_red[r][s];
+                    acc[r] = tot;
+                }
             }
         }
         if (tid == 0u) {
-            float val = acc * scale;
-            if (bias_off != 0xFFFFFFFFu) val += w_f32[bias_off + n];
-            uint dst = y_off + t * ys + n;
-            if (mode == 2u) act[dst] += val;
-            else            act[dst] = val;
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r++) {
+                uint n = n0 + r;
+                if (n < N) {
+                    if (SPLIT_K > 1u) {
+                        act[split_off + (gl_WorkGroupID.z * gl_NumWorkGroups.y + t) * N + n] = acc[r];
+                    } else {
+                        float val = acc[r] * scale;
+                        if (bias_off != 0xFFFFFFFFu) val += w_f32[bias_off + n];
+                        uint dst = y_off + t * ys + n;
+                        if (mode == 2u) act[dst] += val;
+                        else            act[dst] = val;
+                    }
+                }
+            }
         }
-        if (n_sg > 1u) barrier(); // s_red reuse across iterations
+        if (n_sg > 1u) barrier(); // s_red reuse across row groups
     }
 }

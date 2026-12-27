@@ -178,6 +178,7 @@ GenModel :: struct {
 	p_gptq, p_nq: Pipeline, // GPTQ_4 / NANOQUANT matvec (quant_ext.odin); created only when the GGUF has such tensors
 	qx_gptq, qx_nq, qx_rank: u32, // tensor counts and the largest NanoQuant rank
 	qx_t:         u32, // f32 offset in acts of the [ubatch, qx_rank] NanoQuant intermediate
+	tune:         GenTune, // Seismic-lite per-GPU matmul configs (generic_tune.odin)
 	fw:           FreeWeights,
 	engram:       EngramSidecar,
 	work_cb:      vk.CommandBuffer,
@@ -749,7 +750,8 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	a.fup = A(&o, M * m.n_ff)
 	a.fh = A(&o, M * m.n_ff)
 	a.logits = A(&o, M * m.n_vocab)
-	if m.qx_rank > 0 do m.qx_t = A(&o, M * m.qx_rank)
+	if m.qx_rank > 0 do m.qx_t = A(&o, M * m.qx_rank * QX_KSPLIT_MAX)
+	if split := gen_tune_prepare(m); split > 0 do m.tune.split_off = A(&o, split)
 	for &L in m.layers {
 		if L.on_gpu && !L.is_attn && m.l_cache > 1 {
 			L.state_off = A(&o, m.n_embd * (m.l_cache - 1))
@@ -770,11 +772,14 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 
 	if m.use_gemm do gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true, exact = true)
-	m.p_mv = pipeline_create(ctx, "generic_mv", SPV_GEN_MV)
+	has_iq := false
+	for _, t in g.tensors do if gen_tune_is_iq(u32(t.type)) { has_iq = true; break }
+	m.p_mv = pipeline_create(ctx, "generic_mv", has_iq ? SPV_GEN_MV_REF : SPV_GEN_MV_REF_FAST)
 	if m.qx_gptq > 0 do m.p_gptq = pipeline_create(ctx, "gptq_mv", SPV_GPTQ_MV)
 	if m.qx_nq > 0 do m.p_nq = pipeline_create(ctx, "nanoquant_mv", SPV_NQ_MV)
 	m.p_ops = pipeline_create(ctx, "generic_ops", SPV_GEN_OPS)
 	m.p_attn = pipeline_create(ctx, "generic_attn", SPV_GEN_ATTN)
+	gen_tune_init(m, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	freeweights_pipeline(&m.fw, ctx)
 	engram_maybe_init(&m.engram, ctx, path, m.n_embd, ubatch)
 	m.work_cb = cmd_alloc(ctx)
@@ -833,12 +838,9 @@ gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u
 		cmd_barrier(cb)
 		return
 	}
-	push := [12]u32{
-		u32(addr), u32(addr >> 32), u32(W.type), W.N, W.K,
-		x_off, y_off, mode, 0, 0, f32w(scale), W.bias_off,
-	}
-	gx := mode == 1 ? u32(1) : min(W.N, 65535)
-	cmd_dispatch(cb, m.ctx, m.p_mv, gx, M, 1, push[:])
+	p, cfg := m.p_mv, GEN_TUNE_REF
+	if mode != 1 do p, cfg = gen_tune_select(m, W, M)
+	gen_mv_record(m.ctx, cb, p, cfg, addr, u32(W.type), W.N, W.K, x_off, y_off, M, mode, scale, W.bias_off, m.tune.split_off)
 	cmd_barrier(cb)
 }
 
@@ -846,7 +848,7 @@ gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u
 @(private = "file")
 qx_record :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, addr: u64, x_off, y_off, M, mode: u32, scale: f32) {
 	if mode == 1 do fmt.panicf("generic: %v token embeddings are not supported (keep token_embd in F16 / Q8_0)", W.type)
-	qx_dispatch(m.ctx, cb, m.p_gptq, m.p_nq, W.type, addr, W.N, W.rank, x_off, y_off, m.qx_t, M, mode, scale, W.bias_off)
+	qx_dispatch(m.ctx, cb, m.p_gptq, m.p_nq, W.type, addr, W.N, W.K, W.rank, x_off, y_off, m.qx_t, M, mode, scale, W.bias_off)
 }
 
 @(private = "file")
@@ -1424,6 +1426,7 @@ generic_save_state :: proc(m: ^GenModel, restore: bool) {
 generic_destroy :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_destroy(m); return}
 	engram_destroy(&m.engram)
+	gen_tune_destroy(m)
 	gemm_mt12_destroy(&m.gemm.mt12)
 	buffer_destroy(m.ctx, &m.weights)
 	buffer_destroy(m.ctx, &m.acts)

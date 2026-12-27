@@ -9,10 +9,10 @@
 //   g_idx   [K]         i32 group of input channel k (flag GIDX = AutoGPTQ desc_act); otherwise group = k / G
 //   w[n,k] = (q - zero) * scale;  symmetric blobs (flag SYM) carry no qzeros and use zero = 8.
 //
-// Dispatch: (ceil(N / 32), M, 1), local_size_x = 256.
-//   Thread = (column n = 32 * wg + (tid & 31), k-slice ks = tid >> 5, 8 slices).  A wave reads whole 128 B segments of
+// Dispatch: (ceil(N / 32), M, 1), local_size_x = 512.
+//   Thread = (column n = 32 * wg + (tid & 31), k-slice ks = tid >> 5, 16 slices).  A wave reads whole 128 B segments of
 //   consecutive qweight rows, so every load is coalesced; each thread issues 4 independent row loads per step (memory-level
-//   parallelism) and the 8 k-slices are summed through LDS.  X is staged in LDS (KC floats at a time), so K is unbounded.
+//   parallelism) and the 16 k-slices are summed through LDS.  X is staged in LDS (KC floats at a time), so K is unbounded.
 //   desc_act (g_idx): the chunk of g_idx is staged too and the (scale, zero) pairs of the workgroup's 32 columns are
 //   tabulated once in LDS as (f16 bits | zero << 16), so the per-k group lookup is a conflict-free LDS read instead of a
 //   dependent global-load chain.  Tables that do not fit (> 192 groups, or f32 scales) use cached global loads.
@@ -22,7 +22,7 @@
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WRef { uint u[]; };
 
-layout(local_size_x = 256) in;
+layout(local_size_x = 512) in;
 
 layout(push_constant) uniform PC {
     uint  w_lo;      // 64-bit device address of the blob
@@ -45,7 +45,7 @@ const uint TAB = 6144u;                // (group, column) table entries: 192 gro
 shared float sx[KC];
 shared int   sg[KC];
 shared uint  stab[TAB];
-shared float s_red[7 * 32];
+shared float s_red[15 * 32];
 
 void main() {
     WRef W = WRef((uint64_t(w_hi) << 32ul) | uint64_t(w_lo));
@@ -70,7 +70,7 @@ void main() {
 
     if (use_tab) {
         uint c0 = gl_WorkGroupID.x * 32u;
-        for (uint e = tid; e < ng * 32u; e += 256u) {
+        for (uint e = tid; e < ng * 32u; e += 512u) {
             uint g = e >> 5u, col = c0 + (e & 31u);
             uint v = 0u;
             if (col < N) {
@@ -91,8 +91,8 @@ void main() {
     for (uint k0 = 0u; k0 < K; k0 += KC) {
         uint kn = min(KC, K - k0);
         barrier();
-        [[unroll]] for (uint j = 0u; j < KC / 256u; j++) {
-            uint i = tid + j * 256u;
+        [[unroll]] for (uint j = 0u; j < KC / 512u; j++) {
+            uint i = tid + j * 512u;
             if (i < kn) {
                 sx[i] = act[xb + k0 + i];
                 if (has_gidx) sg[i] = int(W.u[o_gi + k0 + i]);
@@ -101,7 +101,7 @@ void main() {
         barrier();
         if (live) {
             uint nw  = kn >> 3u;
-            uint per = ((nw + 31u) >> 5u) << 2u;                  // words per slice, multiple of 4
+            uint per = ((nw + 63u) >> 6u) << 2u;                  // words per slice, multiple of 4
             uint beg = ks * per, end = min(nw, beg + per);
             for (uint wi = beg; wi < end; wi += 4u) {
                 uint kb = (k0 >> 3u) + wi;                         // packed row of the first word of the step
@@ -156,12 +156,12 @@ void main() {
         }
     }
 
-    // sum the 8 k-slices of every column
+    // sum the 16 k-slices of every column
     if (ks != 0u) s_red[(ks - 1u) * 32u + cl] = acc;
     barrier();
     if (ks == 0u && live) {
         float tot = acc;
-        [[unroll]] for (uint i = 0u; i < 7u; i++) tot += s_red[i * 32u + cl];
+        [[unroll]] for (uint i = 0u; i < 15u; i++) tot += s_red[i * 32u + cl];
         float val = tot * scale;
         if (bias_off != 0xFFFFFFFFu) val += w_f32[bias_off + n];
         uint ys = y_stride != 0u ? y_stride : N;

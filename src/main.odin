@@ -23,6 +23,7 @@ usage:
   gojo draft-test   (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
   gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
   gojo quant-test   (GPTQ INT4 + NanoQuant kernels: GPU vs CPU exactness and GB/s microbenchmarks)
+  gojo tune-test    (Seismic-lite: generic_mv tuned-config parity + speedup benchmark; fills the per-GPU tune cache)
   gojo pulsar-test  (Pulsar MT12 lossless audit + GPU mv/mm parity; set GOJO_PULSAR_MODEL / GOJO_PULSAR_MODEL_Q4_0 for real tensors)
 
 Architectures are auto-dispatched from GGUF general.architecture:
@@ -32,6 +33,8 @@ Architectures are auto-dispatched from GGUF general.architecture:
   Unsupported architectures (and lfm3 without Q4_0 weights) require an explicit --generic.
 
 Options:
+  --tune / --no-tune / --tune-refresh  --generic matmul auto-tuner: benchmark + cache configs on load (or GOJO_TUNE=1);
+                       a cached config set for this GPU is used automatically unless --no-tune
   --disable-freehands  disable orthogonal subspace projection on all backends
                        (alias --disable-freeweights; env GOJO_DISABLE_FREEHANDS=1 / GOJO_DISABLE_FREEWEIGHTS=1)
   --disable-pulsar     disable Pulsar MT12 lossless weight compression (default ON for Q4_0 projections on the
@@ -109,10 +112,13 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--port": a.port = core.atoi(v); i += 1
 		case "--host": a.host = v; i += 1
 		case "--gemm": a.gemm = v; i += 1
+		case "--tune": a.tune = true
+		case "--no-tune": a.no_tune = true
+		case "--tune-refresh": a.tune_refresh = true
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
+	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
 	return
 }
 
@@ -233,6 +239,7 @@ main :: proc() {
 	core.freeweights_disabled = a.disable_freehands
 	core.pulsar_disabled = a.disable_pulsar
 	core.pulsar_force_q4k = a.pulsar
+	core.gen_tune_req = {tune = a.tune, no_tune = a.no_tune, refresh = a.tune_refresh}
 	ctx: core.VkCtx
 	core.vk_init(&ctx, a.device)
 	if a.gemm != "" do ctx.gemm_mode = a.gemm
@@ -305,6 +312,7 @@ main :: proc() {
 	case "generic-test": core.cmd_generic_test(&ctx)
 	case "pulsar-test":  core.cmd_pulsar_test(&ctx)
 	case "quant-test":   core.cmd_quant_test(&ctx)
+	case "tune-test":    core.cmd_tune_test(&ctx)
 	case "pcieprobe":  core.cmd_pcieprobe(&ctx)
 	case "cmprobe":    models.cmd_cmprobe(&ctx)
 	case "mem":        models.cmd_mem(&ctx, a)

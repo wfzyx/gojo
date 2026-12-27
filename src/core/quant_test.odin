@@ -117,7 +117,7 @@ rig_make :: proc(t: ^QT, c: Case, M, copies: int) -> (g: Rig) {
 	g.x_off = 0
 	g.y_off = u32(align_up(M * c.K, 64))
 	g.t_off = g.y_off + u32(align_up(M * c.N, 64))
-	g.ab = buffer_create(ctx, int(g.t_off + u32(align_up(M * max(c.R, 1), 64))) * 4, .Host)
+	g.ab = buffer_create(ctx, int(g.t_off + u32(align_up(M * max(c.R, 1) * QX_KSPLIT_MAX, 64))) * 4, .Host)
 	g.dummy = buffer_create(ctx, 256, .Device)
 	vk_bind_buffers(ctx, {&g.wb, &g.ab, &g.dummy, &g.dummy, &g.dummy})
 	return
@@ -133,7 +133,7 @@ rig_free :: proc(t: ^QT, g: ^Rig) {
 @(private = "file")
 run_once :: proc(t: ^QT, g: ^Rig, c: Case, mode: u32, scale: f32) {
 	cmd_begin(t.ctx, t.cb, true)
-	qx_dispatch(t.ctx, t.cb, t.p_gptq, t.p_nq, c.type, buffer_address(t.ctx, g.wb), u32(c.N), u32(c.R),
+	qx_dispatch(t.ctx, t.cb, t.p_gptq, t.p_nq, c.type, buffer_address(t.ctx, g.wb), u32(c.N), u32(c.K), u32(c.R),
 		g.x_off, g.y_off, g.t_off, u32(g.M), mode, scale)
 	cmd_end(t.cb)
 	submit_wait(t.ctx, t.cb)
@@ -150,7 +150,7 @@ time_us :: proc(t: ^QT, g: ^Rig, c: Case, iters: int, rotate: bool) -> f64 {
 		vk.CmdWriteTimestamp(t.cb, {.TOP_OF_PIPE}, t.ctx.query_pool, 0)
 		for i in 0 ..< n {
 			addr := base + u64((rotate ? i % g.copies : 0) * g.stride)
-			qx_dispatch(t.ctx, t.cb, t.p_gptq, t.p_nq, c.type, addr, u32(c.N), u32(c.R), g.x_off, g.y_off, g.t_off, u32(g.M), 0, 1)
+			qx_dispatch(t.ctx, t.cb, t.p_gptq, t.p_nq, c.type, addr, u32(c.N), u32(c.K), u32(c.R), g.x_off, g.y_off, g.t_off, u32(g.M), 0, 1)
 		}
 		vk.CmdWriteTimestamp(t.cb, {.BOTTOM_OF_PIPE}, t.ctx.query_pool, 1)
 		cmd_end(t.cb)
@@ -220,6 +220,7 @@ bench_case :: proc(t: ^QT, c: Case, label: string, r: ^Rng) {
 
 cmd_quant_test :: proc(ctx: ^VkCtx) {
 	t := QT{ctx = ctx}
+	if v := os.get_env("GOJO_QX_STAGE", context.temp_allocator); v != "" do qx_dbg_stage = atoi(v)
 	t.p_gptq = pipeline_create(ctx, "gptq_mv", SPV_GPTQ_MV)
 	t.p_nq = pipeline_create(ctx, "nanoquant_mv", SPV_NQ_MV)
 	t.cb = cmd_alloc(ctx)

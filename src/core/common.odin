@@ -42,6 +42,9 @@ Args :: struct {
 	mmproj:         string, // serve: multimodal projector GGUF (--mmproj)
 	pulsar:         bool,   // --pulsar: also MT12-pack Q4_K projections (Q4_0 is packed by default)
 	disable_pulsar: bool,   // --disable-pulsar / GOJO_DISABLE_PULSAR=1: never use Pulsar MT12
+	tune:           bool,   // --generic: benchmark + cache per-GPU matmul configs on load (also GOJO_TUNE=1)
+	no_tune:        bool,   // --no-tune: ignore the tuning cache
+	tune_refresh:   bool,   // --tune-refresh: discard the cache for this GPU and re-tune
 	gemm:           string, // GEMM backend override: auto (default), portable, or explicit kernel name
 }
 
