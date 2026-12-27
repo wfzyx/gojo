@@ -454,6 +454,18 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 	return true
 }
 
+// Serve prefix-cache rewind (target only; the DFlash drafter keeps its own state, so serve wires this only without -md).
+// Full-attention KV is flat per absolute position. An SWA ring (slot = pos % kv_cap) keeps every row still needed at new_pos
+// only while fewer than ubatch tokens were written past it, or while the ring never wrapped.
+muse_rewind :: proc(m: ^MuseModel, new_pos: int) -> bool {
+	if new_pos < 0 || new_pos > int(m.pos) do return false
+	for L in m.layers {
+		if L.is_swa && m.swa_window > 0 && m.pos > L.kv_cap && int(m.pos) - new_pos > int(m.ubatch) do return false
+	}
+	m.pos = u32(new_pos)
+	return true
+}
+
 muse_reset :: proc(m: ^MuseModel) {
 	m.pos = 0
 	cb := m.work_cb
@@ -1156,6 +1168,7 @@ cmd_muse_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 			return out0
 		},
 	}
+	if !sc.has_df do be.rewind = proc(u: rawptr, new_pos: int) -> bool {return muse_rewind(&(^MuseServeCtx)(u).m, new_pos)}
 	// Host logits (scaled + softcapped) enable stochastic sampling. DFlash 2 verifies drafts against greedy argmax, so with
 	// -md the logit hooks stay nil and serve falls back to greedy decoding (also reported by /props).
 	if !sc.has_df {

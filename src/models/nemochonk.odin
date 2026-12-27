@@ -189,6 +189,9 @@ NemoChonkModel :: struct {
 	pos:                             u32,
 	mtp:                             NcMtp,
 	fin_all, snap:                   bool, // keep every row of the final hidden state / snapshot the GDP state per prefix
+	snap_buf:                        core.Buffer, // serve prefix checkpoint of the GDP state (lazy, state_total f32), see nemochonk_snap_save
+	snap_pos:                        u32,
+	snap_ok:                         bool,
 	rb_k:                            u32,  // pending GDP rollback: restore the snapshot taken after this many batch tokens (0: none)
 	exp_host, dense_bytes, exp_res:  int, // exp_res: routed-expert bytes pinned in VRAM (layers kept out of host GTT)
 	c:                               NcCache,
@@ -844,6 +847,7 @@ nemochonk_destroy :: proc(m: ^NemoChonkModel) {
 	if m.cap.size > 0 do core.buffer_destroy(m.ctx, &m.cap)
 	ctx := m.ctx
 	vk.DeviceWaitIdle(ctx.device)
+	if m.snap_buf.size > 0 do core.buffer_destroy(ctx, &m.snap_buf)
 	core.buffer_destroy(ctx, &m.weights)
 	core.buffer_destroy(ctx, &m.acts)
 	core.buffer_destroy(ctx, &m.kvbuf)
@@ -864,9 +868,41 @@ nemochonk_reset :: proc(m: ^NemoChonkModel) {
 	m.pos = 0
 	m.mtp.pos = 0
 	m.rb_k = 0
+	m.snap_ok = false
 	if m.act.state_total == 0 do return
 	core.cmd_begin(m.ctx, m.cb, true)
 	vk.CmdFillBuffer(m.cb, m.acts.buf, vk.DeviceSize(u64(m.act.state_base) * 4), vk.DeviceSize(u64(m.act.state_total) * 4), 0)
+	core.cmd_barrier(m.cb)
+	core.cmd_end(m.cb)
+	core.submit_wait(m.ctx, m.cb)
+}
+
+// Prefix checkpoint for serve: copy the GDP state / conv history (acts[state_base .. +state_total]) to snap_buf and remember pos.
+// KV rows are indexed by absolute position (no ring), so restoring pos is enough for the attention layers.
+nemochonk_snap_save :: proc(m: ^NemoChonkModel) -> bool {
+	a := &m.act
+	if a.state_total == 0 || m.mtp.on do return false
+	if m.snap_buf.size == 0 do m.snap_buf = core.buffer_create(m.ctx, int(a.state_total) * 4, .Device)
+	nemochonk_snap_copy(m, m.acts.buf, u64(a.state_base) * 4, m.snap_buf.buf, 0)
+	m.snap_pos = m.pos
+	m.snap_ok = true
+	return true
+}
+
+nemochonk_snap_restore :: proc(m: ^NemoChonkModel) -> bool {
+	a := &m.act
+	if !m.snap_ok || m.snap_buf.size == 0 do return false
+	nemochonk_snap_copy(m, m.snap_buf.buf, 0, m.acts.buf, u64(a.state_base) * 4)
+	m.pos = m.snap_pos
+	m.rb_k = 0
+	return true
+}
+
+@(private = "file")
+nemochonk_snap_copy :: proc(m: ^NemoChonkModel, src: vk.Buffer, src_off: u64, dst: vk.Buffer, dst_off: u64) {
+	region := vk.BufferCopy{srcOffset = vk.DeviceSize(src_off), dstOffset = vk.DeviceSize(dst_off), size = vk.DeviceSize(u64(m.act.state_total) * 4)}
+	core.cmd_begin(m.ctx, m.cb, true)
+	vk.CmdCopyBuffer(m.cb, src, dst, 1, &region)
 	core.cmd_barrier(m.cb)
 	core.cmd_end(m.cb)
 	core.submit_wait(m.ctx, m.cb)
@@ -2019,6 +2055,8 @@ cmd_nemochonk_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		decode   = proc(ud: rawptr, id: i32) -> i32 {return nc_argmax(nemochonk_decode_logits((^NemoChonkModel)(ud), id))},
 		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {return nemochonk_prefill_logits((^NemoChonkModel)(ud), toks)},
 		decode_logits  = proc(ud: rawptr, id: i32) -> []f32 {return nemochonk_decode_logits((^NemoChonkModel)(ud), id)},
+		snap_save      = proc(ud: rawptr) -> bool {return nemochonk_snap_save((^NemoChonkModel)(ud))},
+		snap_restore   = proc(ud: rawptr) -> bool {return nemochonk_snap_restore((^NemoChonkModel)(ud))},
 		n_embd   = int(m.n_embd),
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(m.n_ctx), a.alias)

@@ -49,6 +49,7 @@ Qwen35Model :: struct {
 	tap_layers:                                           []int,
 	tap_gpu_buf:                                          core.Buffer, // .Device, interleaved [t][ti][D]
 	weights, acts, kvbuf, params, io:                     core.Buffer,
+	snap:                                                 core.SnapBuf, // serve prefix checkpoint: conv + GDN state of every recurrent layer
 	w_chunks:                                             [dynamic]core.Buffer,
 	act:                                                  Q35Act,
 	p_mv, p_ops, p_attn, p_dops, p_q35, p_gconv, p_gdn:   core.Pipeline,
@@ -290,6 +291,7 @@ qwen35_load :: proc(m: ^Qwen35Model, ctx: ^core.VkCtx, path: string, n_ctx, ubat
 
 qwen35_reset :: proc(m: ^Qwen35Model) {
 	m.pos = 0
+	core.snap_invalidate(&m.snap)
 	cb := m.work_cb
 	core.cmd_begin(m.ctx, cb, true)
 	vk.CmdFillBuffer(cb, m.acts.buf, 0, vk.DeviceSize(m.acts.size), 0)
@@ -298,7 +300,26 @@ qwen35_reset :: proc(m: ^Qwen35Model) {
 	core.submit_wait(m.ctx, cb)
 }
 
+// Serve prefix checkpoint. KV is flat per absolute position (full-attention layers only), so only the recurrent state is copied.
+qwen35_snap_save :: proc(m: ^Qwen35Model) -> bool {
+	if len(m.snap.regions) == 0 {
+		for L in m.layers {
+			if L.is_attn do continue
+			core.snap_add_acts(&m.snap, L.conv_state, m.qkv_dim * 3)
+			core.snap_add_acts(&m.snap, L.gdn_state, m.n_v_head * 128 * 128)
+		}
+	}
+	return core.snap_save_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf, m.pos)
+}
+
+qwen35_snap_restore :: proc(m: ^Qwen35Model) -> bool {
+	pos, ok := core.snap_restore_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf)
+	if ok do m.pos = pos
+	return ok
+}
+
 qwen35_destroy :: proc(m: ^Qwen35Model) {
+	core.snap_destroy(m.ctx, &m.snap)
 	core.buffer_destroy(m.ctx, &m.weights)
 	for &ch in m.w_chunks do core.buffer_destroy(m.ctx, &ch)
 	delete(m.w_chunks)
@@ -710,6 +731,8 @@ cmd_qwen35_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		},
 		prefill_logits = proc(u: rawptr, toks: []i32) -> []f32 {return qwen35_prefill_logits((^Qwen35Model)(u), toks)},
 		decode_logits  = proc(u: rawptr, id: i32) -> []f32 {return qwen35_decode_logits((^Qwen35Model)(u), id)},
+		snap_save      = proc(u: rawptr) -> bool {return qwen35_snap_save((^Qwen35Model)(u))},
+		snap_restore   = proc(u: rawptr) -> bool {return qwen35_snap_restore((^Qwen35Model)(u))},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

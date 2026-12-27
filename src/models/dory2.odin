@@ -76,6 +76,8 @@ Dory2Model :: struct {
 	fw:                                     core.FreeWeights,
 	engram:                                 core.EngramSidecar,
 	weights, acts, kvbuf, params, io:       core.Buffer,
+	snap:                                   core.SnapBuf, // serve prefix checkpoint: conv + GDP state of every 'M' layer
+	snap_eng:                               int,          // engram seq_toks length at the checkpoint
 	w_chunks:                               [dynamic]core.Buffer,
 	act:                                    D2Act,
 	p_mv, p_ops, p_attn, p_dops:            core.Pipeline,
@@ -471,7 +473,33 @@ dory2_load :: proc(m: ^Dory2Model, ctx: ^core.VkCtx, path: string, n_ctx, ubatch
 	return true
 }
 
+// Serve prefix checkpoint. Attention KV ('*' layers) is flat per absolute position, so only the recurrent conv / GDP state
+// is copied; the engram history is a token prefix and is truncated on restore.
+dory2_snap_save :: proc(m: ^Dory2Model) -> bool {
+	if len(m.snap.regions) == 0 {
+		kd := m.hk * m.sk
+		vd := m.hv * m.sv
+		cd := m.hh * vd + (m.hh + 1) * kd
+		for V in m.virt {
+			if m.phys[V.phys].kind != 'M' do continue
+			core.snap_add_acts(&m.snap, V.conv_state, cd * (m.conv_k - 1))
+			core.snap_add_acts(&m.snap, V.gdp_state, m.hv * m.sv * m.sk)
+		}
+	}
+	m.snap_eng = len(m.engram.seq_toks)
+	return core.snap_save_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf, m.pos)
+}
+
+dory2_snap_restore :: proc(m: ^Dory2Model) -> bool {
+	pos, ok := core.snap_restore_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf)
+	if !ok do return false
+	m.pos = pos
+	if m.engram.enabled && len(m.engram.seq_toks) >= m.snap_eng do resize(&m.engram.seq_toks, m.snap_eng)
+	return true
+}
+
 dory2_reset :: proc(m: ^Dory2Model) {
+	core.snap_invalidate(&m.snap)
 	core.engram_reset(&m.engram)
 	m.pos = 0
 	cb := m.work_cb
@@ -483,6 +511,7 @@ dory2_reset :: proc(m: ^Dory2Model) {
 }
 
 dory2_destroy :: proc(m: ^Dory2Model) {
+	core.snap_destroy(m.ctx, &m.snap)
 	core.engram_destroy(&m.engram)
 	core.buffer_destroy(m.ctx, &m.weights)
 	for &ch in m.w_chunks do core.buffer_destroy(m.ctx, &ch)
@@ -808,6 +837,8 @@ cmd_dory2_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		},
 		prefill_logits = proc(u: rawptr, toks: []i32) -> []f32 {return dory2_prefill_logits((^Dory2Model)(u), toks)},
 		decode_logits  = proc(u: rawptr, id: i32) -> []f32 {return dory2_decode_logits((^Dory2Model)(u), id)},
+		snap_save      = proc(u: rawptr) -> bool {return dory2_snap_save((^Dory2Model)(u))},
+		snap_restore   = proc(u: rawptr) -> bool {return dory2_snap_restore((^Dory2Model)(u))},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

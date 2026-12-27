@@ -89,6 +89,7 @@ Model :: struct {
 	ubatch:       u32,
 	swa_window:   u32,
 	weights, acts, kvbuf, params, io: core.Buffer,
+	snap:         core.SnapBuf, // serve prefix checkpoint (native path): conv state + SWA rings
 	act:          Act,
 	sh:           Shaders,
 	decode_cb:    vk.CommandBuffer,
@@ -267,6 +268,7 @@ model_load :: proc(m: ^Model, ctx: ^core.VkCtx, path: string, n_ctx: u32, ubatch
 }
 
 model_reset :: proc(m: ^Model) {
+	core.snap_invalidate(&m.snap)
 	if m.gen != nil {
 		core.generic_reset(m.gen)
 		m.pos = 0
@@ -281,6 +283,34 @@ model_reset :: proc(m: ^Model) {
 	core.cmd_end(cb)
 	core.submit_wait(m.ctx, cb)
 	m.pos = 0
+}
+
+// Serve prefix checkpoint. Full-attention KV is flat per position; SWA layers are rings (a long decode overwrites old rows)
+// and the short-conv layers carry rolling state, so both are copied. m.gen != nil delegates to the generic backend.
+model_snap_save :: proc(m: ^Model) -> bool {
+	if m.gen != nil do return core.generic_snap_save(m.gen)
+	if len(m.snap.regions) == 0 {
+		for L in m.layers {
+			if L.is_attn {
+				if L.is_swa {
+					core.snap_add_kv_f16(&m.snap, u64(L.k_off), u64(L.cap) * N_KV * HD)
+					core.snap_add_kv_f16(&m.snap, u64(L.v_off), u64(L.cap) * N_KV * HD)
+				}
+			} else do core.snap_add_acts(&m.snap, L.state_off, N_EMBD * 6 * 2)
+		}
+	}
+	return core.snap_save_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf, m.pos)
+}
+
+model_snap_restore :: proc(m: ^Model) -> bool {
+	if m.gen != nil {
+		if !core.generic_snap_restore(m.gen) do return false
+		m.pos = m.gen.pos
+		return true
+	}
+	pos, ok := core.snap_restore_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf)
+	if ok do m.pos = pos
+	return ok
 }
 
 model_vram_bytes :: proc(m: ^Model) -> int {
@@ -2097,6 +2127,8 @@ cmd_lfm3_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		decode   = proc(ud: rawptr, id: i32) -> i32 {return i32(slice.max_index(model_decode((^Model)(ud), id)))},
 		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {return model_prefill((^Model)(ud), toks, false)},
 		decode_logits  = proc(ud: rawptr, id: i32) -> []f32 {return model_decode((^Model)(ud), id)},
+		snap_save      = proc(ud: rawptr) -> bool {return model_snap_save((^Model)(ud))},
+		snap_restore   = proc(ud: rawptr) -> bool {return model_snap_restore((^Model)(ud))},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

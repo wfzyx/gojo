@@ -176,6 +176,8 @@ GenModel :: struct {
 	// host scratch buffers for CPU-offloaded dense layers & MoE experts
 	hx, hxn, hq, hk, hv, hagate, hbcx, hmid, hop, hfg, hfu, hfh, hrouter, heout: []f32,
 	weights, acts, kvbuf, params, io: Buffer,
+	snap:         SnapBuf, // serve prefix checkpoint (generic_snap.odin)
+	snap_eng:     int,     // engram seq_toks length at the checkpoint
 	w_bda:        u64,
 	act:          GenAct,
 	p_mv, p_ops, p_attn: Pipeline,
@@ -806,6 +808,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 
 generic_reset :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_reset(m); return}
+	snap_invalidate(&m.snap)
 	engram_reset(&m.engram)
 	m.pos = 0
 	hkv_reset(m)
@@ -1461,6 +1464,7 @@ generic_save_state :: proc(m: ^GenModel, restore: bool) {
 
 generic_destroy :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_destroy(m); return}
+	snap_destroy(m.ctx, &m.snap)
 	generic_batch_destroy(m)
 	hkv_destroy(m)
 	engram_destroy(&m.engram)
@@ -1571,6 +1575,16 @@ cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args, mm: ServeMM = {}) {
 		},
 		mm = mm,
 		n_embd = int(m.n_embd),
+	}
+	// Prefix-cache hooks: pure-attention models rewind (rewind itself refuses ring-wrapped / unsupported states at runtime),
+	// short-conv hybrids checkpoint right after prompt prefill.
+	if generic_snap_supported(&m) {
+		if generic_is_recurrent(&m) {
+			be.snap_save = proc(ud: rawptr) -> bool {return generic_snap_save((^GenModel)(ud))}
+			be.snap_restore = proc(ud: rawptr) -> bool {return generic_snap_restore((^GenModel)(ud))}
+		} else {
+			be.rewind = proc(ud: rawptr, new_pos: int) -> bool {return generic_rewind((^GenModel)(ud), new_pos)}
+		}
 	}
 	if m.hkv == nil { // snapshots / shared-prefix batching need the full per-position KV
 		be.kv_save = generic_kv_save

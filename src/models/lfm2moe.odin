@@ -127,6 +127,7 @@ MoeModel :: struct {
 	rope_base:    f32,
 	n_ctx:        u32,
 	weights, acts, kvbuf, params, io: core.Buffer,
+	snap: core.SnapBuf, // serve prefix checkpoint: short-conv state of every conv layer
 	act:          M2Act,
 	sh:           M2Shaders,
 	// expert tiers
@@ -599,6 +600,7 @@ moe_load :: proc(m: ^MoeModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache
 }
 
 moe_destroy :: proc(m: ^MoeModel) {
+	core.snap_destroy(m.ctx, &m.snap)
 	moe_cpu_stop()
 	for &ch in m.w_chunks do core.buffer_destroy(m.ctx, &ch)
 	delete(m.w_chunks)
@@ -1035,6 +1037,21 @@ moe_reset :: proc(m: ^MoeModel) {
 	core.cmd_end(cb)
 	core.submit_wait(m.ctx, cb)
 	m.pos = 0
+	core.snap_invalidate(&m.snap)
+}
+
+// Serve prefix checkpoint: attention KV is flat per absolute position (cap = n_ctx), so only the conv state is copied.
+moe_snap_save :: proc(m: ^MoeModel) -> bool {
+	if len(m.snap.regions) == 0 {
+		for L in m.layers do if !L.is_attn do core.snap_add_acts(&m.snap, L.state_off, M2_EMBD * 2)
+	}
+	return core.snap_save_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf, m.pos)
+}
+
+moe_snap_restore :: proc(m: ^MoeModel) -> bool {
+	pos, ok := core.snap_restore_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf)
+	if ok do m.pos = pos
+	return ok
 }
 
 // Decode one token; logits land in m.io (host).
@@ -1769,6 +1786,8 @@ cmd_moe_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		decode   = proc(ud: rawptr, id: i32) -> i32 {return i32(slice.max_index(moe_decode((^MoeModel)(ud), id)))},
 		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {return moe_prefill((^MoeModel)(ud), toks, false)},
 		decode_logits  = proc(ud: rawptr, id: i32) -> []f32 {return moe_decode((^MoeModel)(ud), id)},
+		snap_save      = proc(ud: rawptr) -> bool {return moe_snap_save((^MoeModel)(ud))},
+		snap_restore   = proc(ud: rawptr) -> bool {return moe_snap_restore((^MoeModel)(ud))},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

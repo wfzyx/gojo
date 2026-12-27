@@ -132,6 +132,8 @@ Inkling2Model :: struct {
 	engram:              core.EngramSidecar,
 
 	weights, acts, kvbuf, params, io: core.Buffer,
+	snap:     core.SnapBuf, // serve prefix checkpoint: conv state + SWA rings
+	snap_eng: int,          // engram seq_toks length at the checkpoint
 	w_chunks:            [dynamic]core.Buffer,
 	act:                 InkAct,
 	p_ops, p_attn, p_moe, p_moe_pf, p_q8mv: core.Pipeline,
@@ -524,6 +526,7 @@ inkling2_load :: proc(ctx: ^core.VkCtx, path: string, n_ctx_req: int = 0, ubatch
 inkling2_destroy :: proc(m: ^Inkling2Model) {
 	ctx := m.ctx
 	vk.DeviceWaitIdle(ctx.device)
+	core.snap_destroy(ctx, &m.snap)
 	core.engram_destroy(&m.engram)
 	core.buffer_destroy(ctx, &m.weights)
 	core.buffer_destroy(ctx, &m.acts)
@@ -538,7 +541,32 @@ inkling2_destroy :: proc(m: ^Inkling2Model) {
 	core.gguf_close(&m.gguf)
 }
 
+// Serve prefix checkpoint: the rolling conv state and the SWA rings (kv_cap == n_swa, no slack) change under later tokens;
+// global-attention KV is flat per position and the engram history is a prefix, so both are truncated, not copied.
+inkling2_snap_save :: proc(m: ^Inkling2Model) -> bool {
+	if len(m.snap.regions) == 0 {
+		core.snap_add_acts(&m.snap, m.act.conv_base, m.act.conv_total)
+		kv_dim := u64(m.n_kv) * u64(m.hd)
+		for s in m.slots {
+			if !s.is_swa do continue
+			core.snap_add_kv_f16(&m.snap, u64(s.k_off), u64(s.kv_cap) * kv_dim)
+			core.snap_add_kv_f16(&m.snap, u64(s.v_off), u64(s.kv_cap) * kv_dim)
+		}
+	}
+	m.snap_eng = len(m.engram.seq_toks)
+	return core.snap_save_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf, m.pos)
+}
+
+inkling2_snap_restore :: proc(m: ^Inkling2Model) -> bool {
+	pos, ok := core.snap_restore_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf)
+	if !ok do return false
+	m.pos = pos
+	if m.engram.enabled && len(m.engram.seq_toks) >= m.snap_eng do resize(&m.engram.seq_toks, m.snap_eng)
+	return true
+}
+
 inkling2_reset :: proc(m: ^Inkling2Model) {
+	core.snap_invalidate(&m.snap)
 	core.engram_reset(&m.engram)
 	m.pos = 0
 	core.cmd_begin(m.ctx, m.work_cb, true)
@@ -1273,6 +1301,8 @@ cmd_inkling2_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		decode   = proc(ud: rawptr, tok: i32) -> i32 {return inkling2_decode((^Inkling2Model)(ud), tok)},
 		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {return inkling2_prefill_logits((^Inkling2Model)(ud), toks)},
 		decode_logits  = proc(ud: rawptr, tok: i32) -> []f32 {return inkling2_decode_logits((^Inkling2Model)(ud), tok)},
+		snap_save      = proc(ud: rawptr) -> bool {return inkling2_snap_save((^Inkling2Model)(ud))},
+		snap_restore   = proc(ud: rawptr) -> bool {return inkling2_snap_restore((^Inkling2Model)(ud))},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(m.n_ctx), a.alias)
 }

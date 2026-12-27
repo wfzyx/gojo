@@ -66,6 +66,12 @@ ServeBackend :: struct {
 	batch_prefill_prefix: proc(ud: rawptr, prefix: []i32) -> bool,
 	batch_step:           proc(ud: rawptr, agent_toks: []i32, out_logits: []f32) -> bool,
 	batch_reset:          proc(ud: rawptr),
+	// Optional prefix-cache hooks. Pure-attention backends: rewind truncates the KV position to new_pos (0 <= new_pos <= pos).
+	// Recurrent/hybrid backends: snap_save stores the state right after prompt prefill (before any generated token);
+	// snap_restore reloads exactly that state (position included). Both return false when unsupported at runtime.
+	rewind:       proc(ud: rawptr, new_pos: int) -> bool,
+	snap_save:    proc(ud: rawptr) -> bool,
+	snap_restore: proc(ud: rawptr) -> bool,
 }
 
 // Per-request multimodal collector: content_text() replaces each media part by a sentinel and records the encoded item.
@@ -88,6 +94,17 @@ mm_req: ^MM_Req // set only during handle_chat (server is single-threaded)
 
 @(private = "file")
 prefix_cache: [dynamic]i32 // exact tokens currently loaded in the single slot's KV/GDN state (heap-allocated)
+
+@(private = "file")
+snap_prefix: [dynamic]i32 // prompt tokens held by the backend's snap_save checkpoint (cleared on every reset)
+
+// Reset the backend and drop every cached-token record (prefix_cache and the snap_prefix checkpoint).
+@(private = "file")
+backend_reset :: proc(be: ServeBackend) {
+	be.reset(be.userdata)
+	clear(&prefix_cache)
+	clear(&snap_prefix)
+}
 
 @(private = "file")
 MM_SENT_OPEN :: "\x01MM"
@@ -1829,14 +1846,37 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 		return sample_token(lg, &sampler, p)
 	}
 	disk_hit := 0
-	if len(spans) == 0 && len(prefix_cache) > 0 && len(prompt_ids) > len(prefix_cache) && slice.equal(prompt_ids[:len(prefix_cache)], prefix_cache[:]) {
-		cache_hit = len(prefix_cache)
+	hit_kind := 0 // 1 = full prefix_cache, 2 = LCP rewind, 3 = snapshot restore
+	if len(spans) == 0 {
+		if len(prefix_cache) > 0 && len(prompt_ids) > len(prefix_cache) && slice.equal(prompt_ids[:len(prefix_cache)], prefix_cache[:]) {
+			cache_hit = len(prefix_cache)
+			hit_kind = 1
+		} else if be.rewind != nil && len(prefix_cache) > 0 {
+			lcp := 0
+			for lcp < len(prompt_ids) && lcp < len(prefix_cache) && prompt_ids[lcp] == prefix_cache[lcp] do lcp += 1
+			lcp = min(lcp, len(prompt_ids) - 1) // prefill at least one token to get logits
+			if lcp > 0 && be.rewind(be.userdata, lcp) {
+				resize(&prefix_cache, lcp)
+				clear(&snap_prefix) // rewound state no longer matches any checkpoint
+				cache_hit = lcp
+				hit_kind = 2
+			}
+		} else if be.snap_restore != nil && len(snap_prefix) > 0 && len(prompt_ids) > len(snap_prefix) &&
+		          slice.equal(prompt_ids[:len(snap_prefix)], snap_prefix[:]) {
+			if be.snap_restore(be.userdata) {
+				cache_hit = len(snap_prefix)
+				clear(&prefix_cache)
+				append(&prefix_cache, ..snap_prefix[:])
+				hit_kind = 3
+			}
+		}
+	}
+	if hit_kind != 0 {
 		suffix := prompt_ids[cache_hit:]
 		ok: bool
 		if next_id, ok = prefill_chunked(client, tok, be, rq, suffix, use_logits, &last_write, pick); !ok do return
 	} else {
-		be.reset(be.userdata)
-		clear(&prefix_cache)
+		backend_reset(be)
 		// Disk-backed prompt KV cache: reload the longest saved prefix of this prompt, then prefill only the suffix.
 		if serve_kv_cache_dir != "" && be.kv_load != nil && len(spans) == 0 && len(prompt_ids) > KV_MIN_TOKS {
 			for c in kv_find_candidates(serve_kv_cache_dir, prompt_ids) {
@@ -1864,6 +1904,13 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 		}
 	}
 	t_pf := time.tick_since(t0)
+	// Checkpoint the state right after prefill (before any generated/[THINK] token) for hybrid/recurrent backends.
+	if be.snap_save != nil && len(spans) == 0 {
+		if be.snap_save(be.userdata) {
+			clear(&snap_prefix)
+			append(&snap_prefix, ..prompt_ids)
+		} else do clear(&snap_prefix)
+	}
 	// Save a snapshot of this prompt (state now holds exactly prompt_ids) when >= KV_MIN_TOKS tokens were newly prefilled.
 	if serve_kv_cache_dir != "" && be.kv_save != nil && len(spans) == 0 && len(prompt_ids) - cache_hit >= KV_MIN_TOKS {
 		path := kv_cache_path(serve_kv_cache_dir, be.kv_fp, prompt_ids)
@@ -2297,7 +2344,7 @@ handle_nll :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, re
 		http_send(client, "200 OK", "application/json", `{"n_tokens":0,"mean_nll":0,"ppl":1}`)
 		return
 	}
-	be.reset(be.userdata)
+	backend_reset(be)
 	sum_nll: f64 = 0
 	n_eval := len(toks) - 1
 	for i in 0 ..< n_eval {

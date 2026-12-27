@@ -208,6 +208,8 @@ HyModel :: struct {
 	rope_off:                                 [2]u32, // [0] sliding-window layers, [1] full layers
 	fw:                                       core.FreeWeights,
 	weights, acts, kvbuf, params, io:         core.Buffer,
+	snap:                                     core.SnapBuf, // serve prefix checkpoint: SWA latent-KV rings
+	snap_hist:                                int,          // len(m.hist) at the checkpoint
 	w_chunks:                                 [dynamic]core.Buffer,
 	act:                                      Hy_Act,
 	iof:                                      Hy_Io,
@@ -882,6 +884,7 @@ hy_n_swa_layers :: proc(m: ^HyModel) -> int {
 hy_destroy :: proc(m: ^HyModel) {
 	ctx := m.ctx
 	vk.DeviceWaitIdle(ctx.device)
+	core.snap_destroy(ctx, &m.snap)
 	hy_cpu_stop()
 	if m.gpu_moe do hy_moe_destroy(m)
 	core.buffer_destroy(ctx, &m.weights)
@@ -904,7 +907,30 @@ hy_destroy :: proc(m: ^HyModel) {
 	core.gguf_close(&m.g)
 }
 
+// Serve prefix checkpoint. Full-context latent KV and the indexer rows (ivg) are flat per absolute position and every pooled
+// key is rebuilt from them when its group completes, so only the SWA rings (slot = pos % ring, overwritten by later tokens)
+// need a copy; m.hist is append-only and is truncated on restore.
+hy_snap_save :: proc(m: ^HyModel) -> bool {
+	if len(m.snap.regions) == 0 {
+		for i in 0 ..< int(m.n_layer) {
+			L := &m.layers[i]
+			if L.is_swa do core.snap_add_kv_f16(&m.snap, u64(L.kv_base), u64(L.ring) * u64(m.kstride))
+		}
+	}
+	m.snap_hist = len(m.hist)
+	return core.snap_save_regions(m.ctx, m.cb, &m.snap, &m.acts, &m.kvbuf, m.pos)
+}
+
+hy_snap_restore :: proc(m: ^HyModel) -> bool {
+	pos, ok := core.snap_restore_regions(m.ctx, m.cb, &m.snap, &m.acts, &m.kvbuf)
+	if !ok do return false
+	m.pos = pos
+	if len(m.hist) >= m.snap_hist do resize(&m.hist, m.snap_hist)
+	return true
+}
+
 hy_reset :: proc(m: ^HyModel) {
+	core.snap_invalidate(&m.snap)
 	m.pos = 0
 	clear(&m.hist)
 }
@@ -2314,6 +2340,8 @@ cmd_hy_v4_flash_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		// host logits: the serve loop samples stochastically (temperature / top-p / top-k / min-p / penalties / seed)
 		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {return hy_prefill_logits((^HyModel)(ud), toks)},
 		decode_logits  = proc(ud: rawptr, id: i32) -> []f32 {return hy_decode_logits((^HyModel)(ud), id)},
+		snap_save      = proc(ud: rawptr) -> bool {return hy_snap_save((^HyModel)(ud))},
+		snap_restore   = proc(ud: rawptr) -> bool {return hy_snap_restore((^HyModel)(ud))},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(m.n_ctx), a.alias)
 }

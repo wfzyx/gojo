@@ -229,6 +229,8 @@ QxModel :: struct {
 	ple_eos:      i32,
 	hist:         [dynamic]i32,
 	weights, acts, kvbuf, params, io: core.Buffer,
+	snap:      core.SnapBuf, // serve prefix checkpoint: committed conv / GDN / PLE-history state
+	snap_hist: [dynamic]i32, // m.hist at the checkpoint (feeds the PLE n-gram hash)
 	act:          QxAct,
 	pipes:        map[u64]core.Pipeline,
 	sh:           struct {hc_pre, hc_mix, hc_post, embed, gdn_conv, gdn, attn, attn_comb, router, moe_comb, ple, mtp_in, rht: core.Pipeline, hc_di, hc_up_mix: [QX_TMAX + 1]core.Pipeline},
@@ -1060,6 +1062,8 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 }
 
 qx_destroy :: proc(m: ^QxModel) {
+	core.snap_destroy(m.ctx, &m.snap)
+	delete(m.snap_hist)
 	qx_cpu_stop()
 }
 
@@ -1844,6 +1848,37 @@ qx_reset :: proc(m: ^QxModel) {
 	m.pos = 0
 	m.pend = 0
 	clear(&m.hist)
+	core.snap_invalidate(&m.snap)
+}
+
+// Serve prefix checkpoint: flush the pending recurrent commit (pend = 0), then copy the committed conv / GDN / PLE-history
+// regions of every layer and remember pos + hist. KV is flat per absolute position (no ring), so it is not copied.
+qx_snap_save :: proc(m: ^QxModel) -> bool {
+	qx_flush(m)
+	if len(m.snap.regions) == 0 {
+		gdn_ch := u32(2 * QX_NK * 128 + QX_NV * 128)
+		for L in m.layers {
+			if !L.is_attn {
+				core.snap_add_acts(&m.snap, L.conv_state, gdn_ch * 3)
+				core.snap_add_acts(&m.snap, L.gdn_state, u32(QX_NV) * 128 * 128)
+			}
+			if L.is_ple do core.snap_add_acts(&m.snap, L.ple_hist, u32(QX_HC * QX_E) * 9)
+		}
+	}
+	if !core.snap_save_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf, m.pos) do return false
+	clear(&m.snap_hist)
+	append(&m.snap_hist, ..m.hist[:])
+	return true
+}
+
+qx_snap_restore :: proc(m: ^QxModel) -> bool {
+	pos, ok := core.snap_restore_regions(m.ctx, m.work_cb, &m.snap, &m.acts, &m.kvbuf)
+	if !ok do return false
+	m.pos = pos
+	m.pend = 0
+	clear(&m.hist)
+	append(&m.hist, ..m.snap_hist[:])
+	return true
 }
 
 // Host-side token inputs: the embedding row and the 16 PLE n-gram rows (hash over the token and its 2 predecessors).
@@ -3225,6 +3260,8 @@ cmd_qx_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		decode   = proc(ud: rawptr, id: i32) -> i32 {return i32(slice.max_index(qx_decode((^QxModel)(ud), id)))},
 		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {return qx_prefill((^QxModel)(ud), toks, false)},
 		decode_logits  = proc(ud: rawptr, id: i32) -> []f32 {return qx_decode((^QxModel)(ud), id)},
+		snap_save      = proc(ud: rawptr) -> bool {return qx_snap_save((^QxModel)(ud))},
+		snap_restore   = proc(ud: rawptr) -> bool {return qx_snap_restore((^QxModel)(ud))},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }
