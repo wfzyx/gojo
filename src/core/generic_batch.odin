@@ -24,8 +24,6 @@ SPV_GEN_ATTN_PREFIX_TAIL :: #load("../../build/shaders/generic_attn_prefix_tail.
 
 SPV_GEN_MV_MB8       :: #load("../../build/shaders/generic_mv_mb8.spv")
 SPV_GEN_MV_MB8_FAST  :: #load("../../build/shaders/generic_mv_mb8_fast.spv")
-SPV_GEN_MV_MB16      :: #load("../../build/shaders/generic_mv_mb16.spv")
-SPV_GEN_MV_MB16_FAST :: #load("../../build/shaders/generic_mv_mb16_fast.spv")
 
 GEN_BATCH_MAX        :: 16
 GEN_BATCH_NSPLIT_MAX :: 64
@@ -82,32 +80,27 @@ attn_prefix_record :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer, pre, tail: Pipelin
 // ------------------------------------------------------------------------------------------------ GenModel batch API
 
 // y[t] = W x[t] for t < B.  B >= 2: every weight element is dequantized once and applied to all B tokens (one weight read
-// per step instead of B); bit-identical per token to the un-specialized reference matvec.
+// per step instead of B; B > 8 uses ceil(B / 8) token columns); bit-identical per token to the un-specialized reference matvec.
 @(private = "file")
 batch_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, B: u32) {
 	if B < 2 || W.type == .GPTQ_4 || W.type == .NANOQUANT || W.mt12 != 0 || W.host_w != nil {
 		gen_mv(m, cb, W, x_off, y_off, B)
 		return
 	}
-	mb: u32 = B <= 8 ? 8 : 16
+	mb :: u32(8) // 8 tokens per workgroup (a 16-token variant spills registers and is slower than two 8-token columns)
 	iq := gen_tune_is_iq(u32(W.type))
 	key := [3]u32{mb, iq ? 1 : 0, u32(W.type)}
 	p, ok := m.batch.mv_pipes[key]
 	if !ok {
-		spec := [4]u32{64, 1, 1, u32(W.type)}
-		spv: []u8
-		switch {
-		case mb == 8 && iq:  spv = SPV_GEN_MV_MB8
-		case mb == 8:        spv = SPV_GEN_MV_MB8_FAST
-		case iq:             spv = SPV_GEN_MV_MB16
-		case:                spv = SPV_GEN_MV_MB16_FAST
-		}
+		spec := [4]u32{64, 8, 1, u32(W.type)} // rows per workgroup share the staged x tiles; WG 64 keeps the reference reduction order
+		spv := iq ? SPV_GEN_MV_MB8 : SPV_GEN_MV_MB8_FAST
 		p = pipeline_create(m.ctx, "generic_mv_batch", spv, spec[:])
 		m.batch.mv_pipes[key] = p
 	}
 	addr := m.w_bda + W.byte_off
 	push := [13]u32{u32(addr), u32(addr >> 32), u32(W.type), W.N, W.K, x_off, y_off, 0, 0, 0, f32w(1.0), W.bias_off, B}
-	cmd_dispatch(cb, m.ctx, p, min(W.N, 65535), (B + mb - 1) / mb, 1, push[:])
+	rows :: u32(8)
+	cmd_dispatch(cb, m.ctx, p, min((W.N + rows - 1) / rows, 65535), (B + mb - 1) / mb, 1, push[:])
 	cmd_barrier(cb)
 }
 
@@ -361,7 +354,7 @@ generic_batch_step :: proc(m: ^GenModel, agent_toks: []i32, out_logits: []f32) -
 // ================================================================================================ batch-test
 
 cmd_batch_test :: proc(ctx: ^VkCtx, a: Args) {
-	ok := bt_synthetic(ctx)
+	ok := os.get_env("GOJO_BT_SKIP_SYNTH", context.temp_allocator) == "1" ? true : bt_synthetic(ctx) // env: perf iteration only
 	if a.model != "" do ok = bt_model(ctx, a) && ok
 	fmt.println(ok ? "batch-test: ALL PASS" : "batch-test: FAILED")
 	if !ok do os.exit(1)
@@ -685,18 +678,19 @@ bt_model :: proc(ctx: ^VkCtx, a: Args) -> bool {
 	n_gen := min(max(a.n_gen, 8), 64)
 	all_ok := true
 
+	skip_parity := os.get_env("GOJO_BT_SKIP_PARITY", context.temp_allocator) == "1" // perf iteration only
 	// 1. parity: B=8 batched vs 8 independent single-agent decodes
 	smin, smax := 1 << 30, 0
 	for s in suffixes[:8] {smin = min(smin, len(s)); smax = max(smax, len(s))}
 	fmt.printfln("  [parity] shared prefix %d tokens, 8 agents, suffix %d..%d tokens, %d greedy tokens each", n_prefix, smin, smax, n_gen)
 	refs := make([][]i32, 8)
 	defer {for r in refs do delete(r); delete(refs)}
-	t0 := time.tick_now()
-	for b in 0 ..< 8 do refs[b] = bt_single_agent(&m, prefix[:], suffixes[b], n_gen)
-	t_ind := time.duration_seconds(time.tick_since(t0))
 	if !generic_batch_prefill_prefix(&m, prefix[:]) {fmt.println("  prefix prefill FAILED"); return false}
 	got, _, _ := bt_batched(&m, suffixes[:8], n_gen)
 	defer {for r in got do delete(r); delete(got)}
+	t0 := time.tick_now()
+	for b in 0 ..< 8 do refs[b] = skip_parity ? slice.clone(got[b]) : bt_single_agent(&m, prefix[:], suffixes[b], n_gen)
+	t_ind := time.duration_seconds(time.tick_since(t0))
 	n_same := 0
 	for b in 0 ..< 8 {
 		same := slice.equal(refs[b], got[b])

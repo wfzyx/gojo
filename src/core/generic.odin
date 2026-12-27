@@ -89,6 +89,8 @@ GenLayer :: struct {
 	q_norm, k_norm: u32,    // 0xFFFFFFFF if none
 	k_off, v_off:   u32,    // f16 offsets in kvbuf
 	kv_cap:         u32,
+	hkv_on:         bool, // HorizonKV layer: kv_cap = budget slots (horizon_kv.odin)
+	hkv_idx:        int,
 	// shortconv
 	in_proj:        GenMat,
 	out_proj:       GenMat,
@@ -194,6 +196,8 @@ GenModel :: struct {
 	mat_hook_data: rawptr,
 	acts_bda:      bool, // create `acts` with a device address (needed by mat_hook)
 	xq, xd, xs:   u32, // Q8_1 activation scratch (f32 units in acts) for the Q4_K int8 kernels
+	hkv_cfg:      HkvCfg,
+	hkv:          ^HkvState, // non-nil: opt-in HorizonKV tiered KV cache (horizon_kv.odin)
 	batch:        ^GenBatch, // shared-prefix multi-agent state (generic_batch.odin); nil until generic_batch_init
 	dory:         ^Dory2, // non-nil: arch dory2 CPU path (generic_dory2.odin); all GPU members above stay unused
 }
@@ -693,10 +697,19 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 		f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
 
 	// KV cache (f16): GPU layers in kvbuf, CPU layers in host RAM
+	hkv_ok := false
+	if hkv_req.enabled {
+		m.hkv_cfg = hkv_make_cfg(hkv_req.budget, hkv_req.refresh, hkv_req.dir)
+		hkv_ok = hkv_eligible(m, n_ctx)
+	}
 	kvo: u32 = 0
 	for &L in m.layers {
 		if L.is_attn {
 			L.kv_cap = (L.is_swa && m.swa_window > 0) ? min(m.swa_window + m.ubatch, n_ctx) : n_ctx
+			if hkv_ok && L.on_gpu && !(L.is_swa && m.swa_window > 0) {
+				L.hkv_on = true
+				L.kv_cap = u32(m.hkv_cfg.budget)
+			}
 			if L.on_gpu {
 				L.k_off = kvo; kvo += L.kv_cap * m.n_kv * m.hd
 				L.v_off = kvo; kvo += L.kv_cap * m.n_kv * m.hd
@@ -784,6 +797,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	freeweights_pipeline(&m.fw, ctx)
 	engram_maybe_init(&m.engram, ctx, path, m.n_embd, ubatch)
 	m.work_cb = cmd_alloc(ctx)
+	if hkv_ok do hkv_init(m)
 	generic_reset(m)
 	return true
 }
@@ -792,6 +806,7 @@ generic_reset :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_reset(m); return}
 	engram_reset(&m.engram)
 	m.pos = 0
+	hkv_reset(m)
 	cb := m.work_cb
 	cmd_begin(m.ctx, cb, true)
 	vk.CmdFillBuffer(cb, m.acts.buf, 0, vk.DeviceSize(m.acts.size), 0)
@@ -1145,6 +1160,10 @@ gen_cpu_layer :: proc(m: ^GenModel, il: int, M: int) {
 // precomputed continuous embeddings (multimodal); `tok_base` is the prompt index of toks[0].
 generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM_Embed_Span = nil, tok_base: int = 0) -> []f32 {
 	if m.dory != nil do return dory2_forward(m, toks, all_logits)
+	if m.hkv != nil && !m.hkv.in_chunk {
+		if len(spans) > 0 do fmt.eprintln("hkv: multimodal embedding spans are not supported with --horizon-kv; ignoring them")
+		return hkv_forward(m, toks, all_logits)
+	}
 	M := u32(len(toks))
 	assert(M >= 1 && M <= m.ubatch)
 	pw := ([^]u32)(m.params.mapped)
@@ -1154,6 +1173,7 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 	pw[3] = 0
 	pt := ([^]i32)(&pw[4])
 	for tok, i in toks do pt[i] = tok
+	if m.hkv != nil do hkv_write_slots(m, pt, int(M))
 
 	c := m.ctx
 	a := &m.act
@@ -1238,11 +1258,14 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 			cmd_dispatch(cb, c, m.p_ops, m.n_kv, M, 1, pk[:])
 			cmd_barrier(cb)
 
-			pkv := [12]u32{5, a.k, a.v, L.k_off, L.v_off, 0xFFFFFFFF, m.n_kv * m.hd, 0, L.kv_cap, 0, 0, 0}
+			pkv := [12]u32{5, a.k, a.v, L.k_off, L.v_off, 0xFFFFFFFF, m.n_kv * m.hd, 0, L.kv_cap, L.hkv_on ? 1 : 0, 0, 0}
 			cmd_dispatch(cb, c, m.p_ops, (m.n_kv * m.hd + 255) / 256, M, 1, pkv[:])
 			cmd_barrier(cb)
 
 			head_gate := L.wgate.N == m.n_head
+			if L.hkv_on {
+				hkv_record_attn(m, cb, L, M, head_gate)
+			} else {
 			swa_arg := (L.is_swa ? m.swa_window : 0) | (m.quirks.is_bidirectional ? u32(0x80000000) : 0)
 			pa := [14]u32{
 				a.q, m.n_head * m.hd, L.k_off, L.v_off, a.mid,
@@ -1252,6 +1275,7 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 			}
 			cmd_dispatch(cb, c, m.p_attn, m.n_head, M, 1, pa[:])
 			cmd_barrier(cb)
+			}
 			if L.wgate.N == m.n_head * m.hd {
 				pg := [12]u32{7, a.mid, a.agate, a.mid, 0xFFFFFFFF, 0xFFFFFFFF, M * m.n_head * m.hd, 0, 0, 0, 0, 0}
 				cmd_dispatch(cb, c, m.p_ops, (M * m.n_head * m.hd + 255) / 256, 1, 1, pg[:])
@@ -1423,6 +1447,7 @@ generic_save_state :: proc(m: ^GenModel, restore: bool) {
 generic_destroy :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_destroy(m); return}
 	generic_batch_destroy(m)
+	hkv_destroy(m)
 	engram_destroy(&m.engram)
 	gen_tune_destroy(m)
 	gemm_mt12_destroy(&m.gemm.mt12)
@@ -1531,6 +1556,18 @@ cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args, mm: ServeMM = {}) {
 		mm = mm,
 		n_embd = int(m.n_embd),
 	}
+	if m.hkv == nil { // snapshots / shared-prefix batching need the full per-position KV
+		be.kv_save = generic_kv_save
+		be.kv_load = generic_kv_load
+		be.kv_fp = generic_kv_fingerprint(&m)
+	}
+	// --parallel N: shared-prefix multi-agent batch hooks (dense / ShortConv models fully on the GPU)
+	if serve_parallel > 1 && m.hkv == nil && generic_batch_init(&m, u32(serve_parallel), u32(min(int(n_ctx), 1024))) {
+		be.batch_max = serve_parallel
+		be.batch_prefill_prefix = proc(ud: rawptr, prefix: []i32) -> bool {return generic_batch_prefill_prefix((^GenModel)(ud), prefix)}
+		be.batch_step = proc(ud: rawptr, toks: []i32, out: []f32) -> bool {return generic_batch_step((^GenModel)(ud), toks, out)}
+		be.batch_reset = proc(ud: rawptr) {generic_batch_reset_tails((^GenModel)(ud))}
+	}
 	serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }
 
@@ -1559,7 +1596,7 @@ cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {
 	append(&gen_toks, tok)
 
 	n_draft_prop, n_draft_acc: int
-	max_draft := m.dory != nil ? 0 : min(a.draft, int(m.ubatch) - 1) // dory2: recurrent state has no rollback
+	max_draft := (m.dory != nil || m.hkv != nil) ? 0 : min(a.draft, int(m.ubatch) - 1) // dory2: recurrent state has no rollback
 	draft_buf := make([]i32, max(max_draft, 1))
 	verify_buf := make([]i32, max(max_draft + 1, 1))
 	defer {delete(draft_buf); delete(verify_buf)}

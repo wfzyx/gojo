@@ -44,8 +44,6 @@ compile_variant generic_mv_fast     shaders/generic_mv.comp  -DNO_IQ
 compile_variant generic_mv_ref_fast shaders/generic_mv.comp  -DFORCE_REF -DNO_IQ
 compile_variant generic_mv_mb8        shaders/generic_mv.comp  -DMB=8
 compile_variant generic_mv_mb8_fast   shaders/generic_mv.comp  -DMB=8  -DNO_IQ
-compile_variant generic_mv_mb16       shaders/generic_mv.comp  -DMB=16
-compile_variant generic_mv_mb16_fast  shaders/generic_mv.comp  -DMB=16 -DNO_IQ
 compile_variant generic_attn_prefix_tail shaders/generic_attn_prefix.comp -DPASS_TAIL
 compile_variant matvec_q4h      shaders/matvec_q4.comp    -DHALF
 

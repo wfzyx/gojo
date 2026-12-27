@@ -25,6 +25,7 @@ usage:
   gojo quant-test   (GPTQ INT4 + NanoQuant kernels: GPU vs CPU exactness and GB/s microbenchmarks)
   gojo tune-test    (Seismic-lite: generic_mv tuned-config parity + speedup benchmark; fills the per-GPU tune cache)
   gojo batch-test  [-m model.gguf]  (shared-prefix multi-agent attention parity + speedup; with -m: B=8 batched decode == 8 independent decodes, tok/s, --kv-cache-dir save/reload)
+  gojo hkv-test    [-m model.gguf] [--horizon-kv-dir DIR]  (HorizonKV: needle recall via DC-Box vs naive eviction at 16K/64K, constant-VRAM, RAM/NVMe cold roundtrip; with -m: real-model smoke)
   gojo pulsar-test  (Pulsar MT12 lossless audit + GPU mv/mm parity; set GOJO_PULSAR_MODEL / GOJO_PULSAR_MODEL_Q4_0 for real tensors)
 
 Architectures are auto-dispatched from GGUF general.architecture:
@@ -37,6 +38,12 @@ Options:
   --kv-cache-dir DIR   serve: disk-backed prompt KV cache (alias --slot-save-path): snapshots of prompts >= 64 tokens are saved
                        and the longest matching prefix is reloaded so only the suffix is prefilled (generic backend)
   --parallel N         serve: agent slots 1..16 for shared-prefix batched decode (default 1; alias -np)
+  --horizon-kv         OPT-IN (--generic): constant-VRAM tiered KV cache; GPU holds only --horizon-kv-budget tokens per full-attn layer,
+                       older B=16 blocks go to int8 cold storage and are recalled by DC-Box (UB + Midpoint) pruning.
+                       Approximate attention: default (off) stays exact full-KV
+  --horizon-kv-budget N  active GPU KV tokens per full-attn layer (default 1024 = 64 sink + 448 recalled + 512 recent)
+  --horizon-kv-refresh N decode steps between cold-block recall refreshes (default 16)
+  --horizon-kv-dir DIR   spill cold int8 blocks to DIR (page-aligned pread/pwrite + POSIX_FADV_DONTNEED); default Host RAM
   --tune / --no-tune / --tune-refresh  --generic matmul auto-tuner: benchmark + cache configs on load (or GOJO_TUNE=1);
                        a cached config set for this GPU is used automatically unless --no-tune
   --disable-freehands  disable orthogonal subspace projection on all backends
@@ -66,6 +73,8 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 	a.min_speedup = 1.0
 	a.port = 8080
 	a.parallel = 1
+	a.horizon_kv_budget = 1024
+	a.horizon_kv_refresh = 16
 	a.host = "127.0.0.1"
 	for i := start; i < len(args); i += 1 {
 		k := args[i]
@@ -82,6 +91,10 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 			i += 1
 		case "--kv-cache-dir", "--slot-save-path": a.kv_cache_dir = v; i += 1
 		case "--parallel", "-np": a.parallel = clamp(core.atoi(v), 1, 16); i += 1
+		case "--horizon-kv": a.horizon_kv = true
+		case "--horizon-kv-budget": a.horizon_kv_budget = core.atoi(v); i += 1
+		case "--horizon-kv-refresh": a.horizon_kv_refresh = core.atoi(v); i += 1
+		case "--horizon-kv-dir": a.horizon_kv_dir = v; i += 1
 		case "-f": a.file = v; i += 1
 		case "-p": a.n_prompt = core.atoi(v); i += 1
 		case "-n": a.n_gen = core.atoi(v); i += 1
@@ -125,7 +138,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "batch-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
+	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "batch-test" || a.cmd == "hkv-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
 	return
 }
 
@@ -248,6 +261,7 @@ main :: proc() {
 	core.pulsar_force_q4k = a.pulsar
 	core.serve_kv_cache_dir = a.kv_cache_dir
 	core.serve_parallel = a.parallel
+	core.hkv_req = {enabled = a.horizon_kv, budget = a.horizon_kv_budget, refresh = a.horizon_kv_refresh, dir = a.horizon_kv_dir}
 	core.gen_tune_req = {tune = a.tune, no_tune = a.no_tune, refresh = a.tune_refresh}
 	ctx: core.VkCtx
 	core.vk_init(&ctx, a.device)
@@ -323,6 +337,7 @@ main :: proc() {
 	case "quant-test":   core.cmd_quant_test(&ctx)
 	case "tune-test":    core.cmd_tune_test(&ctx)
 	case "batch-test":   core.cmd_batch_test(&ctx, a)
+	case "hkv-test":     core.cmd_hkv_test(&ctx, a)
 	case "pcieprobe":  core.cmd_pcieprobe(&ctx)
 	case "cmprobe":    models.cmd_cmprobe(&ctx)
 	case "mem":        models.cmd_mem(&ctx, a)

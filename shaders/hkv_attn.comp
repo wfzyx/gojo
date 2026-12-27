@@ -1,0 +1,99 @@
+#version 460
+// HorizonKV active-set attention (FP32 online softmax): attends the bounded GPU KV layout
+//   [0, n_sink)                      pinned StreamingLLM sinks
+//   [n_sink, n_sink + recall_v)      cold blocks recalled by DC-Box pruning (per-kv-head content, RoPE already applied)
+//   [rbase, rbase + ring_v)          recent ring (block-granular)
+// K is cached post-RoPE, so slot order is irrelevant. Slots [cs + t + 1, cs + M) hold later tokens of the same chunk and are
+// masked for chunk token t (causal inside the chunk). The reduction order matches generic_attn.comp, so with an empty
+// recall region and an unwrapped ring the result is bit-identical to full-KV attention.
+// Dispatch: (n_head, M, 1), local_size_x = 64.
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint  q_off;
+    uint  q_stride;
+    uint  k_off;
+    uint  v_off;
+    uint  out_off;
+    uint  gate_off;   // 0xFFFFFFFF = none
+    uint  gate_stride;
+    uint  n_head;
+    uint  n_kv;
+    uint  hd;
+    uint  n_sink;
+    uint  sink_v;
+    uint  recall_v;
+    uint  rbase;
+    uint  ring_v;
+    uint  cs;         // first slot of this chunk (chunk slots are contiguous)
+    float scale;
+    float softcap;
+};
+
+shared float s_red[4];
+shared float s_q[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint M = gl_NumWorkGroups.y;
+    uint kvh = h * n_kv / n_head;
+    uint n_sg = 64u / gl_SubgroupSize;
+
+    uint qbase = q_off + t * q_stride + h * hd;
+    for (uint i = tid; i < hd; i += 64u) s_q[i] = act[qbase + i];
+    barrier();
+
+    uint kv_row_stride = n_kv * hd;
+    uint total = sink_v + recall_v + ring_v;
+    float m = -1e30;
+    float l = 0.0;
+    float acc[8];
+    for (uint r = 0u; r < 8u; r++) acc[r] = 0.0;
+
+    for (uint i = 0u; i < total; i++) {
+        uint slot = (i < sink_v) ? i : ((i < sink_v + recall_v) ? (n_sink + i - sink_v) : (rbase + i - sink_v - recall_v));
+        if (slot > cs + t && slot < cs + M) continue;
+        uint kbase = k_off + slot * kv_row_stride + kvh * hd;
+        float dot = 0.0;
+        for (uint j = tid; j < hd; j += 64u) {
+            dot += s_q[j] * float(kv[kbase + j]);
+        }
+        dot = subgroupAdd(dot);
+        if (n_sg > 1u) {
+            if (subgroupElect()) s_red[gl_SubgroupID] = dot;
+            barrier();
+            dot = 0.0;
+            for (uint g = 0u; g < n_sg; g++) dot += s_red[g];
+            barrier();
+        }
+        float score = dot * scale;
+        if (softcap > 0.0) score = softcap * tanh(score / softcap);
+
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+
+        uint vbase = v_off + slot * kv_row_stride + kvh * hd;
+        for (uint r = 0u; r < 8u; r++) {
+            uint j = tid + r * 64u;
+            if (j < hd) acc[r] = acc[r] * alpha + p * float(kv[vbase + j]);
+        }
+    }
+
+    float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+    float gate = 1.0;
+    if (gate_off != 0xFFFFFFFFu) {
+        gate = sigmoid_f(act[gate_off + t * gate_stride + h]);
+    }
+    uint obase = out_off + t * (n_head * hd) + h * hd;
+    for (uint r = 0u; r < 8u; r++) {
+        uint j = tid + r * 64u;
+        if (j < hd) act[obase + j] = acc[r] * inv_l * gate;
+    }
+}

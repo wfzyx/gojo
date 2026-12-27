@@ -47,6 +47,10 @@ Args :: struct {
 	tune_refresh:   bool,   // --tune-refresh: discard the cache for this GPU and re-tune
 	gemm:           string, // GEMM backend override: auto (default), portable, or explicit kernel name
 	kv_cache_dir:   string, // serve: directory of disk-backed prompt-KV snapshots (--kv-cache-dir / --slot-save-path)
+	horizon_kv:     bool,   // --horizon-kv: opt-in constant-VRAM tiered KV cache (--generic only; approximate attention)
+	horizon_kv_budget:  int, // --horizon-kv-budget: active GPU KV tokens per full-attention layer (default 1024)
+	horizon_kv_refresh: int, // --horizon-kv-refresh: decode steps between cold DC-Box refreshes (default 16)
+	horizon_kv_dir: string, // --horizon-kv-dir: NVMe spill directory for cold int8 blocks (empty = Host RAM)
 	parallel:       int,    // serve: concurrent agent slots 1..16 (--parallel / -np), default 1
 }
 

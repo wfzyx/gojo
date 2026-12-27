@@ -19,8 +19,8 @@
 #include "common.glsl"
 #extension GL_EXT_buffer_reference : require
 
-// -DMB=8 / -DMB=16 (generic_mv_mb8 / generic_mv_mb16): token-batched matvec for shared-prefix multi-agent decode.  Each workgroup walks
-// its weight rows ONCE and dequantizes every weight element once for MB tokens (dispatch (ceil(N / ROWS_PER_WG), ceil(M / MB), 1), the
+// -DMB=8 (generic_mv_mb8): token-batched matvec for shared-prefix multi-agent decode.  Each workgroup walks
+// its weight rows ONCE and dequantizes every weight element once for MB tokens (dispatch (ceil(N / ROWS_PER_WG), ceil(M / MB), 1; MB=8 with ROWS_PER_WG=8), the
 // real token count M is passed in `split_off`, SPLIT_K must be 1, mode 0 / 2 only).  Per token the arithmetic (dequant_elem * x, 4-element
 // tile partial, tile accumulation, subgroup + cross-subgroup reduction) is the same sequence as the FORCE_REF / un-specialized kernel, so the
 // result is bit-identical to running the reference matvec once per token.

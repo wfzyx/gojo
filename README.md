@@ -30,11 +30,19 @@ Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no 
 
 ## Why `gojo`?
 
-- **Beats Strata (+51–60%), Magnitude (+36% on its own EQ3 format), & Avalon (+11–16%) — Losslessly:** Every model runs stock GGUFs (including GSQ-RCO & Magnitude `EQ1–EQ8` + `RHT256`) with verified `llama.cpp` KLD parity. Fast without making your model dumber.
-- **Built-In Opt-Out Abliteration (`freeweights`):** Drop a compatible `.gguf` direction map next to your model (or in `~/.cache/llama-decensor/`) and `gojo` applies runtime orthogonal projection automatically — zero weight edits, zero overhead when absent, and instant opt-out with `GOJO_FW_SCALE=0`.
-- **Works on AMD & NVIDIA via Vulkan 1.3:** One codebase, one binary, both vendors. Includes fast specialized kernels for `qwen4exp`, `nemochonk`, `hy_v4_flash`, `inkling2`, `lfm2moe`, `lfm3`, `muse-glimmer`, and `dory2`, plus an automatic `--generic` fallback for other GGUFs.
+- **Beats Strata (+51–60%), Magnitude (+36% on its own EQ3 format), & Avalon (+11–16%) — Losslessly:** Every model runs stock GGUFs with verified `llama.cpp` KLD parity and vendor-recommended sampling defaults. Fast without making your model dumber.
+- **Broadest Exotic & Standard Quant Support in Vulkan:**
+  - Standard & I-quants: `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ1_S`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_NL/XS`, `Q2_0`, `MXFP4`.
+  - **Magnitude Elastic Quantization (`EQ1–EQ8` + fused `RHT256` Hadamard):** native Vulkan trellis decoding — **`127.0 t/s`** on `Qwen4-35B-A3B-EQ3` (`+36%` faster than Magnitude's own engine).
+  - **Pulsar `MT12` Lossless Weight Compression:** automatic lossless packing on `Q4_0` projections (and `--pulsar` for `Q4_K`, `--disable-pulsar` to opt out).
+  - **GPTQ INT4 (`desc_act`, symmetric/asymmetric) & NanoQuant Sub-1-Bit Low-Rank Binary:** native Vulkan kernels (`gptq_mv.comp`, `nanoquant_mv.comp`) + GGUF converters ([tools/convert_gptq.py](tools/convert_gptq.py), [tools/convert_nanoquant.py](tools/convert_nanoquant.py)).
+- **Built-In Opt-Out Freehands / Freeweights Orthogonal Projection:** Drop a compatible `.gguf` direction map next to your model (or in `~/.cache/llama-decensor/`) and `gojo` applies runtime orthogonal subspace projection automatically — zero weight edits, zero overhead when absent, and instant opt-out via `--disable-freehands` (or `GOJO_DISABLE_FREEHANDS=1` / `GOJO_FW_SCALE=0`).
+- **Opt-In HorizonKV (`--horizon-kv` / `--horizon-kv-dir`):** Constant-VRAM tiered `int8` KV offloading with `DC-Box` (`UB ∪ Midpoint`) pruning in Host RAM (default) or NVMe (`--horizon-kv-dir`) for ultra-long contexts (`64K–1M`) on 8–20 GB GPUs. *Disclaimer: strictly opt-in approximate attention (`--horizon-kv` is OFF by default); standard mode stays bit-exact full-KV.*
+- **Seismic-Lite `--generic` + First-Load Per-GPU `--tune` Cache:** Vectorized LDS-staged multi-row + deterministic split-K generic matmul with automatic per-GPU benchmarking, parity verification, and disk caching (`~/.cache/gojo/tune/`). Gives up to **`2.6×` decode speedup** on any unseen GGUF architecture across AMD, NVIDIA, and Intel GPUs (`gojo tune-test`).
+- **Shared-Prefix Multi-Agent Batching (`--parallel N`) + Disk Prompt KV Cache (`--kv-cache-dir`):** Inspired by `blood.cpp` / `llama.blood` — up to 16 concurrent local agents share one prefix KV read (`10.5×` attention throughput on RX 7900 XT, `7.5×` on RTX 3070 Ti, bit-exact greedy parity), and `--kv-cache-dir` persists long prompt KV snapshots to SSD (`60.8×` faster cold-restart TTFT; `gojo batch-test`).
+- **Works on AMD & NVIDIA via Vulkan 1.3:** One codebase, one binary, both vendors. Includes fast specialized kernels for `qwen4exp`, `nemochonk`, `hy_v4_flash`, `inkling2`, `lfm2moe`, `lfm3`, `muse-glimmer`, `qwen35`, and `dory2`, plus hybrid VRAM + pinned-RAM + SDMA lookahead MoE offloading and `--generic` fallback.
 - **Speculative Decoding Built In:** Native MTP (`--draft 3`), DFlash 2 / DSpark (`-md draft.gguf`), and zero-weight N-gram lookup.
-- **Drop-In OpenAI API Server:** Ready for `llama-swap`, Open WebUI, and any OpenAI-compatible client.
+- **Drop-In OpenAI API Server:** Ready for `llama-swap`, Open WebUI, and any OpenAI-compatible client, with automatic vendor-recommended sampling defaults (`scripts/ci_check_sampling.py`).
 
 ---
 
@@ -49,8 +57,17 @@ Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no 
 # 2. Start an OpenAI-compatible server (/v1/chat/completions, /v1/models, /health)
 ./build/gojo serve -m /path/to/model.gguf --port 8080
 
-# 3. Or run directly from the CLI
-./build/gojo gen -m /path/to/model.gguf -f prompt.ids -n 512 --draft 3
+# 3. Optional power-user flags
+./build/gojo serve -m /path/to/model.gguf --kv-cache-dir ~/.cache/gojo/kv --parallel 8
+./build/gojo gen   -m /path/to/model.gguf --generic --tune -n 512
+./build/gojo gen   -m /path/to/model.gguf --generic --horizon-kv --horizon-kv-budget 1024 -n 512
+
+# 4. Built-in verification & benchmark suites
+./build/gojo fw-test      # Freehands / Freeweights orthogonal projection
+./build/gojo quant-test   # GPTQ INT4 + NanoQuant sub-1-bit parity & GB/s
+./build/gojo tune-test    # Seismic-lite per-GPU auto-tuner & cache
+./build/gojo batch-test   # Shared-prefix multi-agent attention + --kv-cache-dir
+./build/gojo hkv-test     # HorizonKV DC-Box recall + Host RAM / NVMe roundtrip
 ```
 
 ---
