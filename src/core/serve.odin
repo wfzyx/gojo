@@ -21,6 +21,7 @@ import "core:math"
 import "core:net"
 import "core:path/filepath"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -146,6 +147,87 @@ Serve_Cfg :: struct {
 	arch:             string, // GGUF general.architecture (keys vendor_sampling_defaults)
 	gguf_has_sampling: bool,  // at least one general.sampling.* key is present
 	has_logits:       bool,   // backend exposes host logits (stochastic sampling possible); else decoding is greedy
+	default_bias:     []Logit_Bias, // --logit-bias (server default; a request logit_bias replaces it)
+	think_biases:     []Logit_Bias, // resolved hesitation-token biases, applied only inside the thinking block
+	think_budget:     int,    // --think-budget (0 = unlimited)
+	loop_break:       bool,   // --think-loop-break
+	think_close:      string, // closing think tag for this model ("[/THINK]" / "</think>")
+}
+
+// Opt-in anti-overthinking controls (set by main from CLI flags). Everything is OFF at its zero value.
+Serve_Opts :: struct {
+	logit_bias:   string,
+	think_bias:   f32,
+	think_words:  string,
+	think_budget: int,
+	loop_break:   bool,
+}
+serve_opts: Serve_Opts
+
+DEFAULT_THINK_WORDS :: "Actually,Wait,Hmm,Maybe,Perhaps,Alternatively,reconsider,rethink,revisit"
+
+// Parse "ID:VAL,..." plus llama.cpp "ID-VAL" / "ID+VAL" (the sign belongs to the value).
+parse_logit_bias_spec :: proc(spec: string, allocator := context.allocator) -> []Logit_Bias {
+	out := make([dynamic]Logit_Bias, allocator)
+	for part in strings.split(spec, ",", context.temp_allocator) {
+		e := strings.trim_space(part)
+		if e == "" do continue
+		cut := strings.index_byte(e, ':')
+		vstart := cut + 1
+		if cut < 0 {
+			for i in 1 ..< len(e) do if e[i] == '-' || e[i] == '+' {cut = i; vstart = i; break}
+		}
+		if cut <= 0 {fmt.eprintfln("serve: ignoring bad --logit-bias entry %q", e); continue}
+		id, idok := strconv.parse_int(e[:cut])
+		val, vok := strconv.parse_f32(e[vstart:])
+		if !idok || !vok || id < 0 {fmt.eprintfln("serve: ignoring bad --logit-bias entry %q", e); continue}
+		append(&out, Logit_Bias{i32(id), val})
+	}
+	return out[:]
+}
+
+// Single-token variants of each hesitation word (<Word>, " <Word>", <word>, " <word>") with the bias attached.
+resolve_think_biases :: proc(tok: ^Tokenizer, words: string, bias: f32) -> []Logit_Bias {
+	out := make([dynamic]Logit_Bias)
+	seen := make(map[i32]bool, 32, context.temp_allocator)
+	for w0 in strings.split(words, ",", context.temp_allocator) {
+		w := strings.trim_space(w0)
+		if w == "" do continue
+		lower := strings.to_lower(w, context.temp_allocator)
+		upper := w
+		if r := w[0]; r >= 'a' && r <= 'z' do upper = strings.concatenate({string([]u8{r - 32}), w[1:]}, context.temp_allocator)
+		for v in ([4]string{upper, strings.concatenate({" ", upper}, context.temp_allocator), lower, strings.concatenate({" ", lower}, context.temp_allocator)}) {
+			ids := tok_encode(tok, v, add_bos = false)
+			defer delete(ids)
+			if len(ids) == 1 && !seen[ids[0]] {
+				seen[ids[0]] = true
+				append(&out, Logit_Bias{ids[0], bias})
+			}
+		}
+	}
+	return out[:]
+}
+
+// Does any suffix of `h` (last <= 256 tokens) loop? Long suffix (8..40) seen >= 3x, or short suffix (4..7) repeated >= 5x at the tail.
+think_loop_detected :: proc(h: []i32) -> bool {
+	if len(h) < 48 do return false
+	w := h[max(len(h) - 256, 0):]
+	n := len(w)
+	for L in 4 ..= 7 {
+		if n < 5 * L do continue
+		rep := true
+		for i in n - 4 * L ..< n do if w[i] != w[i - L] {rep = false; break}
+		if rep do return true
+	}
+	for L in 8 ..= 40 {
+		suf := w[n - L:]
+		cnt := 0
+		for i := 0; i + L <= n; i += 1 {
+			if w[i] == suf[0] && slice.equal(w[i:i + L], suf) do cnt += 1
+		}
+		if cnt >= 3 do return true
+	}
+	return false
 }
 
 @(private = "file")
@@ -1839,6 +1921,14 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 	next_id: i32
 	cache_hit := 0
 	use_logits := be.prefill_logits != nil && be.decode_logits != nil
+	base_bias := rq.sampling.logit_bias
+	rq := rq
+	if rq.start_think && cfg.has_think && len(cfg.think_biases) > 0 && rq.format == .Chat {
+		cb := make([dynamic]Logit_Bias, context.temp_allocator)
+		append(&cb, ..rq.sampling.logit_bias)
+		append(&cb, ..cfg.think_biases)
+		rq.sampling.logit_bias = cb[:]
+	}
 	sampler_begin(&sampler, rq.sampling)
 	pick :: proc(tok: ^Tokenizer, logits: []f32, p: Sampling_Params) -> i32 {
 		lg := logits
@@ -1926,6 +2016,23 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 
 	gen_n := 0
 	finish := "length"
+	// Opt-in think controls (all empty/zero by default: this block is then inert).
+	think_on := cfg.has_think && !sp.raw && cfg.think_close != ""
+	combined: []Logit_Bias
+	if think_on && len(cfg.think_biases) > 0 {
+		cb := make([dynamic]Logit_Bias, context.temp_allocator)
+		append(&cb, ..base_bias)
+		append(&cb, ..cfg.think_biases)
+		combined = cb[:]
+	}
+	close_ids: [dynamic]i32
+	if think_on && (cfg.think_budget > 0 || cfg.loop_break) {
+		close_ids = tok_encode(tok, cfg.think_close, add_bos = false)
+	}
+	defer delete(close_ids)
+	think_hist := make([dynamic]i32, context.temp_allocator)
+	think_toks := 0
+	think_forced_close := false
 	for step in 0 ..< rq.max_tok {
 		if step % 8 == 7 && client_disconnected(client) {
 			fmt.eprintfln("serve: client disconnected during decode (%d tokens generated), aborting", gen_n)
@@ -1934,15 +2041,48 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 			break
 		}
 		if tok_is_stop(tok, next_id) {finish = "stop"; break}
+		was_think := think_on && sp.mode == .Reasoning
 		on_piece(&sp, tok_decode_piece(tok, next_id))
 		gen_n += 1
 		sampler_accept(&sampler, next_id)
 		if sp.stopped {finish = "stop"; break}
 		if sp.dead do break
+		if was_think && sp.mode == .Reasoning {
+			think_toks += 1
+			append(&think_hist, next_id)
+		} else if sp.mode != .Reasoning {
+			clear(&think_hist); think_toks = 0; think_forced_close = false
+		}
 		if step + 1 < rq.max_tok {
 			if len(spans) == 0 do append(&prefix_cache, next_id)
-			if use_logits do next_id = pick(tok, be.decode_logits(be.userdata, next_id), rq.sampling)
-			else do next_id = be.decode(be.userdata, next_id)
+			nid := next_id
+			logits: []f32
+			if use_logits do logits = be.decode_logits(be.userdata, nid)
+			else do next_id = be.decode(be.userdata, nid)
+			// Clean think close: feed the closing tag through the model so its KV/state sees it.
+			if sp.mode == .Reasoning && !think_forced_close && len(close_ids) > 0 && step + 1 + len(close_ids) < rq.max_tok {
+				why := ""
+				if cfg.think_budget > 0 && think_toks >= cfg.think_budget do why = "budget"
+				else if cfg.loop_break && len(think_hist) >= 48 && think_toks % 4 == 0 && think_loop_detected(think_hist[:]) do why = "loop"
+				if why != "" {
+					think_forced_close = true
+					fmt.eprintfln("serve: think-close injected (%s after %d think tok)", cfg.think_close, think_toks)
+					for cid in close_ids {
+						on_piece(&sp, tok_decode_piece(tok, cid))
+						gen_n += 1
+						sampler_accept(&sampler, cid)
+						if len(spans) == 0 do append(&prefix_cache, cid)
+						if use_logits do logits = be.decode_logits(be.userdata, cid)
+						else do next_id = be.decode(be.userdata, cid)
+					}
+					clear(&think_hist); think_toks = 0
+				}
+			}
+			if use_logits {
+				p := rq.sampling
+				p.logit_bias = (sp.mode == .Reasoning && combined != nil) ? combined : base_bias
+				next_id = pick(tok, logits, p)
+			}
 		}
 	}
 	process(&sp, true)
@@ -2080,6 +2220,14 @@ parse_sampling :: proc(req: json.Value, cfg: ^Serve_Cfg, thinking: bool) -> Samp
 	p.repeat_penalty    = jf32(jget(req, "repeat_penalty"), p.repeat_penalty)
 	p.repeat_last_n     = jint(jget(req, "repeat_last_n"), p.repeat_last_n)
 	p.seed              = i64(jint(jget(req, "seed"), int(p.seed)))
+	p.logit_bias        = cfg.default_bias
+	if obj, ok := jget(req, "logit_bias").(json.Object); ok { // present (even {}) replaces the server default
+		lb := make([dynamic]Logit_Bias, context.temp_allocator)
+		for k, v in obj {
+			if id, idok := strconv.parse_int(k); idok && id >= 0 do append(&lb, Logit_Bias{i32(id), jf32(v, 0)})
+		}
+		p.logit_bias = lb[:]
+	}
 	return p
 }
 
@@ -2382,6 +2530,19 @@ serve_run :: proc(tok: ^Tokenizer, be: ServeBackend, model_path, host: string, p
 	cfg := detect_cfg(tok, model_path, n_ctx, alias)
 	cfg.has_logits = be.prefill_logits != nil && be.decode_logits != nil
 	_, samp_src := resolve_sampling_defaults(&cfg, true)
+	if serve_opts.logit_bias != "" {
+		cfg.default_bias = parse_logit_bias_spec(serve_opts.logit_bias)
+		fmt.eprintfln("serve: logit-bias active (%d tokens, server default)", len(cfg.default_bias))
+	}
+	cfg.think_budget = serve_opts.think_budget
+	cfg.loop_break = serve_opts.loop_break
+	cfg.think_close = cfg.mistral ? "[/THINK]" : "</think>"
+	if serve_opts.think_bias != 0 {
+		words := serve_opts.think_words != "" ? serve_opts.think_words : DEFAULT_THINK_WORDS
+		cfg.think_biases = resolve_think_biases(tok, words, serve_opts.think_bias)
+		fmt.eprintfln("serve: think-bias active (%.2f on %d tokens, thinking-only)", serve_opts.think_bias, len(cfg.think_biases))
+	}
+	if cfg.think_budget > 0 || cfg.loop_break do fmt.eprintfln("serve: think controls active (budget=%d, loop-break=%v)", cfg.think_budget, cfg.loop_break)
 	fmt.eprintfln("gojo serve: listening on http://%s:%d (model=%s, vocab=%d, n_ctx=%d, tools=%v, think=%v, arch=%s, sampling=%s)",
 		host == "" ? "127.0.0.1" : host, ep.port, cfg.model_name, len(tok.tokens), n_ctx, cfg.style, cfg.has_think, cfg.arch, samp_src)
 	if serve_kv_cache_dir != "" {

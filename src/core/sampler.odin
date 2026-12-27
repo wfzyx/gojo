@@ -12,6 +12,11 @@ import "core:time"
 
 SAMPLER_NUCLEUS_CAP :: 1024
 
+Logit_Bias :: struct {
+	id:   i32,
+	bias: f32,
+}
+
 Sampling_Params :: struct {
 	temperature:       f32, // <= 0: greedy
 	top_p:             f32, // >= 1: off
@@ -22,6 +27,7 @@ Sampling_Params :: struct {
 	repeat_penalty:    f32, // 1.0: off
 	repeat_last_n:     int, // window over generated tokens: -1 = all, 0 = off
 	seed:              i64, // < 0: time-based
+	logit_bias:        []Logit_Bias, // opt-in; empty = off (zero overhead, exact baseline path)
 }
 
 sampling_defaults :: proc() -> Sampling_Params {
@@ -172,6 +178,16 @@ sample_token :: proc(logits: []f32, s: ^Sampler_State, p: Sampling_Params) -> i3
 			v -= f32(c) * p.frequency_penalty + p.presence_penalty
 			lg[t] = v
 		}
+	}
+
+	// (a2) opt-in logit bias on the scratch copy (never the backend's buffer)
+	if len(p.logit_bias) > 0 {
+		if raw_data(lg) == raw_data(logits) {
+			resize(&s.scratch, n)
+			copy(s.scratch[:], logits)
+			lg = s.scratch[:]
+		}
+		for b in p.logit_bias do if b.id >= 0 && int(b.id) < n do lg[b.id] += b.bias
 	}
 
 	// (b) greedy

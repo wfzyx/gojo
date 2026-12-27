@@ -106,6 +106,8 @@ The `--generic` matvec is a vectorized, LDS-staged multi-row + split-K kernel. `
 | `--draft N`, `-md FILE` | gen / specgen | MTP depth / DFlash 2 draft model |
 | `--parallel N` (`-np`) | serve | shared-prefix agent slots, 1..16 (default 1) |
 | `--kv-cache-dir DIR` (`--slot-save-path`) | serve | disk-backed prompt-KV snapshots |
+| `--no-overthink`, `--think-bias VAL`, `--think-bias-words LIST`, `--think-budget N`, `--think-loop-break` | serve | **OPT-IN, all OFF by default (exact `llama.cpp` KLD parity).** `--think-bias` lowers hesitation tokens (default words `Actually,Wait,Hmm,Maybe,Perhaps,Alternatively,reconsider,rethink,revisit`, resolved to single tokens per vocab) only inside the thinking block; `--think-budget` / `--think-loop-break` close the block cleanly by feeding `</think>` / `[/THINK]` through the model; `--no-overthink` = `--think-bias -4.0` + `--think-loop-break` |
+| `--logit-bias SPEC` | serve | OPT-IN server-default token biases (`ID:VAL,...` or llama.cpp `ID-VAL`); a request `logit_bias` (even `{}`) replaces it |
 | `--tune`, `--no-tune`, `--tune-refresh` | generic | per-GPU kernel auto-tuner and its cache |
 | `--pulsar`, `--disable-pulsar` | all | Pulsar `MT12` lossless compression (default ON for `Q4_0`; `--pulsar` adds `Q4_K`) |
 | `--disable-freehands` | all | turn off orthogonal subspace projection (or `GOJO_DISABLE_FREEHANDS=1`) |

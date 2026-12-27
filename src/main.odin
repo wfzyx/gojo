@@ -41,6 +41,13 @@ Architectures are auto-dispatched from GGUF general.architecture:
 Options:
   --kv-cache-dir DIR   serve: disk-backed prompt KV cache (alias --slot-save-path): snapshots of prompts >= 64 tokens are saved
                        and the longest matching prefix is reloaded so only the suffix is prefilled (generic backend)
+  --logit-bias SPEC    serve: server-default token biases, ID:VAL,ID:VAL (llama.cpp ID-VAL / ID+VAL also accepted); a request
+                       "logit_bias" (even {}) overrides it. OFF by default (exact llama.cpp parity)
+  --no-overthink       serve: OPT-IN = --think-bias -4.0 (unless set) + --think-loop-break
+  --think-bias VAL     serve: OPT-IN logit bias on hesitation tokens, applied only inside the thinking block
+  --think-bias-words L serve: comma-separated words overriding Actually,Wait,Hmm,Maybe,Perhaps,Alternatively,reconsider,rethink,revisit
+  --think-budget N     serve: OPT-IN max thinking tokens per request (0 = unlimited); then the think block is closed cleanly
+  --think-loop-break   serve: OPT-IN detect repeating token loops in thinking and close the think block cleanly
   --parallel N         serve: agent slots 1..16 for shared-prefix batched decode (default 1; alias -np)
   --horizon-kv         OPT-IN (--generic): constant-VRAM tiered KV cache; GPU holds only --horizon-kv-budget tokens per full-attn layer,
                        older B=16 blocks go to int8 cold storage and are recalled by DC-Box (UB + Midpoint) pruning.
@@ -99,6 +106,14 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--fit", "-b", "--batch-size", "-fa", "-ctk", "-ctv", "--cache-type-k", "--cache-type-v", "-lm", "--moe-cache-mib", "--log-format", "--threads-batch", "-t", "--chat-template":
 			i += 1
 		case "--kv-cache-dir", "--slot-save-path": a.kv_cache_dir = v; i += 1
+		case "--logit-bias": a.logit_bias = v; i += 1
+		case "--no-overthink": a.no_overthink = true
+		case "--think-bias":
+			if f, fok := strconv.parse_f32(v); fok {a.think_bias = f; a.think_bias_set = true}
+			i += 1
+		case "--think-bias-words": a.think_bias_words = v; i += 1
+		case "--think-budget": a.think_budget = max(core.atoi(v), 0); i += 1
+		case "--think-loop-break": a.think_loop_break = true
 		case "--parallel", "-np": a.parallel = clamp(core.atoi(v), 1, 16); i += 1
 		case "--horizon-kv": a.horizon_kv = true
 		case "--horizon-kv-budget": a.horizon_kv_budget = core.atoi(v); i += 1
@@ -281,6 +296,11 @@ main :: proc() {
 	core.pulsar_force_q4k = a.pulsar
 	core.serve_kv_cache_dir = a.kv_cache_dir
 	core.serve_parallel = a.parallel
+	core.serve_opts = {
+		logit_bias = a.logit_bias, think_bias = a.think_bias, think_words = a.think_bias_words,
+		think_budget = a.think_budget, loop_break = a.think_loop_break || a.no_overthink,
+	}
+	if a.no_overthink && !a.think_bias_set do core.serve_opts.think_bias = -4.0
 	core.hkv_req = {enabled = a.horizon_kv, budget = a.horizon_kv_budget, refresh = a.horizon_kv_refresh, dir = a.horizon_kv_dir}
 	core.gen_tune_req = {tune = a.tune, no_tune = a.no_tune, refresh = a.tune_refresh}
 	if a.cmd == "doctor" do os.exit(core.cmd_doctor(a)) // before vk_init: the parent never touches Vulkan

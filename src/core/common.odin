@@ -47,6 +47,13 @@ Args :: struct {
 	tune_refresh:   bool,   // --tune-refresh: discard the cache for this GPU and re-tune
 	gemm:           string, // GEMM backend override: auto (default), portable, or explicit kernel name
 	kv_cache_dir:   string, // serve: directory of disk-backed prompt-KV snapshots (--kv-cache-dir / --slot-save-path)
+	logit_bias:       string, // serve: --logit-bias SPEC (ID:VAL,... or ID-VAL / ID+VAL); opt-in, default off
+	no_overthink:     bool,   // serve: --no-overthink = --think-bias -4 + --think-loop-break
+	think_bias:       f32,    // serve: --think-bias VAL (applied only inside the thinking block)
+	think_bias_set:   bool,
+	think_bias_words: string, // serve: --think-bias-words LIST
+	think_budget:     int,    // serve: --think-budget N (0 = unlimited)
+	think_loop_break: bool,   // serve: --think-loop-break
 	horizon_kv:     bool,   // --horizon-kv: opt-in constant-VRAM tiered KV cache (--generic only; approximate attention)
 	horizon_kv_budget:  int, // --horizon-kv-budget: active GPU KV tokens per full-attention layer (default 1024)
 	horizon_kv_refresh: int, // --horizon-kv-refresh: decode steps between cold DC-Box refreshes (default 16)
