@@ -104,66 +104,157 @@ tok_is_stop :: proc(t: ^Tokenizer, id: i32) -> bool {
 	return false
 }
 
+// Merge candidate for the heap. `pri` is the BPE rank, or the negated SPM score (lower merges first).
+// Ties break on the left node index, which is monotone with byte offset (leftmost wins).
+@(private = "file")
+Merge_Cand :: struct {
+	pri:   f64,
+	left:  i32,
+	right: i32,
+	ll:    i32, // left length at push time (staleness check)
+	rl:    i32, // right length at push time (staleness check)
+}
+
+// Symbol node: a view [start, start+len) into the session text, in a doubly linked list.
+@(private = "file")
+Sym_Node :: struct {
+	start: i32,
+	len:   i32,
+	prev:  i32,
+	next:  i32,
+	alive: bool,
+}
+
+@(private = "file")
+cand_less :: #force_inline proc(a, b: Merge_Cand) -> bool {
+	if a.pri != b.pri do return a.pri < b.pri
+	return a.left < b.left
+}
+
+@(private = "file")
+heap_push :: proc(h: ^[dynamic]Merge_Cand, c: Merge_Cand) {
+	append(h, c)
+	i := len(h) - 1
+	for i > 0 {
+		par := (i - 1) / 2
+		if !cand_less(h[i], h[par]) do break
+		h[i], h[par] = h[par], h[i]
+		i = par
+	}
+}
+
+@(private = "file")
+heap_pop :: proc(h: ^[dynamic]Merge_Cand) -> Merge_Cand {
+	top := h[0]
+	last := pop(h)
+	if len(h) > 0 {
+		h[0] = last
+		i := 0
+		n := len(h)
+		for {
+			l := 2 * i + 1
+			r := l + 1
+			m := i
+			if l < n && cand_less(h[l], h[m]) do m = l
+			if r < n && cand_less(h[r], h[m]) do m = r
+			if m == i do break
+			h[i], h[m] = h[m], h[i]
+			i = m
+		}
+	}
+	return top
+}
+
+// Priority of merging adjacent nodes l and r, or ok=false if the pair cannot merge.
+@(private = "file")
+pair_pri :: proc(t: ^Tokenizer, text: string, nodes: []Sym_Node, use_scores: bool, keybuf: ^[dynamic]u8, l, r: i32) -> (pri: f64, ok: bool) {
+	ln := nodes[l]
+	rn := nodes[r]
+	if use_scores {
+		id, has := t.token_to_id[text[ln.start:rn.start + rn.len]]
+		if !has do return 0, false
+		sc: f32 = int(id) < len(t.scores) ? t.scores[id] : 0
+		return -f64(sc), true
+	}
+	clear(keybuf)
+	append(keybuf, ..transmute([]u8)text[ln.start:ln.start + ln.len])
+	append(keybuf, ' ')
+	append(keybuf, ..transmute([]u8)text[rn.start:rn.start + rn.len])
+	rank, has := t.merges[string(keybuf[:])]
+	if !has do return 0, false
+	return f64(rank), true
+}
+
+@(private = "file")
+push_pair :: proc(h: ^[dynamic]Merge_Cand, t: ^Tokenizer, text: string, nodes: []Sym_Node, use_scores: bool, keybuf: ^[dynamic]u8, l, r: i32) {
+	if l < 0 || r < 0 do return
+	pri, ok := pair_pri(t, text, nodes, use_scores, keybuf, l, r)
+	if !ok do return
+	heap_push(h, Merge_Cand{pri = pri, left = l, right = r, ll = nodes[l].len, rl = nodes[r].len})
+}
+
+// Greedy lowest-priority-first merging over a linked list of symbol views, O(N log N).
+@(private = "file")
+bpe_merge_nodes :: proc(t: ^Tokenizer, text: string, nodes: []Sym_Node, use_scores: bool) {
+	n := len(nodes)
+	if n < 2 do return
+	heap: [dynamic]Merge_Cand
+	defer delete(heap)
+	keybuf: [dynamic]u8
+	defer delete(keybuf)
+	reserve(&heap, n)
+	for i in 0 ..< n - 1 do push_pair(&heap, t, text, nodes, use_scores, &keybuf, i32(i), i32(i + 1))
+	for len(heap) > 0 {
+		c := heap_pop(&heap)
+		l, r := c.left, c.right
+		if !nodes[l].alive || !nodes[r].alive || nodes[l].next != r || nodes[l].len != c.ll || nodes[r].len != c.rl do continue
+		nodes[l].len += nodes[r].len
+		nodes[l].next = nodes[r].next
+		if nodes[r].next >= 0 do nodes[nodes[r].next].prev = l
+		nodes[r].alive = false
+		push_pair(&heap, t, text, nodes, use_scores, &keybuf, nodes[l].prev, l)
+		push_pair(&heap, t, text, nodes, use_scores, &keybuf, l, nodes[l].next)
+	}
+}
+
 @(private = "file")
 tok_encode_bpe_chunk :: proc(t: ^Tokenizer, chunk: string, out: ^[dynamic]i32) {
 	if len(chunk) == 0 do return
-	// Map raw UTF-8 bytes to GPT-2 unicode symbols
-	syms: [dynamic]string
-	defer delete(syms)
-	for b in transmute([]u8)chunk {
-		r := t.byte_to_uni[b]
-		buf, n := utf8.encode_rune(r)
-		append(&syms, strings.clone(string(buf[:n]), context.temp_allocator))
+	// Map raw UTF-8 bytes to GPT-2 unicode symbols, one node per byte.
+	buf_all := make([dynamic]u8, 0, len(chunk) * 2)
+	defer delete(buf_all)
+	nodes := make([]Sym_Node, len(chunk))
+	defer delete(nodes)
+	for b, i in transmute([]u8)chunk {
+		buf, n := utf8.encode_rune(t.byte_to_uni[b])
+		start := i32(len(buf_all))
+		append(&buf_all, ..buf[:n])
+		nodes[i] = Sym_Node{start = start, len = i32(n), prev = i32(i - 1), next = i + 1 < len(chunk) ? i32(i + 1) : -1, alive = true}
 	}
-	// Iteratively merge lowest-rank adjacent pair
-	for len(syms) > 1 {
-		best_rank := max(int)
-		best_idx := -1
-		for i in 0 ..< len(syms) - 1 {
-			key := fmt.tprintf("%s %s", syms[i], syms[i + 1])
-			if r, ok := t.merges[key]; ok && r < best_rank {
-				best_rank = r
-				best_idx = i
-			}
-		}
-		if best_idx < 0 do break
-		merged := strings.concatenate({syms[best_idx], syms[best_idx + 1]}, context.temp_allocator)
-		syms[best_idx] = merged
-		ordered_remove(&syms, best_idx + 1)
-	}
-	for s in syms {
-		if id, ok := t.token_to_id[s]; ok do append(out, id)
+	text := string(buf_all[:])
+	bpe_merge_nodes(t, text, nodes, false)
+	for i: i32 = 0; i >= 0; i = nodes[i].next {
+		if id, ok := t.token_to_id[text[nodes[i].start:nodes[i].start + nodes[i].len]]; ok do append(out, id)
 	}
 }
 
 @(private = "file")
 tok_encode_spm :: proc(t: ^Tokenizer, text: string, out: ^[dynamic]i32) {
 	if len(text) == 0 do return
-	replaced, _ := strings.replace_all(text, " ", "\u2581", context.temp_allocator)
-	if !strings.has_prefix(replaced, "\u2581") {
-		replaced = strings.concatenate({"\u2581", replaced}, context.temp_allocator)
+	replaced, _ := strings.replace_all(text, " ", "▁", context.temp_allocator)
+	if !strings.has_prefix(replaced, "▁") {
+		replaced = strings.concatenate({"▁", replaced}, context.temp_allocator)
 	}
-	syms: [dynamic]string
-	defer delete(syms)
-	for r in replaced {
-		buf, n := utf8.encode_rune(r)
-		append(&syms, strings.clone(string(buf[:n]), context.temp_allocator))
+	nodes: [dynamic]Sym_Node
+	defer delete(nodes)
+	for r, bi in replaced {
+		_, n := utf8.encode_rune(r)
+		append(&nodes, Sym_Node{start = i32(bi), len = i32(n), prev = i32(len(nodes) - 1), next = -1, alive = true})
 	}
-	for len(syms) > 1 {
-		best_score: f32 = -1e30
-		best_idx := -1
-		for i in 0 ..< len(syms) - 1 {
-			cand := strings.concatenate({syms[i], syms[i + 1]}, context.temp_allocator)
-			if id, ok := t.token_to_id[cand]; ok {
-				sc := int(id) < len(t.scores) ? t.scores[id] : 0
-				if sc > best_score {best_score = sc; best_idx = i}
-			}
-		}
-		if best_idx < 0 do break
-		syms[best_idx] = strings.concatenate({syms[best_idx], syms[best_idx + 1]}, context.temp_allocator)
-		ordered_remove(&syms, best_idx + 1)
-	}
-	for s in syms {
+	for i in 0 ..< len(nodes) - 1 do nodes[i].next = i32(i + 1)
+	bpe_merge_nodes(t, replaced, nodes[:], true)
+	for i: i32 = 0; i >= 0; i = nodes[i].next {
+		s := replaced[nodes[i].start:nodes[i].start + nodes[i].len]
 		if id, ok := t.token_to_id[s]; ok {
 			append(out, id)
 		} else {
@@ -194,16 +285,31 @@ tok_encode :: proc(t: ^Tokenizer, text: string, add_bos := false) -> [dynamic]i3
 		"[THINK]", "[/THINK]",
 	}
 	is_bpe := t.model_type == "gpt2" || len(t.merges) > 0
-	rem := text
-	for len(rem) > 0 {
-		// Find earliest special token in `rem`
+	// Resolve ids once; cache each special's next position so the scan stays linear.
+	ids: [len(specials)]i32
+	has: [len(specials)]bool
+	next_pos: [len(specials)]int // -1: not searched yet; max(int): no more occurrences
+	for sp, i in specials {
+		ids[i], has[i] = t.token_to_id[sp]
+		next_pos[i] = -1
+	}
+	off := 0
+	for off < len(text) {
+		rem := text[off:]
 		best_pos := len(rem)
-		best_sp := ""
-		for sp in specials {
-			if _, has := t.token_to_id[sp]; !has do continue
-			if p := strings.index(rem, sp); p >= 0 && p < best_pos {
-				best_pos = p
-				best_sp = sp
+		best_i := -1
+		for sp, i in specials {
+			if !has[i] do continue
+			if next_pos[i] == -1 || (next_pos[i] != max(int) && next_pos[i] < off) {
+				if p := strings.index(rem, sp); p >= 0 {
+					next_pos[i] = off + p
+				} else {
+					next_pos[i] = max(int)
+				}
+			}
+			if next_pos[i] != max(int) && next_pos[i] - off < best_pos {
+				best_pos = next_pos[i] - off
+				best_i = i
 			}
 		}
 		plain := rem[:best_pos]
@@ -211,12 +317,9 @@ tok_encode :: proc(t: ^Tokenizer, text: string, add_bos := false) -> [dynamic]i3
 			if is_bpe do tok_encode_bpe_chunk(t, plain, &out)
 			else do tok_encode_spm(t, plain, &out)
 		}
-		if best_pos < len(rem) {
-			append(&out, t.token_to_id[best_sp])
-			rem = rem[best_pos + len(best_sp):]
-		} else {
-			break
-		}
+		if best_i < 0 do break
+		append(&out, ids[best_i])
+		off += best_pos + len(specials[best_i])
 	}
 	return out
 }
