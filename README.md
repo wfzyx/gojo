@@ -10,11 +10,13 @@ Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no 
 
 | Engine | Qwen4-35B-A3B (`UD-Q4_K_M`, 35.2 GB) | Qwen4-35B-A3B (`EQ3`, 15.6 GB) | Qwen3.8-Flash-Next 125B (`UD-IQ1_S`, 66.4 GB) | Inkling 2 Mini (`UD-Q4_K_M`, Looped) | NemoChonk-Nano-95B (`UD-IQ2_XXS`, 26.8 GB) |
 |---|---:|---:|---:|---:|---:|
-| **`gojo` (Vulkan · Lossless)** | **`175.9 t/s`** | **`127.0 t/s`** | **`109.1 t/s`** | **`66.5 t/s`** | **`114.4 t/s`** |
+| **`gojo` (Vulkan · Lossless)** | **`175.9 t/s`** | **`127.1 t/s`** *(MTP)* · **`94.8 t/s`** *(plain)* | **`109.1 t/s`** | **`66.5 t/s`** | **`114.4 t/s`** |
 | **Avalon** | `151.0 t/s` | — | `98.0 t/s` | — | — |
-| **Magnitude** | — | `93.2 t/s` *(DFlash2)* · `76.9 t/s` *(plain)* | — | — | — |
+| **Magnitude (v0.3.55)** | — | `91.7 t/s` *(DFlash2)* · `75.8 t/s` *(plain)* · `74.5 t/s` *(MTP)* | — | — | — |
 | **Strata (ROCm HIP)** | `116.4 t/s` | — | `68.0 t/s` | — | — |
 | **`llama.cpp` (Vulkan)** | `61.9 t/s` | — | `~5.0 t/s` | `49.0 t/s` | — |
+
+![Magnitude Elastic Quants EQ3 Head-to-Head](docs/magnitude_eq3_h2h.png)
 
 ### Same-GPU Benchmarks — NVIDIA RTX 3070 Ti Laptop (8 GB)
 
@@ -30,10 +32,10 @@ Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no 
 
 ## Why `gojo`?
 
-- **Beats Strata (+51–60%), Magnitude (+36% on its own EQ3 format), & Avalon (+11–16%) — Losslessly:** Every model runs stock GGUFs with verified `llama.cpp` KLD parity and vendor-recommended sampling defaults. Fast without making your model dumber.
+- **Beats Strata (+51–60%), Magnitude (+39% on its own EQ3 format), & Avalon (+11–16%) — Losslessly:** Every model runs stock GGUFs with verified `llama.cpp` KLD parity and vendor-recommended sampling defaults. Fast without making your model dumber.
 - **Broadest Exotic & Standard Quant Support in Vulkan:**
   - Standard & I-quants: `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ1_S`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_NL/XS`, `Q2_0`, `MXFP4`.
-  - **Magnitude Elastic Quantization (`EQ1–EQ8` + fused `RHT256` Hadamard):** native Vulkan trellis decoding — **`127.0 t/s`** on `Qwen4-35B-A3B-EQ3` (`+36%` faster than Magnitude's own engine).
+  - **Magnitude Elastic Quantization (`EQ1–EQ8` + fused `RHT256` Hadamard):** native Vulkan trellis decoding — **`127.1 t/s`** MTP / **`94.8 t/s`** plain on `Qwen4-35B-A3B-EQ3` (`-c 4096`, 100% VRAM on both: **`+39%`** vs Magnitude DFlash2 `91.7 t/s`, **`+25%`** plain, **`+71%`** MTP).
   - **Pulsar `MT12` Lossless Weight Compression:** automatic lossless packing on `Q4_0` projections (and `--pulsar` for `Q4_K`, `--disable-pulsar` to opt out).
   - **GPTQ INT4 (`desc_act`, symmetric/asymmetric) & NanoQuant Sub-1-Bit Low-Rank Binary:** native Vulkan kernels (`gptq_mv.comp`, `nanoquant_mv.comp`) + GGUF converters ([tools/convert_gptq.py](tools/convert_gptq.py), [tools/convert_nanoquant.py](tools/convert_nanoquant.py)).
 - **Built-In Opt-Out Freehands / Freeweights Orthogonal Projection:** Drop a compatible `.gguf` direction map next to your model (or in `~/.cache/llama-decensor/`) and `gojo` applies runtime orthogonal subspace projection automatically — zero weight edits, zero overhead when absent, and instant opt-out via `--disable-freehands` (or `GOJO_DISABLE_FREEHANDS=1` / `GOJO_FW_SCALE=0`).
@@ -43,6 +45,70 @@ Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no 
 - **Works on AMD & NVIDIA via Vulkan 1.3:** One codebase, one binary, both vendors. Includes fast specialized kernels for `qwen4exp`, `nemochonk`, `hy_v4_flash`, `inkling2`, `lfm2moe`, `lfm3`, `muse-glimmer`, `qwen35`, and `dory2`, plus hybrid VRAM + pinned-RAM + SDMA lookahead MoE offloading and `--generic` fallback.
 - **Speculative Decoding Built In:** Native MTP (`--draft 3`), DFlash 2 / DSpark (`-md draft.gguf`), and zero-weight N-gram lookup.
 - **Drop-In OpenAI API Server:** Ready for `llama-swap`, Open WebUI, and any OpenAI-compatible client, with automatic vendor-recommended sampling defaults (`scripts/ci_check_sampling.py`).
+
+---
+
+## Highlights & Features
+
+### Quantization — exotic and standard, one engine
+- **Standard GGUF types:** `F32 / F16 / BF16`, `Q2_K … Q8_0`, `IQ1_S`, `IQ2_*`, `IQ3_*`, `IQ4_*` — all verified against `llama.cpp` KLD.
+- **Magnitude `EQ1–EQ8` + fused `RHT256`:** runs Magnitude's own format natively (`127.1 t/s` MTP / `94.8 t/s` plain on `Qwen4-35B-A3B-EQ3`, 15.6 GB, `-c 4096`, 100% VRAM).
+- **Pulsar `MT12` lossless compression:** bit-exact weight compression, **default ON for `Q4_0`**; add `--pulsar` to also pack `Q4_K` (`--disable-pulsar` / `GOJO_DISABLE_PULSAR=1` turns it off).
+- **GPTQ INT4** (`desc_act`, symmetric and asymmetric) via `tools/convert_gptq.py`, and **NanoQuant sub-1-bit** low-rank binary weights via `tools/convert_nanoquant.py` — both run through `--generic` (`gojo quant-test` checks GPU vs CPU exactness).
+- **MXFP4** MTP (native multi-token prediction heads).
+
+### Freehands / Freeweights — orthogonal subspace projection
+Always-on runtime orthogonal projection against a drop-in direction map (zero weight edits, zero overhead when no map is present). Disable with `--disable-freehands` (alias `--disable-freeweights`) or `GOJO_DISABLE_FREEHANDS=1`; scale with `GOJO_FW_SCALE`. Verify with `gojo fw-test`.
+
+### HorizonKV — constant-VRAM long context (`--horizon-kv`, opt-in)
+Run `64K–1M` token contexts on an 8–20 GB GPU: the GPU holds a **fixed `--horizon-kv-budget` tokens per full-attention layer** (default `1024` = 64 sinks + 448 recalled + 512 recent) no matter how large `-c` is.
+
+- Older `B=16` blocks spill to a **cold `int8` tier** in Host RAM (fastest on discrete-GPU PCs) or on NVMe with `--horizon-kv-dir DIR` (page-aligned `pread`/`pwrite` + `POSIX_FADV_DONTNEED`).
+- Each block carries a **DC-Box** index (`bmin/bmax` `int8` + outward-rounded scale). Recall ranks blocks by **`UB ∪ Midpoint`**: the upper bound catches sharp isolated needle tokens, the box midpoint suppresses high-variance noise blocks. The selected blocks are dequantized into the GPU recall slots every `--horizon-kv-refresh` steps (default `16`).
+- **Disclaimer — this is approximate attention.** It is **off by default**; the default path stays bit-exact full-KV with `llama.cpp` KLD parity. With context ≤ budget nothing is evicted and output is bit-identical to full KV. Beyond the budget, recall depends on how sharp the needle is: `gojo hkv-test` shows 100% recall of sharply-keyed needles at `16K` and `64K` (vs 0% for naive rotating eviction) but low recall for weak, noise-level keys. Small budgets can lose facts on real models — raise `--horizon-kv-budget` if answers degrade.
+- **Measured (`gojo hkv-test`, `1024`-token budget):** GPU KV is `16×` smaller at `16K` and `64×` smaller at `64K` tokens; sharply-keyed needles are recalled `100%` (UB ∪ Midpoint) vs `0%` for naive rotating eviction; Host RAM and NVMe cold blocks round-trip bit-exactly; one refresh costs about `1.3 ms` (`16K`) to `3.6 ms` (`64K`) per layer on an RX 7900 XT host CPU, amortized over `16` steps. On `LFM3-1.7B` (`1283`-token prompt, planted fact), the default budget recalled the fact and matched full-KV greedy output `24/24` tokens on the RX 7900 XT; budgets of `256` and `512` lost it.
+- `--generic` backend only; no speculative decoding, `--parallel`, or `--kv-cache-dir` snapshots while it is on.
+
+```bash
+./build/gojo serve -m model.gguf --generic -c 65536 --horizon-kv                         # cold tier in Host RAM
+./build/gojo serve -m model.gguf --generic -c 262144 --horizon-kv --horizon-kv-dir /mnt/nvme/hkv
+./build/gojo hkv-test [-m model.gguf]                                                   # needle recall, VRAM, RAM/NVMe roundtrip
+```
+
+### Seismic-Lite `--generic` + first-load `--tune` cache
+The `--generic` matvec is a vectorized, LDS-staged multi-row + split-K kernel. `--tune` benchmarks kernel configs once per GPU and caches them on disk; later runs load the cache automatically (`--no-tune` ignores it, `--tune-refresh` rebuilds it). `2.61×` decode speedup on `LFM3-1.7B --generic`. Verify with `gojo tune-test`.
+
+### Shared-prefix multi-agent batching (`--parallel N`) + disk prompt-KV cache (`--kv-cache-dir`)
+- **`--parallel N` (up to 16 agents):** the shared system-prompt KV is streamed **once** per decode step for all agents — `10.5×` attention throughput on an RX 7900 XT and `7.5×` on an RTX 3070 Ti, with output identical to independent decodes.
+- **`--kv-cache-dir DIR`:** persistent SSD prompt-KV snapshots; a restart reloads the longest matching prefix and prefills only the suffix (`60.8×` faster cold-restart TTFT). Verify with `gojo batch-test [-m model.gguf]`.
+
+### Also built in
+- **Hybrid VRAM + pinned-RAM MoE offload with SDMA expert lookahead:** experts that do not fit in VRAM live in pinned RAM and are prefetched over the SDMA queue.
+- **Speculative decoding:** native MTP (`--draft N`), DFlash 2 / DSpark (`-md draft.gguf`), and zero-weight N-gram lookup.
+- **Vendor-recommended sampling defaults** per architecture, enforced in CI by `scripts/ci_check_sampling.py`.
+
+---
+
+## CLI Options Reference
+
+| Option | Applies to | Meaning |
+|---|---|---|
+| `-m, --model FILE` | all | GGUF model |
+| `-c N` | serve / gen / bench | context size |
+| `--generic` | serve / gen / kld | force the generic reference backend (required for unsupported architectures, GPTQ / NanoQuant, HorizonKV) |
+| `-ngl N` | generic | GPU layers (default: auto-fit VRAM) |
+| `--draft N`, `-md FILE` | gen / specgen | MTP depth / DFlash 2 draft model |
+| `--parallel N` (`-np`) | serve | shared-prefix agent slots, 1..16 (default 1) |
+| `--kv-cache-dir DIR` (`--slot-save-path`) | serve | disk-backed prompt-KV snapshots |
+| `--tune`, `--no-tune`, `--tune-refresh` | generic | per-GPU kernel auto-tuner and its cache |
+| `--pulsar`, `--disable-pulsar` | all | Pulsar `MT12` lossless compression (default ON for `Q4_0`; `--pulsar` adds `Q4_K`) |
+| `--disable-freehands` | all | turn off orthogonal subspace projection (or `GOJO_DISABLE_FREEHANDS=1`) |
+| `--horizon-kv` | generic | **opt-in** constant-VRAM tiered KV cache (approximate attention) |
+| `--horizon-kv-budget N` | generic | active GPU KV tokens per full-attention layer (default `1024`) |
+| `--horizon-kv-refresh N` | generic | decode steps between cold-block recall refreshes (default `16`) |
+| `--horizon-kv-dir DIR` | generic | spill cold `int8` blocks to NVMe instead of Host RAM |
+
+Self-tests: `fw-test`, `draft-test`, `generic-test`, `quant-test`, `tune-test`, `batch-test`, `hkv-test`, `pulsar-test`.
 
 ---
 
