@@ -14,6 +14,7 @@ package gojo_core
 
 import "core:encoding/base64"
 import "core:encoding/json"
+import "core:c"
 import "core:os"
 import "core:fmt"
 import "core:math"
@@ -21,6 +22,7 @@ import "core:net"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import "core:sys/posix"
 import "core:time"
 
 // Token positions [pos, pos + n_toks) of the prompt whose embeddings are replaced by `embeds` (n_toks * n_embd f32).
@@ -1714,6 +1716,70 @@ Gen_Req :: struct {
 	sampling:      Sampling_Params,
 }
 
+// Non-blocking peer-close probe: MSG_PEEK | MSG_DONTWAIT recv of 1 byte. n == 0 means the peer closed (CLOSE-WAIT);
+// n < 0 with an errno other than EAGAIN/EWOULDBLOCK/EINTR means the socket is dead (reset etc.).
+// Odin's posix.Msg_Flag_Bits has no DONTWAIT, so the Linux value 0x40 goes in by transmute.
+@(private = "file")
+MSG_DONTWAIT_LINUX :: c.int(0x40)
+
+@(private = "file")
+client_disconnected :: proc(sock: net.TCP_Socket) -> bool {
+	buf: [256]u8
+	peek := transmute(posix.Msg_Flags)(c.int(posix.MSG_PEEK) | MSG_DONTWAIT_LINUX)
+	n := posix.recv(posix.FD(sock), &buf[0], 1, peek)
+	if n == 0 do return true
+	if n < 0 {
+		e := posix.errno()
+		return !(e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR)
+	}
+	// n > 0: stray unread bytes (e.g. a trailing CRLF after the body) sit ahead of a possible FIN and hide it from PEEK.
+	// The request is already parsed and the server uses Connection: close, so discard them to expose the EOF.
+	drain := transmute(posix.Msg_Flags)MSG_DONTWAIT_LINUX
+	for _ in 0 ..< 64 {
+		m := posix.recv(posix.FD(sock), &buf[0], len(buf), drain)
+		if m == 0 do return true
+		if m < 0 {
+			e := posix.errno()
+			return !(e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR)
+		}
+	}
+	return false
+}
+
+@(private = "file")
+PREFILL_CHUNK :: 512
+@(private = "file")
+KEEPALIVE_SECS :: 2.0
+
+// Prefill `toks` (non-multimodal) in PREFILL_CHUNK pieces. Before each chunk it probes the client; after each chunk it
+// appends the finished chunk to prefix_cache (so a retry gets a prefix hit) and, when streaming, sends an SSE comment
+// keepalive if >= KEEPALIVE_SECS passed since the last write. Returns ok=false when the client is gone.
+@(private = "file")
+prefill_chunked :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, rq: Gen_Req, toks: []i32, use_logits: bool,
+                        last_write: ^time.Tick, pick: proc(tok: ^Tokenizer, logits: []f32, p: Sampling_Params) -> i32) -> (next_id: i32, ok: bool) {
+	i := 0
+	for i < len(toks) {
+		if len(toks) > PREFILL_CHUNK && client_disconnected(client) {
+			fmt.eprintfln("serve: client disconnected during prefill (%d/%d tokens done), aborting", i, len(toks))
+			return 0, false
+		}
+		n := min(PREFILL_CHUNK, len(toks) - i)
+		chunk := toks[i:i + n]
+		if use_logits do next_id = pick(tok, be.prefill_logits(be.userdata, chunk), rq.sampling)
+		else do next_id = be.prefill(be.userdata, chunk)
+		append(&prefix_cache, ..chunk)
+		i += n
+		if i < len(toks) && rq.stream && time.duration_seconds(time.tick_since(last_write^)) >= KEEPALIVE_SECS {
+			if _, err := net.send_tcp(client, transmute([]u8)string(": keepalive\n\n")); err != nil {
+				fmt.eprintfln("serve: keepalive send failed during prefill (%d/%d tokens done), aborting", i, len(toks))
+				return 0, false
+			}
+			last_write^ = time.tick_now()
+		}
+	}
+	return next_id, true
+}
+
 @(private = "file")
 generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg: ^Serve_Cfg, rq: Gen_Req, prompt_ids: []i32, spans: []MM_Embed_Span = nil) {
 	req_counter += 1
@@ -1729,6 +1795,29 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 	strings.builder_init(&sp.content, context.temp_allocator)
 	strings.builder_init(&sp.reasoning, context.temp_allocator)
 
+	if client_disconnected(client) {
+		fmt.eprintln("serve: client disconnected before prefill, skipping")
+		return
+	}
+	// Send the SSE headers (and the role chunk) BEFORE prefill so clients do not hit their response-header timeout.
+	last_write := time.tick_now()
+	if rq.stream {
+		hdr := fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%sConnection: close\r\n\r\n", CORS)
+		if _, err := net.send_tcp(client, transmute([]u8)hdr); err != nil {
+			fmt.eprintln("serve: client gone while sending SSE headers, skipping prefill")
+			return
+		}
+		if rq.format == .Chat {
+			sse(&sp, fmt.tprintf(`{{"id":"%s","object":"chat.completion.chunk","created":%d,"model":"%s","choices":[{{"index":0,"delta":{{"role":"assistant","content":null}},"finish_reason":null}}]}}`,
+				sp.id, sp.created, json_escape(cfg.model_name)))
+			if sp.dead {
+				fmt.eprintln("serve: client gone while sending SSE headers, skipping prefill")
+				return
+			}
+		}
+		last_write = time.tick_now()
+	}
+
 	t0 := time.tick_now()
 	next_id: i32
 	cache_hit := 0
@@ -1743,9 +1832,8 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 	if len(spans) == 0 && len(prefix_cache) > 0 && len(prompt_ids) > len(prefix_cache) && slice.equal(prompt_ids[:len(prefix_cache)], prefix_cache[:]) {
 		cache_hit = len(prefix_cache)
 		suffix := prompt_ids[cache_hit:]
-		if use_logits do next_id = pick(tok, be.prefill_logits(be.userdata, suffix), rq.sampling)
-		else do next_id = be.prefill(be.userdata, suffix)
-		append(&prefix_cache, ..suffix)
+		ok: bool
+		if next_id, ok = prefill_chunked(client, tok, be, rq, suffix, use_logits, &last_write, pick); !ok do return
 	} else {
 		be.reset(be.userdata)
 		clear(&prefix_cache)
@@ -1763,16 +1851,16 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 			cache_hit = disk_hit
 			append(&prefix_cache, ..prompt_ids[:disk_hit])
 			suffix := prompt_ids[disk_hit:]
-			if use_logits do next_id = pick(tok, be.prefill_logits(be.userdata, suffix), rq.sampling)
-			else do next_id = be.prefill(be.userdata, suffix)
-			append(&prefix_cache, ..suffix)
+			ok: bool
+			if next_id, ok = prefill_chunked(client, tok, be, rq, suffix, use_logits, &last_write, pick); !ok do return
 		} else {
 			if len(spans) > 0 && be.prefill_embeds != nil {
 				if use_logits && be.prefill_embeds_logits != nil do next_id = pick(tok, be.prefill_embeds_logits(be.userdata, prompt_ids, spans), rq.sampling)
 				else do next_id = be.prefill_embeds(be.userdata, prompt_ids, spans)
-			} else if use_logits do next_id = pick(tok, be.prefill_logits(be.userdata, prompt_ids), rq.sampling)
-			else do next_id = be.prefill(be.userdata, prompt_ids)
-			if len(spans) == 0 do append(&prefix_cache, ..prompt_ids)
+			} else {
+				ok: bool
+				if next_id, ok = prefill_chunked(client, tok, be, rq, prompt_ids, use_logits, &last_write, pick); !ok do return
+			}
 		}
 	}
 	t_pf := time.tick_since(t0)
@@ -1789,18 +1877,15 @@ generate :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg:
 		fmt.eprintfln("serve: kv-cache disk hit %d / %d tokens", disk_hit, len(prompt_ids))
 	}
 
-	if rq.stream {
-		hdr := fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%sConnection: close\r\n\r\n", CORS)
-		_, _ = net.send_tcp(client, transmute([]u8)hdr)
-		if rq.format == .Chat {
-			sse(&sp, fmt.tprintf(`{{"id":"%s","object":"chat.completion.chunk","created":%d,"model":"%s","choices":[{{"index":0,"delta":{{"role":"assistant","content":null}},"finish_reason":null}}]}}`,
-				sp.id, sp.created, json_escape(cfg.model_name)))
-		}
-	}
-
 	gen_n := 0
 	finish := "length"
 	for step in 0 ..< rq.max_tok {
+		if step % 8 == 7 && client_disconnected(client) {
+			fmt.eprintfln("serve: client disconnected during decode (%d tokens generated), aborting", gen_n)
+			sp.dead = true
+			finish = "abort"
+			break
+		}
 		if tok_is_stop(tok, next_id) {finish = "stop"; break}
 		on_piece(&sp, tok_decode_piece(tok, next_id))
 		gen_n += 1
