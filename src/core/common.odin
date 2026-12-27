@@ -59,6 +59,7 @@ Args :: struct {
 	fw_layer_min:   int,    // fw-extract: first layer (--layer-min, -1 = 0)
 	fw_layer_max:   int,    // fw-extract: last layer, inclusive (--layer-max, -1 = n_layer-1)
 	fw_max_pairs:   int,    // fw-extract: use at most N prompts per file (--max-pairs, 0 = all)
+	doctor_url:     string, // doctor: test an already-running server instead of spawning one (--url)
 	parallel:       int,    // serve: concurrent agent slots 1..16 (--parallel / -np), default 1
 }
 

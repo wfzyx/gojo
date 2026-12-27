@@ -13,6 +13,8 @@ usage :: proc() {
 	fmt.eprintln(`gojo - Vulkan LLM & MoE inference engine (Odin + Vulkan)
 usage:
   gojo serve       -m model.gguf [--host 127.0.0.1] [--port 8080] [-c ctx] [--generic] [--mmproj mm.gguf] [--disable-freehands] [-ngl N]
+  gojo doctor      -m model.gguf [-c ctx] [-md draft.gguf] [--generic] [--disable-freehands] [--device N] [-ngl N]  (alias --doctor; spawns serve + E2E smoke test)
+  gojo doctor      --url http://127.0.0.1:9090 [-m model_id]  (test a running server such as llama-swap)
   gojo gen         -m model.gguf [-f prompt.ids | --tokens 1,2,3] [-n 128] [-r 1] [--draft N] [-md draft.gguf] [--generic] [--disable-freehands] [--gemm auto|portable|name] [-ngl N]
   gojo verify-arch -m model.gguf [--tokens 1,2,3 | -f prompt.ids] [-n 32] [--max-kld 0.005] [--min-speedup 1.0]
   gojo kld         -m model.gguf -f base.kld [--chunks N] [--generic] [--pulsar] [--disable-pulsar] [-ngl N]
@@ -86,6 +88,8 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		v := i + 1 < len(args) ? args[i + 1] : ""
 		switch k {
 		case "-m", "--model": a.model = v; i += 1
+		case "--doctor": a.cmd = "doctor"
+		case "--url": a.doctor_url = v; i += 1
 		case "--alias": a.alias = v; i += 1
 		case "--mmproj", "-mmproj": a.mmproj = v; i += 1
 		case "--ctx-size": a.n_ctx = core.atoi(v); i += 1
@@ -154,7 +158,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "batch-test" || a.cmd == "hkv-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
+	ok = a.model != "" || (a.cmd == "doctor" && a.doctor_url != "") || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "batch-test" || a.cmd == "hkv-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
 	return
 }
 
@@ -279,6 +283,7 @@ main :: proc() {
 	core.serve_parallel = a.parallel
 	core.hkv_req = {enabled = a.horizon_kv, budget = a.horizon_kv_budget, refresh = a.horizon_kv_refresh, dir = a.horizon_kv_dir}
 	core.gen_tune_req = {tune = a.tune, no_tune = a.no_tune, refresh = a.tune_refresh}
+	if a.cmd == "doctor" do os.exit(core.cmd_doctor(a)) // before vk_init: the parent never touches Vulkan
 	ctx: core.VkCtx
 	core.vk_init(&ctx, a.device)
 	if a.gemm != "" do ctx.gemm_mode = a.gemm

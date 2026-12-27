@@ -109,6 +109,7 @@ The `--generic` matvec is a vectorized, LDS-staged multi-row + split-K kernel. `
 | `--tune`, `--no-tune`, `--tune-refresh` | generic | per-GPU kernel auto-tuner and its cache |
 | `--pulsar`, `--disable-pulsar` | all | Pulsar `MT12` lossless compression (default ON for `Q4_0`; `--pulsar` adds `Q4_K`) |
 | `--disable-freehands` | all | turn off orthogonal subspace projection (or `GOJO_DISABLE_FREEHANDS=1`) |
+| `doctor` / `--doctor`, `--url URL` | doctor | end-to-end soft-gateway smoke test (see below) |
 | `--horizon-kv` | generic | **opt-in** constant-VRAM tiered KV cache (approximate attention) |
 | `--horizon-kv-budget N` | generic | active GPU KV tokens per full-attention layer (default `1024`) |
 | `--horizon-kv-refresh N` | generic | decode steps between cold-block recall refreshes (default `16`) |
@@ -134,7 +135,12 @@ Self-tests: `fw-test`, `draft-test`, `generic-test`, `quant-test`, `tune-test`, 
 ./build/gojo gen   -m /path/to/model.gguf --generic --tune -n 512
 ./build/gojo gen   -m /path/to/model.gguf --generic --horizon-kv --horizon-kv-budget 1024 -n 512
 
-# 4. Built-in verification & benchmark suites
+# 4. Soft-gateway smoke test: health, /v1/models, chat + clean EOS, thinking, forced tool call + tool-result round-trip, SSE
+#    (spawns `gojo serve` on a free port and tears it down; exit 0 = all pass, 1 = any failure)
+./build/gojo doctor -m /path/to/model.gguf                  # same as: gojo --doctor -m ...
+./build/gojo doctor --url http://127.0.0.1:9090 -m my-model # test a running server (llama-swap, gojo serve)
+
+# 5. Built-in verification & benchmark suites
 ./build/gojo fw-test      # Freehands / Freeweights orthogonal projection
 ./build/gojo quant-test   # GPTQ INT4 + NanoQuant sub-1-bit parity & GB/s
 ./build/gojo tune-test    # Seismic-lite per-GPU auto-tuner & cache
