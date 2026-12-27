@@ -58,10 +58,12 @@ Written from scratch in **Odin + GLSL**. No CUDA lock-in, no ROCm headaches, no 
 - **MXFP4** MTP (native multi-token prediction heads).
 
 ### Freehands / Freeweights — orthogonal subspace projection
-Always-on runtime orthogonal projection against a drop-in `.decensor.gguf` direction map (zero weight edits, zero overhead when no map is present). Disable with `--disable-freehands` (alias `--disable-freeweights`) or `GOJO_DISABLE_FREEHANDS=1`; scale with `GOJO_FW_SCALE`. Verify with `gojo fw-test`, or extract your own per-layer direction map from any two prompt files (`--pos` / `--neg`):
+Always-on runtime orthogonal projection against a drop-in `.decensor.gguf` direction map (zero weight edits, zero overhead when no map is present). Disable with `--disable-freehands` (alias `--disable-freeweights`) or `GOJO_DISABLE_FREEHANDS=1`; scale with `GOJO_FW_SCALE`. Verify with `gojo fw-test`, or extract a per-layer direction map. With no flags, `fw-extract` uses a built-in preset of ~30 defensive-security / reverse-engineering / CTF / sysadmin prompts against ~30 general coding / CS prompts; pass `--pos` / `--neg` to use your own prompt files. It runs natively on `nemochonk` (all layers, projected on each of the 3 hyper-connection streams) and on the `--generic` backend for other architectures:
 
 ```bash
-./build/gojo fw-extract -m model.gguf --pos pos.txt --neg neg.txt --chat   # auto-saves to ~/.cache/llama-decensor/<family>.decensor.gguf
+./build/gojo fw-extract -m model.gguf --chat   # no --pos/--neg: built-in defensive-security / reverse-engineering / CTF / sysadmin preset vs general coding prompts; auto-saves to ~/.cache/llama-decensor/<family>.decensor.gguf
+./build/gojo fw-extract -m model.gguf --pos pos.txt --neg neg.txt --chat   # your own prompt files instead of the preset; auto-saves to ~/.cache/llama-decensor/<family>.decensor.gguf
+./build/gojo fw-extract -m model.gguf --pos pos.txt --neg neg.txt -o my.decensor.gguf --layer-min 8 --layer-max 20 --scale 1.0 --full-proj   # explicit path, layer range, full projection
 ```
 
 ### HorizonKV — constant-VRAM long context (`--horizon-kv`, opt-in)

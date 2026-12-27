@@ -19,8 +19,8 @@ usage:
   gojo specgen     -m target.gguf -md draft.gguf [--prompt TEXT | --prompt-file F [--chat] | --tokens 1,2,3] [-n 256]
   gojo bench       -m model.gguf [-p 512] [-n 128] [-r 5] [-c ctx]
   gojo mem         -m model.gguf [-c ctx]
-  gojo fw-extract  -m model.gguf --pos pos.txt --neg neg.txt [-o out.decensor.gguf] [--layer-min N] [--layer-max N] [--scale 1.0]
-                   [--pos-only | --full-proj] [--chat] [--max-pairs N] [--generic]  (write a freeweights direction map; always uses the generic backend)
+  gojo fw-extract  -m model.gguf [--pos pos.txt --neg neg.txt] [-o out.decensor.gguf] [--layer-min N] [--layer-max N] [--scale 1.0]
+                   [--pos-only | --full-proj] [--chat] [--max-pairs N] [--generic]  (write a freeweights direction map; no --pos/--neg = built-in security/RE preset; native on nemochonk, else generic backend)
   gojo fw-test      (verify freeweights orthogonal subspace projection kernel on GPU)
   gojo draft-test   (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
   gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
@@ -347,7 +347,13 @@ main :: proc() {
 			}
 		}
 	case "fw-test":      core.cmd_fw_test(&ctx)
-	case "fw-extract":   core.cmd_fw_extract(&ctx, a)
+	case "fw-extract":
+		arch, _ := gguf_peek_arch(a.model)
+		if arch == "nemochonk" && !a.generic {
+			models.cmd_nemochonk_fw_extract(&ctx, a)
+		} else {
+			core.cmd_fw_extract(&ctx, a)
+		}
 	case "draft-test":   core.cmd_draft_test(&ctx)
 	case "generic-test": core.cmd_generic_test(&ctx)
 	case "pulsar-test":  core.cmd_pulsar_test(&ctx)

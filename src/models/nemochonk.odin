@@ -171,6 +171,8 @@ NemoChonkModel :: struct {
 	tok_embd, output:               core.GenMat,
 	hc_head_read, output_norm:      u32,
 	fw:                             core.FreeWeights,
+	cap:                            core.Buffer, // fw-extract: host [n_layer][3][n_embd] f32, last token's 3 hyper-connection streams after each layer
+	cap_on:                         bool,        // record `cap` in nc_record (off by default: no extra commands recorded)
 
 	weights, acts, kvbuf, params, io: core.Buffer,
 	grids:                           core.Buffer, // IQ lookup tables (BDA), see nemochonk_dq.glsl
@@ -836,6 +838,7 @@ nemochonk_load :: proc(ctx: ^core.VkCtx, path: string, n_ctx_req: int, ubatch_re
 }
 
 nemochonk_destroy :: proc(m: ^NemoChonkModel) {
+	if m.cap.size > 0 do core.buffer_destroy(m.ctx, &m.cap)
 	ctx := m.ctx
 	vk.DeviceWaitIdle(ctx.device)
 	core.buffer_destroy(ctx, &m.weights)
@@ -1531,6 +1534,15 @@ nc_record :: proc(m: ^NemoChonkModel, cb: vk.CommandBuffer, M: u32, logit_from: 
 		for s in 0 ..< u32(3) {
 			core.freeweights_apply(&m.fw, cb, m.ctx, il, a.streams + s * D, 3 * D, M)
 		}
+		if m.cap_on {
+			core.cmd_barrier(cb)
+			rg := vk.BufferCopy{
+				srcOffset = vk.DeviceSize((u64(a.streams) + u64(M - 1) * 3 * u64(D)) * 4),
+				dstOffset = vk.DeviceSize(u64(il) * 3 * u64(D) * 4),
+				size      = vk.DeviceSize(3 * u64(D) * 4),
+			}
+			vk.CmdCopyBuffer(cb, m.acts.buf, m.cap.buf, 1, &rg)
+		}
 	}
 
 	has_logits := logit_from >= 0 && logit_from < int(M)
@@ -1888,6 +1900,47 @@ cmd_nemochonk_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		fmt.eprintfln("rep %d: pp%d %.1f t/s (%.2fs) | tg%d %.2f t/s (%.2fs)",
 			rep, len(prompt), f64(len(prompt)) / max(dt_pf, 1e-9), dt_pf, len(out), f64(len(out)) / max(dt_gen, 1e-9), dt_gen)
 	}
+}
+
+// ---------------------------------------------------------------- fw-extract
+
+// Capture convention: the projection (freeweights_apply) runs on each of the 3 hyper-connection streams with the
+// same direction, exactly like qwen4exp does for its QX_HC streams. So the captured vector is the MEAN of the 3
+// streams of the last prompt token after layer il, and the derived direction projects out of every stream.
+@(private = "file")
+nc_fw_capture :: proc(user: rawptr, ids: []i32, out: []f32) -> bool {
+	m := cast(^NemoChonkModel)user
+	nemochonk_reset(m)
+	for off := 0; off < len(ids); off += int(m.ubatch) {
+		nemochonk_forward(m, ids[off:min(off + int(m.ubatch), len(ids))], -1) // no logits needed
+	}
+	D := int(m.n_embd)
+	cap := (cast([^]f32)m.cap.mapped)[:int(m.n_layer) * 3 * D]
+	for il in 0 ..< int(m.n_layer) {
+		r := cap[il * 3 * D:][:3 * D]
+		for i in 0 ..< D do out[il * D + i] = (r[i] + r[D + i] + r[2 * D + i]) * (1.0 / 3.0)
+	}
+	return true
+}
+
+// Run `gojo fw-extract` natively on NemoChonk: loads the model with freeweights off, captures every prompt's
+// per-layer residual and writes `.decensor.gguf` (direction.1 .. direction.n_layer).
+nemochonk_fw_extract :: proc(ctx: ^core.VkCtx, a: core.Args, pos_ids, neg_ids: [dynamic][dynamic]i32, family: string) {
+	longest := 0
+	for ids in pos_ids do longest = max(longest, len(ids))
+	for ids in neg_ids do longest = max(longest, len(ids))
+	core.freeweights_disabled = true
+	m, ok := nemochonk_load(ctx, a.model, longest + 16, a.ubatch_set ? a.ubatch : 0, a.cache_mib)
+	if !ok {fmt.eprintln("fw-extract: nemochonk: failed to load", a.model); os.exit(1)}
+	defer nemochonk_destroy(&m)
+	m.cap = core.buffer_create(ctx, int(m.n_layer) * 3 * int(m.n_embd) * 4, .Host)
+	m.cap_on = true
+	core.fw_extract_run(a, NC_ARCH, family, int(m.n_embd), int(m.n_layer), pos_ids, neg_ids, nc_fw_capture, &m)
+}
+
+cmd_nemochonk_fw_extract :: proc(ctx: ^core.VkCtx, a: core.Args) {
+	pos_ids, neg_ids, _ := core.fw_prepare_prompts(a)
+	nemochonk_fw_extract(ctx, a, pos_ids, neg_ids, core.fw_family(a.model))
 }
 
 // KL divergence against a llama-perplexity --kl-divergence-base file, scoring the second half of each chunk.

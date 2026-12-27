@@ -37,6 +37,7 @@ FreeWeights :: struct {
 	loaded:   bool,
 	path:     string,
 	scale:    f32,
+	scale_set: bool, // scale came from the CLI or GOJO_FW_SCALE (overrides the file's decensor.scale)
 	pos_only: bool,
 	n_embd:   u32,
 	n_layer:  u32,
@@ -154,6 +155,16 @@ fw_try_load :: proc(fw: ^FreeWeights, path: string, arch: string, n_embd, n_laye
 		if !matched do return false
 	}
 
+	// Settings written by `gojo fw-extract`. The scale from the file applies only when neither
+	// --scale/scale_override nor GOJO_FW_SCALE set one; pos_only can only turn the mode on.
+	if po, has := g.kv["decensor.pos_only"]; has {
+		if b, is_b := po.(bool); is_b && b do fw.pos_only = true
+	}
+	if !fw.scale_set {
+		if sc, has := g.kv["decensor.scale"]; has {
+			if f, is_f := sc.(f64); is_f do fw.scale = f32(f)
+		}
+	}
 	// Optional mode hint
 	if mh, has := g.kv["controlvector.mode_hint"]; has {
 		if s, is_s := mh.(string); is_s && s == "project-pos" do fw.pos_only = true
@@ -201,9 +212,9 @@ freeweights_init :: proc(fw: ^FreeWeights, model_path: string, g: ^GGUF_File, ar
 		return
 	}
 	fw.scale = 1.0
-	if scale_override >= 0 do fw.scale = scale_override
+	if scale_override >= 0 {fw.scale = scale_override; fw.scale_set = true}
 	if env := os.get_env("GOJO_FW_SCALE", context.temp_allocator); env != "" {
-		if v, ok := strconv.parse_f32(env); ok do fw.scale = v
+		if v, ok := strconv.parse_f32(env); ok {fw.scale = v; fw.scale_set = true}
 	}
 	if os.get_env("GOJO_FW_POS_ONLY", context.temp_allocator) == "1" do fw.pos_only = true
 	if fw.scale == 0 do return
