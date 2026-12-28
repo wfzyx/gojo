@@ -1001,6 +1001,12 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	m.draft_vocab = u32(min(65536, m.n_vocab))
 	if v := os.get_env("GOJO_DRAFT_VOCAB", context.temp_allocator); v != "" do m.draft_vocab = u32(clamp(core.atoi(v), 256, m.n_vocab)) &~ 63
 	if v := os.get_env("GOJO_MV_GRID", context.temp_allocator); v != "" do QX_MV_GRID = u32(core.atoi(v))
+	if v := os.get_env("GOJO_SM", context.temp_allocator); v != "" do QX_SM = v != "0"
+	if v := os.get_env("GOJO_SM_NT", context.temp_allocator); v != "" do QX_SM_NT = u32(clamp(core.atoi(v), 32, 256)) &~ 31
+	if v := os.get_env("GOJO_SM_FN", context.temp_allocator); v != "" do QX_SM_FN = u32(clamp(core.atoi(v), 1, 4))
+	if v := os.get_env("GOJO_SM_KU", context.temp_allocator); v != "" do QX_SM_KU = u32(clamp(core.atoi(v), 1, 8))
+	if v := os.get_env("GOJO_SM_MIN_T", context.temp_allocator); v != "" do QX_SM_MIN_T = u32(clamp(core.atoi(v), 1, 8))
+	if v := os.get_env("GOJO_SM_MIN_N", context.temp_allocator); v != "" do QX_SM_MIN_N = u32(core.atoi(v))
 	if v := os.get_env("GOJO_GU_NT", context.temp_allocator); v != "" do QX_GU_NT = u32(clamp(core.atoi(v), 1, 8))
 	if v := os.get_env("GOJO_DN_NT", context.temp_allocator); v != "" do QX_DN_NT = u32(clamp(core.atoi(v), 1, 8))
 	qx_pipelines(m)
@@ -1580,9 +1586,46 @@ QX_GU_NT: u32 = 1 // GOJO_GU_NT / GOJO_DN_NT: verify tokens one expert-matvec wo
 QX_DN_NT: u32 = 1
 QX_MV_XS_MAX: u32 = 12288 // GOJO_MV_XS: most x values (all columns) kept in shared memory
 
+QX_SM: bool = true // GOJO_SM=0: verify-step dense matrices stay on the scalar matvec
+QX_SM_NT: u32 = 64 // GOJO_SM_NT: threads of a small-M tile workgroup (32 per warp, warps split the columns)
+QX_SM_KU: u32 = 4 // GOJO_SM_KU: K chunks of 32 per loop iteration (1, 2, 4, 8)
+QX_SM_FN: u32 = 1 // GOJO_SM_FN: 16-column fragments per warp
+QX_SM_MIN_T: u32 = 4 // GOJO_SM_MIN_T: fewest token frames on the tensor-core path (the matvec is as fast at 2)
+QX_SM_MIN_N: u32 = 512 // GOJO_SM_MIN_N: narrower matrices stay on the matvec
+QX_SM_TYPES :: [?]u32{1, 8, 12, 13, 14, 30}
+
+// Small-M tensor-core path: a dense matrix over 2 .. QX_TMAX token frames (f32 frames at row stride in_cs)
+qx_sm_ok :: proc(m: ^QxModel, W: QMat, mode, in_off, in_cs, nt: u32, rotated: bool) -> bool {
+	if !QX_SM || !m.ctx.coopmat || nt < QX_SM_MIN_T || nt > QX_TMAX || mode != QX_MV_MODE_DENSE || rotated do return false
+	if W.N < QX_SM_MIN_N || W.K % 256 != 0 || in_off % 4 != 0 || in_cs % 4 != 0 do return false
+	for t in QX_SM_TYPES do if t == W.type do return true
+	return false
+}
+
+@(private = "file")
+mm_small_pipe :: proc(m: ^QxModel, type: u32) -> core.Pipeline {
+	b := &m.pf
+	key := u64(type) << 32 | 1 << 62
+	if p, ok := b.mm[key]; ok do return p
+	p := qx_pipe(m.ctx, fmt.aprintf("sm_t%d", type), SPV_QX_MM, {0, 0, 1, type, 1, QX_SM_NT, QX_SM_FN, 0, type, 1, QX_SM_KU}, 32)
+	b.mm[key] = p
+	return p
+}
+
 // Dense matvec over nt token columns (column n: input in_off + n * in_cs, output out_off + n * out_cs, gate
 // mul_off + n * mul_cs): out[r] = epi(scale * W[r] x) (MODE 0) or silu(W[r] x) * W[r + N] x (MODE 1, N = rows / 2).
 qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off: u32, scale: f32 = 1, n_silu: u32 = 0, mul_off: u32 = 0xFFFFFFFF, nt: u32 = 1, in_cs: u32 = 0, out_cs: u32 = 0, mul_cs: u32 = 0, bar := true, rotated := false) {
+	if qx_sm_ok(m, W, mode, in_off, in_cs, nt, rotated) {
+		// verify steps (T = 2 .. 8): one tensor-core tile of all token frames, the weights stream once
+		fn, nt_w := QX_SM_FN, QX_SM_NT
+		push := [24]u32{u32(W.addr), u32(W.addr >> 32), nt, W.N, W.K, in_off, in_cs, out_off, out_cs, 0, 0, n_silu, W.a, W.b, W.c, W.d, 0, 0, 0, 0, core.f32w(scale), mul_off, mul_cs, 0}
+		bn := 16 * fn * (nt_w / 32)
+		pipe := mm_small_pipe(m, W.type)
+		if core.prof.enabled do pipe.name = fmt.aprintf("%s_K%d_N%d", pipe.name, W.K, W.N)
+		core.cmd_dispatch(cb, m.ctx, pipe, (W.N + bn - 1) / bn, 1, 1, push[:])
+		if bar do core.cmd_barrier(cb)
+		return
+	}
 	if nt > QX_MV_NMAX && mode == QX_MV_MODE_DENSE {
 		// RADV's compiler divides by zero on the NT 6 .. 8 specialisations (register demand): two column groups
 		h := (nt + 1) / 2
@@ -2832,7 +2875,7 @@ mm_pipe :: proc(m: ^QxModel, type, epi, mode, fm: u32, type1: u32 = 0) -> core.P
 	is_iq :: proc(t: u32) -> bool {return t == 16 || t == 17 || t == 18 || t == 21 || t == 22}
 	is_gsq :: proc(t: u32) -> bool {return t == 2 || t == 10 || t == 11 || t == 20 || t == 42 || t == 43}
 	spv := (is_iq(type) || (epi == 2 && is_iq(t1))) ? SPV_QX_MM_IQ : (is_gsq(type) || (epi == 2 && is_gsq(t1))) ? SPV_QX_MM_GSQ : SPV_QX_MM
-	p := qx_pipe(m.ctx, fmt.aprintf("pf_mm_t%d%s_e%d%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", epi, mode == 1 ? "_exp" : ""), spv, {epi, b.acc16, 2, type, fm, 128, 4, mode, t1}, 32)
+	p := qx_pipe(m.ctx, fmt.aprintf("pf_mm_t%d%s_e%d%s", type, t1 != type ? fmt.tprintf("u%d", t1) : "", epi, mode == 1 ? "_exp" : ""), spv, {epi, b.acc16, 2, type, fm, 128, 4, mode, t1, 0, 1}, 32)
 	b.mm[key] = p
 	return p
 }
