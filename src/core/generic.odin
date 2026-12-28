@@ -204,7 +204,22 @@ GenModel :: struct {
 	hkv:          ^HkvState, // non-nil: opt-in HorizonKV tiered KV cache (horizon_kv.odin)
 	batch:        ^GenBatch, // shared-prefix multi-agent state (generic_batch.odin); nil until generic_batch_init
 	dory:         ^Dory2, // non-nil: arch dory2 CPU path (generic_dory2.odin); all GPU members above stay unused
+	// Multi-GPU layer-split (pipeline parallel, --devices): one GenModel per device; this one computes layers [lay_lo, lay_end).
+	lay_lo, lay_end: u32,   // layer range of this model (single device: 0 .. n_gpu)
+	pp_stage:     bool,     // this model is one stage of a pipeline (loads only its layers; n_gpu == n_layer)
+	pp_embd:      bool,     // stage embeds tokens (first stage)
+	pp_tail:      bool,     // stage runs output norm + lm_head (last stage)
+	pp_in:        []f32,    // hidden state [M, n_embd] handed over by the previous stage (non-first stages)
+	pp:           ^GenPP,   // head model only: all stages (pp.st[0] == this model)
 }
+
+GenPP :: struct {
+	st: []^GenModel,
+}
+
+// Set by main from --devices / --tensor-split (more than one device => layer-split).
+gen_pp_devs:      [dynamic]^VkCtx
+gen_tensor_split: [dynamic]f32
 
 @(private = "file")
 GenMV_PC :: struct {
@@ -465,11 +480,13 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 	if !dry do uploader_flush(m.ctx, &p.up)
 
 	// Phase 2: Pack large quantized weight matrices (addressed via 64-bit BDA, no 4 GiB limit).
-	m.tok_embd = gen_pk_raw(p, gguf_tensor(g, "token_embd.weight"), dry)
+	need_embd := !m.pp_stage || m.pp_embd
+	need_out := !m.pp_stage || m.pp_tail
+	if need_embd do m.tok_embd = gen_pk_raw(p, gguf_tensor(g, "token_embd.weight"), dry)
 	if ot := gen_opt_t(g, "output.weight"); ot != nil {
-		m.output = gen_pk_raw(p, ot, dry)
-	} else {
-		m.output = m.tok_embd // tied embeddings
+		if need_out do m.output = gen_pk_raw(p, ot, dry)
+	} else if need_out {
+		m.output = need_embd ? m.tok_embd : gen_pk_raw(p, gguf_tensor(g, "token_embd.weight"), dry) // tied embeddings
 	}
 
 	for il in 0 ..< int(m.n_layer) {
@@ -509,7 +526,7 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 				gen_load_moe_experts(g, il, m.n_expert, L)
 			}
 			if !dry do uploader_flush(m.ctx, &p.up)
-		} else if !dry {
+		} else if !dry && !m.pp_stage {
 			// CPU-resident dense layer: zero-copy pointers into GGUF mmap
 			L.h_attn_norm = gen_tensor_to_f32(gguf_tensor(g, tn(il, "attn_norm.weight")))
 			L.h_ffn_norm = gen_tensor_to_f32(gguf_tensor(g, tn(il, "ffn_norm.weight")))
@@ -650,7 +667,9 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	}
 
 	// Decide GPU vs CPU dense layer-split (-ngl: -1 = auto-fit in VRAM minus 1.5 GiB reserve)
-	if gpu_layers >= 0 {
+	if m.pp_stage {
+		m.n_gpu = m.n_layer // every layer of the stage lives in this device's VRAM; other stages' layers are simply absent
+	} else if gpu_layers >= 0 {
 		m.n_gpu = u32(min(gpu_layers, int(m.n_layer)))
 	} else {
 		vram := vk_vram_bytes(ctx)
@@ -670,7 +689,12 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 		}
 		m.n_gpu = ng
 	}
-	for il in 0 ..< int(m.n_layer) do m.layers[il].on_gpu = u32(il) < m.n_gpu
+	if m.pp_stage {
+		for il in 0 ..< int(m.n_layer) do m.layers[il].on_gpu = u32(il) >= m.lay_lo && u32(il) < m.lay_end
+	} else {
+		for il in 0 ..< int(m.n_layer) do m.layers[il].on_gpu = u32(il) < m.n_gpu
+		m.lay_lo, m.lay_end = 0, m.n_gpu
+	}
 
 	freeweights_init(&m.fw, path, g, m.arch, m.n_embd, m.n_layer)
 
@@ -702,12 +726,14 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 
 	// KV cache (f16): GPU layers in kvbuf, CPU layers in host RAM
 	hkv_ok := false
-	if hkv_req.enabled {
+	if hkv_req.enabled && !m.pp_stage {
 		m.hkv_cfg = hkv_make_cfg(hkv_req.budget, hkv_req.refresh, hkv_req.dir)
 		hkv_ok = hkv_eligible(m, n_ctx)
 	}
 	kvo: u32 = 0
 	for &L in m.layers {
+		if L.is_attn do L.kv_cap = (L.is_swa && m.swa_window > 0) ? min(m.swa_window + m.ubatch, n_ctx) : n_ctx
+		if m.pp_stage && !L.on_gpu do continue
 		if L.is_attn {
 			L.kv_cap = (L.is_swa && m.swa_window > 0) ? min(m.swa_window + m.ubatch, n_ctx) : n_ctx
 			if hkv_ok && L.on_gpu && !(L.is_swa && m.swa_window > 0) {
@@ -767,7 +793,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	a.fgate = A(&o, M * m.n_ff)
 	a.fup = A(&o, M * m.n_ff)
 	a.fh = A(&o, M * m.n_ff)
-	a.logits = A(&o, M * m.n_vocab)
+	a.logits = A(&o, (!m.pp_stage || m.pp_tail) ? M * m.n_vocab : 0)
 	if m.qx_rank > 0 do m.qx_t = A(&o, M * m.qx_rank * QX_KSPLIT_MAX)
 	if split := gen_tune_prepare(m); split > 0 do m.tune.split_off = A(&o, split)
 	for &L in m.layers {
@@ -786,7 +812,8 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	m.acts = buffer_create(ctx, int(o) * 4, .Device, bda = m.acts_bda || m.gemm.mt12.active)
 	if m.gemm.mt12.active do m.gemm.mt12.acts_addr = buffer_address(ctx, m.acts)
 	m.params = buffer_create(ctx, 16 + int(M) * 4 + 256, .Device_Host)
-	m.io = buffer_create(ctx, int(M * m.n_vocab) * 4, .Host)
+	io_floats := (!m.pp_stage || m.pp_tail) ? M * m.n_vocab : M * m.n_embd
+	m.io = buffer_create(ctx, max(int(io_floats), int(M * m.n_embd)) * 4, .Host)
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 
 	if m.use_gemm do gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true, exact = true)
@@ -799,7 +826,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	m.p_attn = pipeline_create(ctx, "generic_attn", SPV_GEN_ATTN)
 	gen_tune_init(m, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	freeweights_pipeline(&m.fw, ctx)
-	engram_maybe_init(&m.engram, ctx, path, m.n_embd, ubatch)
+	if !m.pp_stage do engram_maybe_init(&m.engram, ctx, path, m.n_embd, ubatch)
 	m.work_cb = cmd_alloc(ctx)
 	if hkv_ok do hkv_init(m)
 	generic_reset(m)
@@ -808,6 +835,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 
 generic_reset :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_reset(m); return}
+	if m.pp != nil do for st in m.pp.st[1:] do generic_reset(st)
 	snap_invalidate(&m.snap)
 	engram_reset(&m.engram)
 	m.pos = 0
@@ -1164,6 +1192,12 @@ gen_cpu_layer :: proc(m: ^GenModel, il: int, M: int) {
 // `spans` (optional) replace the token-embedding rows of positions [span.pos, span.pos + n_toks) with
 // precomputed continuous embeddings (multimodal); `tok_base` is the prompt index of toks[0].
 generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM_Embed_Span = nil, tok_base: int = 0) -> []f32 {
+	if m.pp != nil do return gen_pp_forward(m, toks, all_logits, spans, tok_base)
+	return generic_forward_stage(m, toks, all_logits, spans, tok_base)
+}
+
+// One stage's forward (the whole model when there is a single device).
+generic_forward_stage :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM_Embed_Span = nil, tok_base: int = 0) -> []f32 {
 	if m.dory != nil do return dory2_forward(m, toks, all_logits)
 	if m.hkv != nil && !m.hkv.in_chunk {
 		if len(spans) > 0 do fmt.eprintln("hkv: multimodal embedding spans are not supported with --horizon-kv; ignoring them")
@@ -1186,9 +1220,19 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 	cmd_begin(c, cb, true)
 
 	// 1. Token embeddings -> a.x [M, n_embd] (with optional arch embed_scale / embd_norm)
+	if m.pp_stage && !m.pp_embd {
+		// pipeline stage > 0: the hidden state arrives through the host-visible staging buffer
+		n_x := int(M * m.n_embd)
+		copy(slice.reinterpret([]f32, m.io.mapped[:n_x * 4]), m.pp_in[:n_x])
+		rg := vk.BufferCopy{srcOffset = 0, dstOffset = vk.DeviceSize(a.x * 4), size = vk.DeviceSize(n_x * 4)}
+		vk.CmdCopyBuffer(cb, m.io.buf, m.acts.buf, 1, &rg)
+		ub := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.SHADER_READ}}
+		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &ub, 0, nil, 0, nil)
+	} else {
 	gen_mv(m, cb, m.tok_embd, 0, a.x, M, mode = 1, scale = m.quirks.embed_scale)
 	if m.quirks.embd_norm {
 		gen_rmsnorm(m, cb, a.x, a.x, 0xFFFFFFFF, m.n_embd, M)
+	}
 	}
 	// 1b. Multimodal: overwrite placeholder rows of a.x with the encoder embeddings (staged via the host io buffer,
 	// then copied on-GPU; layers on GPU or CPU/hybrid both read a.x afterwards).
@@ -1214,7 +1258,7 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 
 	// 2a. GPU-resident layers [0 .. n_gpu - 1]
 	engram_prepare(&m.engram, toks)
-	for il in 0 ..< int(m.n_gpu) {
+	for il in int(m.lay_lo) ..< int(m.lay_end) {
 		if m.engram.enabled && il == m.engram.inj_layer do engram_record_dump(&m.engram, cb, a.x, M, 0)
 		L := &m.layers[il]
 		gen_rmsnorm(m, cb, a.x, a.xn, L.attn_norm, m.n_embd, M)
@@ -1377,6 +1421,20 @@ generic_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM
 		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &ub, 0, nil, 0, nil)
 	}
 
+	// 2c. Pipeline stage without the lm_head: hand the hidden state to the next stage through the staging buffer
+	if m.pp_stage && !m.pp_tail {
+		n_x := int(M * m.n_embd)
+		cmd_barrier(cb)
+		rg := vk.BufferCopy{srcOffset = vk.DeviceSize(a.x * 4), dstOffset = 0, size = vk.DeviceSize(n_x * 4)}
+		vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &rg)
+		hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.HOST_READ}}
+		vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
+		cmd_end(cb)
+		submit_wait(c, cb)
+		m.pos += M
+		return slice.reinterpret([]f32, m.io.mapped[:n_x * 4])
+	}
+
 	// 3. Output norm + LM head
 	if all_logits {
 		gen_rmsnorm(m, cb, a.x, a.xn, m.output_norm, m.n_embd, M)
@@ -1440,6 +1498,12 @@ gen_parse_prompt :: proc(a: Args) -> [dynamic]i32 {
 // Snapshot / restore ShortConv rolling state for lossless speculative verify rollback.
 @(private = "file")
 generic_save_state :: proc(m: ^GenModel, restore: bool) {
+	gen_save_state_one(m, restore)
+	if m.pp != nil do for st in m.pp.st[1:] do gen_save_state_one(st, restore)
+}
+
+@(private = "file")
+gen_save_state_one :: proc(m: ^GenModel, restore: bool) {
 	if m.l_cache <= 1 do return
 	sz := vk.DeviceSize(m.n_embd * (m.l_cache - 1) * 4)
 	cb := m.work_cb
@@ -1462,8 +1526,108 @@ generic_save_state :: proc(m: ^GenModel, restore: bool) {
 	if any_sc do submit_wait(m.ctx, cb)
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Multi-GPU layer-split (pipeline parallel).  One GenModel (= one stage) per device; stage s computes the contiguous layer
+// range [bounds[s], bounds[s+1]).  The first stage embeds, the last stage runs the output norm + lm_head, and only the
+// [M, n_embd] f32 hidden state crosses a stage boundary (device -> host-visible staging -> next device).
+// The single-device path never touches any of this: `m.pp` stays nil.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Layer boundaries (len N + 1) for N devices; weights default to each device's VRAM.
+gen_pp_plan :: proc(n_layer: int, devs: []^VkCtx, weights: []f32) -> []int {
+	n := len(devs)
+	w := make([]f64, n, context.temp_allocator)
+	tot: f64 = 0
+	for i in 0 ..< n {
+		w[i] = len(weights) == n ? f64(weights[i]) : f64(vk_vram_bytes(devs[i]))
+		tot += w[i]
+	}
+	b := make([]int, n + 1)
+	cum: f64 = 0
+	for i in 1 ..< n {
+		cum += w[i - 1]
+		v := int(math.round(f64(n_layer) * cum / tot))
+		b[i] = clamp(v, b[i - 1] + 1, n_layer - (n - i))
+	}
+	b[n] = n_layer
+	return b
+}
+
+gen_load_any :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch: u32, gpu_layers: int = -1, threads: int = 0) -> bool {
+	if len(gen_pp_devs) > 1 && gen_pp_devs[0] == ctx do return generic_load_pp(m, gen_pp_devs[:], path, n_ctx, ubatch, gpu_layers, threads)
+	return generic_load(m, ctx, path, n_ctx, ubatch, gpu_layers, threads)
+}
+
+generic_load_pp :: proc(m: ^GenModel, devs: []^VkCtx, path: string, n_ctx: u32, ubatch: u32, gpu_layers: int, threads: int) -> bool {
+	N := len(devs)
+	g, ok := gguf_open(path)
+	if !ok do return false
+	arch := "?"
+	if v, has := g.kv["general.architecture"]; has do arch = strings.clone(v.(string), context.temp_allocator)
+	n_layer := int(gguf_u(&g, fmt.tprintf("%s.block_count", arch)))
+	gguf_close(&g)
+	switch {
+	case arch == "dory2":    fmt.eprintln("generic: --devices (layer-split) does not support arch dory2"); return false
+	case n_layer < N:        fmt.eprintfln("generic: --devices needs at least one layer per device (%d layers, %d devices)", n_layer, N); return false
+	case m.mat_hook != nil:  fmt.eprintln("generic: --devices does not support a matmul hook backend"); return false
+	case hkv_req.enabled:    fmt.eprintln("generic: --devices does not support --horizon-kv"); return false
+	}
+	for d in devs[1:] {
+		if d.props.vendorID != devs[0].props.vendorID || d.props.driverVersion != devs[0].props.driverVersion {
+			fmt.eprintln("generic: --devices needs devices of one vendor / driver (device-level entry points are shared)")
+			return false
+		}
+	}
+	if gpu_layers >= 0 do fmt.eprintln("generic: -ngl is ignored with --devices (all layers live on the GPUs)")
+	bounds := gen_pp_plan(n_layer, devs, gen_tensor_split[:])
+	defer delete(bounds)
+
+	st := make([]^GenModel, N)
+	st[0] = m
+	for s in 0 ..< N {
+		sm := m
+		if s > 0 {
+			sm = new(GenModel)
+			sm.use_gemm, sm.ubatch_cap, sm.acts_bda = m.use_gemm, m.ubatch_cap, m.acts_bda
+			st[s] = sm
+		}
+		sm.pp_stage = true
+		sm.pp_embd = s == 0
+		sm.pp_tail = s == N - 1
+		sm.lay_lo, sm.lay_end = u32(bounds[s]), u32(bounds[s + 1])
+		fmt.eprintfln("generic: stage %d/%d on %s: layers [%d, %d)%s%s", s, N, devs[s].device_name, bounds[s], bounds[s + 1], sm.pp_embd ? " +embed" : "", sm.pp_tail ? " +lm_head" : "")
+		if !generic_load(sm, devs[s], path, n_ctx, ubatch, -1, threads) {
+			for x in st[1:s] do if x != nil {generic_destroy(x); free(x)}
+			if s > 0 do generic_destroy(m)
+			delete(st)
+			return false
+		}
+	}
+	m.pp = new(GenPP)
+	m.pp.st = st
+	return true
+}
+
+@(private = "file")
+gen_pp_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM_Embed_Span, tok_base: int) -> []f32 {
+	pos0 := m.pos // callers roll `m.pos` back for speculative verify; every stage follows the head
+	x := generic_forward_stage(m, toks, false, spans, tok_base)
+	for st in m.pp.st[1:] {
+		st.pos = pos0
+		st.pp_in = x
+		x = generic_forward_stage(st, toks, all_logits)
+	}
+	return x
+}
+
 generic_destroy :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_destroy(m); return}
+	if m.pp != nil {
+		for st in m.pp.st[1:] {generic_destroy(st); free(st)}
+		delete(m.pp.st)
+		free(m.pp)
+		m.pp = nil
+	}
 	snap_destroy(m.ctx, &m.snap)
 	generic_batch_destroy(m)
 	hkv_destroy(m)
@@ -1488,7 +1652,7 @@ generic_parse_prompt :: proc(a: Args) -> [dynamic]i32 {
 generic_verify_ref :: proc(ctx: ^VkCtx, a: Args, prompt: []i32, n_gen: int) -> (ref_toks: []i32, ref_logits: []f32, gen_tps: f64, n_vocab: int, ok: bool) {
 	n_ctx := a.n_ctx > 0 ? a.n_ctx : max(len(prompt) + n_gen + 16, 512)
 	m: GenModel
-	if !generic_load(&m, ctx, a.model, u32(n_ctx), u32(a.ubatch), a.gpu_layers, a.threads) do return
+	if !gen_load_any(&m, ctx, a.model, u32(n_ctx), u32(a.ubatch), a.gpu_layers, a.threads) do return
 	defer generic_destroy(&m)
 
 	V := int(m.n_vocab)
@@ -1530,7 +1694,7 @@ generic_prefill_embeds :: proc(g: ^GenModel, toks: []i32, spans: []MM_Embed_Span
 // allocated on first use; the result lives in the temp allocator. The caller resets the backend afterwards.
 generic_prefill_hidden :: proc(m: ^GenModel, toks: []i32, layer: int, all_tokens: bool) -> (hidden: []f32, n_toks: int, ok: bool) {
 	n := len(toks)
-	if n == 0 || layer >= int(m.n_layer) do return
+	if n == 0 || layer >= int(m.n_layer) || m.pp != nil do return
 	il := layer < 0 ? int(m.n_layer) - 1 : layer
 	D := int(m.n_embd)
 	if m.cap.size == 0 do m.cap = buffer_create(m.ctx, int(m.n_layer) * D * 4, .Host)
@@ -1556,7 +1720,7 @@ cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args, mm: ServeMM = {}) {
 	if !tokenizer_load(&tok, a.model) do return
 	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : 4096)
 	m: GenModel
-	if !generic_load(&m, ctx, a.model, n_ctx, u32(a.ubatch), a.gpu_layers, a.threads) do return
+	if !gen_load_any(&m, ctx, a.model, n_ctx, u32(a.ubatch), a.gpu_layers, a.threads) do return
 	be := ServeBackend{
 		userdata = &m,
 		reset    = proc(ud: rawptr) {generic_reset((^GenModel)(ud))},
@@ -1616,13 +1780,13 @@ cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args, mm: ServeMM = {}) {
 			be.rewind = proc(ud: rawptr, new_pos: int) -> bool {return generic_rewind((^GenModel)(ud), new_pos)}
 		}
 	}
-	if m.hkv == nil { // snapshots / shared-prefix batching need the full per-position KV
+	if m.hkv == nil && m.pp == nil { // snapshots / shared-prefix batching need the full per-position KV
 		be.kv_save = generic_kv_save
 		be.kv_load = generic_kv_load
 		be.kv_fp = generic_kv_fingerprint(&m)
 	}
 	// --parallel N: shared-prefix multi-agent batch hooks (dense / ShortConv models fully on the GPU)
-	if serve_parallel > 1 && m.hkv == nil && generic_batch_init(&m, u32(serve_parallel), u32(min(int(n_ctx), 1024))) {
+	if serve_parallel > 1 && m.hkv == nil && m.pp == nil && generic_batch_init(&m, u32(serve_parallel), u32(min(int(n_ctx), 1024))) {
 		be.batch_max = serve_parallel
 		be.batch_prefill_prefix = proc(ud: rawptr, prefix: []i32) -> bool {return generic_batch_prefill_prefix((^GenModel)(ud), prefix)}
 		be.batch_step = proc(ud: rawptr, toks: []i32, out: []f32) -> bool {return generic_batch_step((^GenModel)(ud), toks, out)}
@@ -1636,7 +1800,7 @@ cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {
 	defer delete(prompt)
 	n_ctx := a.n_ctx > 0 ? a.n_ctx : max(len(prompt) + a.n_gen + 16, 512)
 	m: GenModel
-	if !generic_load(&m, ctx, a.model, u32(n_ctx), u32(a.ubatch), a.gpu_layers, a.threads) do return
+	if !gen_load_any(&m, ctx, a.model, u32(n_ctx), u32(a.ubatch), a.gpu_layers, a.threads) do return
 
 	t_pf := time.now()
 	logits: []f32
@@ -1646,6 +1810,12 @@ cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {
 	}
 	pf_ms := time.duration_milliseconds(time.since(t_pf))
 
+	// GOJO_GEN_LOGDUMP=<file>: raw f32 logits of the prefill token and of every plain decode step (parity checks)
+	dump_path := os.get_env("GOJO_GEN_LOGDUMP", context.temp_allocator)
+	dump: [dynamic]u8
+	defer delete(dump)
+	dump_add :: proc(d: ^[dynamic]u8, lg: []f32) {append(d, ..slice.reinterpret([]u8, lg))}
+	if dump_path != "" do dump_add(&dump, logits)
 	tok := i32(gen_argmax(logits))
 	hist := make([dynamic]i32, 0, len(prompt) + a.n_gen)
 	defer delete(hist)
@@ -1670,6 +1840,7 @@ cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {
 		}
 		if k == 0 {
 			lg := generic_forward(&m, []i32{tok}, false)
+			if dump_path != "" do dump_add(&dump, lg)
 			tok = i32(gen_argmax(lg))
 			append(&gen_toks, tok)
 			append(&hist, tok)
@@ -1715,6 +1886,7 @@ cmd_generic_gen :: proc(ctx: ^VkCtx, a: Args) {
 		}
 	}
 	gen_ms := time.duration_milliseconds(time.since(t_gen))
+	if dump_path != "" do _ = os.write_entire_file(dump_path, dump[:])
 	if n_draft_prop > 0 {
 		fmt.printfln("generic [%s]: prefill %d tok in %.1f ms (%.1f t/s) | gen %d tok in %.1f ms (%.2f t/s) | ngram draft %d/%d accepted (%.1f%%)",
 			m.arch, len(prompt), pf_ms, f64(len(prompt)) * 1000.0 / max(pf_ms, 0.001),
@@ -1748,7 +1920,7 @@ cmd_generic_kld :: proc(ctx: ^VkCtx, a: Args) {
 	if a.chunks >= 0 do n_chunk = min(n_chunk, a.chunks)
 
 	m: GenModel
-	if !generic_load(&m, ctx, a.model, u32(n_ctx), u32(min(a.ubatch, n_ctx)), a.gpu_layers, a.threads) do return
+	if !gen_load_any(&m, ctx, a.model, u32(n_ctx), u32(min(a.ubatch, n_ctx)), a.gpu_layers, a.threads) do return
 	assert(int(m.n_vocab) == n_vocab)
 
 	st: KLD_Stats

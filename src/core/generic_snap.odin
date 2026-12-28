@@ -12,6 +12,7 @@ generic_is_recurrent :: proc(m: ^GenModel) -> bool {
 generic_snap_supported :: proc(m: ^GenModel) -> bool {
 	if m.dory != nil || m.hkv != nil || m.has_mla || m.has_gdn || m.quirks.is_bidirectional do return false
 	if generic_is_recurrent(m) {
+		if m.pp != nil do return false // per-stage conv state is not checkpointed
 		for L in m.layers do if !L.on_gpu do return false // host-side conv / ring state is not checkpointed
 	}
 	return true

@@ -25,6 +25,8 @@ Args :: struct {
 	no_tree:        bool,   // specgen: DFlash 2 linear-chain verify instead of the 15-node draft tree (--no-tree)
 	chat:           bool,   // specgen: wrap the prompt in the model's chat template (--chat)
 	device:         int,
+	devices:        string, // --generic multi-GPU layer-split: "0,1,.." (duplicates allowed) or "all"
+	tensor_split:   string, // --generic layer-split weights "w0,w1,.." (default: proportional to each device's VRAM)
 	decode_prefill: bool,
 	chunk:          int,
 	cache_mib:      int,

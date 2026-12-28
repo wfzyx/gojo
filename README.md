@@ -85,6 +85,12 @@ Run `64K–1M` token contexts on an 8–20 GB GPU: the GPU holds a **fixed `--ho
 ### Seismic-Lite `--generic` + first-load `--tune` cache
 The `--generic` matvec is a vectorized, LDS-staged multi-row + split-K kernel. `--tune` benchmarks kernel configs once per GPU and caches them on disk; later runs load the cache automatically (`--no-tune` ignores it, `--tune-refresh` rebuilds it). `2.61×` decode speedup on `LFM3-1.7B --generic`. Verify with `gojo tune-test`.
 
+### Multi-GPU layer-split (`--devices`, `--tensor-split`; `--generic` gen / serve / kld)
+Pipeline parallelism over N Vulkan devices, so a model larger than one GPU (e.g. 4x MI60) splits cleanly. Layers `[0, n_layer)` are cut into contiguous ranges, one per device; each device owns its weights, KV cache, activations and shader pipelines (including the GEMM kernels). Embedding runs on the first device, output norm + `lm_head` on the last. Only the `[M, n_embd]` f32 hidden state crosses a boundary (device → host-visible staging → next device), about 0.5 ms per hop on an RTX 3070 Ti.
+- `--devices 0,1,...` or `--devices all` (every discrete GPU). Repeating an index (`--devices 0,0`) makes N independent logical `VkDevice`s on one GPU: a parity / handoff test on a single-GPU machine. Output is bit-identical to one device (64/64 greedy tokens, `max|logit diff| = 0`).
+- `--tensor-split w0,w1,...` sets the layer-split weights (default: each device's VRAM). Example: `--devices 0,1 --tensor-split 1,3` puts 25% of the layers on device 0.
+- Needs devices of one vendor / driver. `-ngl` is ignored (all layers live on the GPUs); `--horizon-kv`, `--parallel N`, `--kv-cache-dir`, `/v1/embeddings` hidden states and dory2 are not supported in this mode. Without `--devices` the single-GPU path is unchanged.
+
 ### Shared-prefix multi-agent batching (`--parallel N`) + disk prompt-KV cache (`--kv-cache-dir`)
 - **`--parallel N` (up to 16 agents):** the shared system-prompt KV is streamed **once** per decode step for all agents — `10.5×` attention throughput on an RX 7900 XT and `7.5×` on an RTX 3070 Ti, with output identical to independent decodes.
 - **`--kv-cache-dir DIR`:** persistent SSD prompt-KV snapshots; a restart reloads the longest matching prefix and prefills only the suffix (`60.8×` faster cold-restart TTFT). Verify with `gojo batch-test [-m model.gguf]`.
@@ -110,6 +116,7 @@ The `--generic` matvec is a vectorized, LDS-staged multi-row + split-K kernel. `
 | `-c N` | serve / gen / bench | context size |
 | `--generic` | serve / gen / kld | force the generic reference backend (required for unsupported architectures, GPTQ / NanoQuant, HorizonKV) |
 | `-ngl N` | generic | GPU layers (default: auto-fit VRAM) |
+| `--devices LIST`, `--tensor-split W` | generic | multi-GPU layer-split: devices `0,1,..` / `all` (duplicates allowed), per-device layer weights (default: VRAM) |
 | `--draft N`, `-md FILE` | gen / specgen | MTP depth / DFlash 2 draft model |
 | `--parallel N` (`-np`) | serve | shared-prefix agent slots, 1..16 (default 1) |
 | `--kv-cache-dir DIR` (`--slot-save-path`) | serve | disk-backed prompt-KV snapshots |

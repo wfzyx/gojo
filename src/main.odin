@@ -39,6 +39,9 @@ Architectures are auto-dispatched from GGUF general.architecture:
   Unsupported architectures (and lfm3 without Q4_0 weights) require an explicit --generic.
 
 Options:
+  --devices LIST       --generic gen/serve/kld: multi-GPU layer-split (pipeline parallel) over physical devices "0,1,.." or "all"
+                       (discrete GPUs). Duplicates ("0,0") make independent logical devices on one GPU (handoff / parity test)
+  --tensor-split W     --generic layer-split weights "w0,w1,.." per device (default: proportional to each device's VRAM)
   --kv-cache-dir DIR   serve: disk-backed prompt KV cache (alias --slot-save-path): snapshots of prompts >= 64 tokens are saved
                        and the longest matching prefix is reloaded so only the suffix is prefilled (generic backend)
   --logit-bias SPEC    serve: server-default token biases, ID:VAL,ID:VAL (llama.cpp ID-VAL / ID+VAL also accepted); a request
@@ -133,6 +136,8 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--chat": a.chat = true
 		case "--no-tree": a.no_tree = true
 		case "--device": a.device = core.atoi(v); i += 1
+		case "--devices": a.devices = v; i += 1
+		case "--tensor-split", "-ts": a.tensor_split = v; i += 1
 		case "--decode-prefill": a.decode_prefill = true
 		case "--chunk": a.chunk = core.atoi(v); i += 1
 		case "--cache-mib": a.cache_mib = core.atoi(v); i += 1
@@ -305,7 +310,42 @@ main :: proc() {
 	core.gen_tune_req = {tune = a.tune, no_tune = a.no_tune, refresh = a.tune_refresh}
 	if a.cmd == "doctor" do os.exit(core.cmd_doctor(a)) // before vk_init: the parent never touches Vulkan
 	ctx: core.VkCtx
-	core.vk_init(&ctx, a.device)
+	dev_ids: [dynamic]int
+	if a.devices != "" {
+		if a.devices == "all" {
+			core.vk_init(&ctx, a.device)
+			for id in core.vk_discrete_devices(&ctx) do append(&dev_ids, id)
+		} else {
+			for tok in strings.split(a.devices, ",", context.temp_allocator) {
+				id, iok := strconv.parse_int(strings.trim_space(tok))
+				if !iok || id < 0 {fmt.eprintfln("error: bad --devices entry '%s'", tok); os.exit(2)}
+				append(&dev_ids, id)
+			}
+			core.vk_init(&ctx, dev_ids[0])
+		}
+		if len(dev_ids) > 1 {
+			if !a.generic || (a.cmd != "gen" && a.cmd != "serve" && a.cmd != "kld") {
+				fmt.eprintln("error: --devices with more than one device needs --generic and the gen / serve / kld command"); os.exit(2)
+			}
+			core.gen_pp_devs = make([dynamic]^core.VkCtx)
+			append(&core.gen_pp_devs, &ctx)
+			for id in dev_ids[1:] {
+				c := new(core.VkCtx)
+				core.vk_init(c, id, &ctx)
+				append(&core.gen_pp_devs, c)
+			}
+			if a.tensor_split != "" {
+				for tok in strings.split(a.tensor_split, ",", context.temp_allocator) {
+					w, wok := strconv.parse_f32(strings.trim_space(tok))
+					if !wok || w <= 0 {fmt.eprintfln("error: bad --tensor-split entry '%s'", tok); os.exit(2)}
+					append(&core.gen_tensor_split, w)
+				}
+				if len(core.gen_tensor_split) != len(dev_ids) {fmt.eprintfln("error: --tensor-split needs %d weights", len(dev_ids)); os.exit(2)}
+			}
+		}
+	} else {
+		core.vk_init(&ctx, a.device)
+	}
 	if a.gemm != "" do ctx.gemm_mode = a.gemm
 	fmt.eprintfln("device: %s (subgroup %d, coopmat %v)", ctx.device_name, ctx.subgroup_size, ctx.coopmat)
 	switch a.cmd {

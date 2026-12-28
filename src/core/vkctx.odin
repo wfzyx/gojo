@@ -90,7 +90,15 @@ check :: proc(r: vk.Result, loc := #caller_location) {
 	if r != .SUCCESS do fmt.panicf("vulkan error %v at %v", r, loc)
 }
 
-vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
+// `shared` (multi-GPU layer-split): reuse the instance of an already initialised context and create one more
+// independent logical VkDevice on physical device `want_device`. The same physical index may be used several times.
+vk_init :: proc(ctx: ^VkCtx, want_device: int = -1, shared: ^VkCtx = nil) {
+	if shared != nil {
+		ctx.lib = shared.lib
+		ctx.instance = shared.instance
+		vk_init_device(ctx, want_device)
+		return
+	}
 	// RADV: expose the SDMA engine as a transfer-only queue (expert staging copies: 28 GB/s on the tower's RX 7900 XT
 	// vs 7.5 GB/s through the async compute queue). Read by Mesa when the driver loads; opt out with GOJO_NO_SDMA=1.
 	if os.get_env("GOJO_NO_SDMA", context.temp_allocator) == "" && os.get_env("RADV_PERFTEST", context.temp_allocator) == "" && os.get_env("RADV_EXPERIMENTAL", context.temp_allocator) == "" {
@@ -114,7 +122,27 @@ vk_init :: proc(ctx: ^VkCtx, want_device: int = -1) {
 	}
 	check(vk.CreateInstance(&ici, nil, &ctx.instance))
 	vk.load_proc_addresses_instance(ctx.instance)
+	vk_init_device(ctx, want_device)
+}
 
+// Physical-device indices usable for a layer-split: every discrete GPU (falls back to device 0).
+vk_discrete_devices :: proc(ctx: ^VkCtx) -> []int {
+	n: u32
+	vk.EnumeratePhysicalDevices(ctx.instance, &n, nil)
+	devs := make([]vk.PhysicalDevice, n, context.temp_allocator)
+	vk.EnumeratePhysicalDevices(ctx.instance, &n, raw_data(devs))
+	out := make([dynamic]int, context.temp_allocator)
+	for d, i in devs {
+		p: vk.PhysicalDeviceProperties
+		vk.GetPhysicalDeviceProperties(d, &p)
+		if p.deviceType == .DISCRETE_GPU do append(&out, i)
+	}
+	if len(out) == 0 do append(&out, 0)
+	return out[:]
+}
+
+@(private = "file")
+vk_init_device :: proc(ctx: ^VkCtx, want_device: int) {
 	n: u32
 	vk.EnumeratePhysicalDevices(ctx.instance, &n, nil)
 	devs := make([]vk.PhysicalDevice, n, context.temp_allocator)
