@@ -28,6 +28,12 @@ GenMLA :: struct {
 	h_wo:         GenMat, // [n_head * v_hd, n_embd]
 	// Compressed latent KV cache: [n_ctx, kv_lora_rank + qk_rope_hd] f16
 	h_latent_kv:  []f16,
+	// GPU MLA (generic_gpu.odin): weights live in VRAM, the latent cache in kvbuf, the kv_b-expanded K_nope / V cache in acts.
+	gpu:          bool,
+	q_a, q_b, kv_a, kv_b, wo: GenMat, // byte_off relative to GenModel.w_bda
+	q_a_norm, kv_a_norm: u32,         // f32 offsets in weights
+	lat_off:      u32,                // f16 offset in kvbuf of [n_ctx, kv_lora_rank + qk_rope_hd]
+	kvx_off:      u32,                // f32 offset in acts of [n_ctx, n_head * (qk_nope_hd + v_hd)]
 }
 
 gen_load_mla :: proc(g: ^GGUF_File, il: int, n_ctx: u32, q_lora, kv_lora, qk_nope, qk_rope, v_hd: u32) -> (mla: GenMLA) {

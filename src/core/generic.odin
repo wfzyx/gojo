@@ -112,6 +112,13 @@ GenLayer :: struct {
 	h_shexp_up:     GenMat,
 	h_shexp_down:   GenMat,
 	h_shexp_inp:    GenMat, // optional sigmoid gate on shared expert
+	// GPU routed MoE (generic_gpu.odin): router + fused expert tensors live in VRAM (byte_off relative to GenModel.w_bda)
+	moe_gpu:        bool,
+	g_router:       GenMat,
+	g_exp_bias:     u32,    // f32 offset in weights (0xFFFFFFFF = none)
+	g_e_gate, g_e_up, g_e_down: GenMat, // whole [n_expert, N, K] tensors; N / K are per expert
+	g_e_stride:     [3]u32, // bytes per expert: gate, up, down
+	g_sh_gate, g_sh_up, g_sh_down, g_sh_inp: GenMat,
 	// Optional MLA / Gated DeltaNet layer state
 	mla:            GenMLA,
 	gdn:            GenGDN,
@@ -181,6 +188,13 @@ GenModel :: struct {
 	w_bda:        u64,
 	act:          GenAct,
 	p_mv, p_ops, p_attn: Pipeline,
+	gpu_moe:      bool,     // at least one layer runs its routed MoE on the GPU (generic_gpu.odin)
+	gpu_mla:      bool,     // at least one layer runs MLA on the GPU
+	gemm_mx:      bool,     // .MXFP4 tensors present: m.gemm initialised for the DP4A path (use_gemm unset)
+	p_moe_ops, p_moe_mx, p_mla: Pipeline,
+	p_moe_mv:     map[u32]Pipeline, // generic_mv_moe per expert weight type
+	moe_act:      GenMoeAct,
+	mla_act:      GenMlaAct,
 	p_gptq, p_nq: Pipeline, // GPTQ_4 / NANOQUANT matvec (quant_ext.odin); created only when the GGUF has such tensors
 	qx_gptq, qx_nq, qx_rank: u32, // tensor counts and the largest NanoQuant rank
 	qx_t:         u32, // f32 offset in acts of the [ubatch, qx_rank] NanoQuant intermediate
@@ -281,7 +295,6 @@ gen_pk_proj :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool, has_bias := false) -
 	return gen_pk_raw(p, t, dry)
 }
 
-@(private = "file")
 gen_pk_raw :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool, bias: ^GGUF_Tensor = nil) -> GenMat {
 	gm := GenMat{type = t.type, K = u32(t.dims[0]), N = u32(t.dims[1]), bias_off = 0xFFFFFFFF}
 	if t.type == .NANOQUANT do gm.rank = (cast(^u32)&t.data[20])^
@@ -300,7 +313,6 @@ gen_pk_raw :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool, bias: ^GGUF_Tensor = 
 	return gm
 }
 
-@(private = "file")
 gen_pk_f32 :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool) -> u32 {
 	n := int(t.dims[0] * t.dims[1])
 	off := pk_alloc(p, n * 4)
@@ -349,7 +361,6 @@ gen_host_mat :: proc(t: ^GGUF_Tensor, bias: ^GGUF_Tensor = nil) -> GenMat {
 	return gm
 }
 
-@(private = "file")
 gen_load_moe_experts :: proc(g: ^GGUF_File, il: int, n_exp: u32, L: ^GenLayer) {
 	tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
 	L.h_router = gen_host_mat(gguf_tensor(g, tn(il, "ffn_gate_inp.weight")))
@@ -408,7 +419,6 @@ gen_detect_quirks :: proc(g: ^GGUF_File, arch: string, n_embd: u32, rope_base: f
 	return q
 }
 
-@(private = "file")
 gen_layer_bytes :: proc(g: ^GGUF_File, il: int, is_attn: bool, is_moe: bool) -> int {
 	tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
 	tot := 0
@@ -424,7 +434,6 @@ gen_layer_bytes :: proc(g: ^GGUF_File, il: int, is_attn: bool, is_moe: bool) -> 
 	return tot + (1 << 20) // small margin for norms & alignment
 }
 
-@(private = "file")
 vk_vram_bytes :: proc(ctx: ^VkCtx) -> int {
 	best := 0
 	for i in 0 ..< int(ctx.mem_props.memoryHeapCount) {
@@ -444,7 +453,7 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 	m.output_norm = gen_pk_f32(p, gguf_tensor(g, "output_norm.weight"), dry)
 	if rf := gen_opt_t(g, "rope_freqs.weight"); rf != nil {
 		m.rope_freqs = gen_pk_f32(p, rf, dry)
-		if !dry && m.n_gpu < m.n_layer do m.h_rope_freqs = gen_tensor_to_f32(rf)
+		if !dry && (m.n_gpu < m.n_layer || m.has_mla) do m.h_rope_freqs = gen_tensor_to_f32(rf)
 	} else {
 		m.rope_freqs = 0xFFFFFFFF
 	}
@@ -475,6 +484,8 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 				else do L.wo.bias_off = 0xFFFFFFFF
 			}
 		}
+		if L.is_mla && L.mla.gpu do gen_gpu_pack_mla_norms(m, p, il, L, dry)
+		if L.is_moe && L.moe_gpu do gen_gpu_pack_moe_norms(m, p, il, L, dry)
 	}
 	freeweights_pack(&m.fw, p, dry)
 	if !dry do uploader_flush(m.ctx, &p.up)
@@ -493,7 +504,8 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 		L := &m.layers[il]
 		if L.on_gpu {
 			if L.is_mla {
-				if !dry do L.mla = gen_load_mla(g, il, m.n_ctx, m.q_lora_rank, m.kv_lora_rank, m.qk_nope_hd, m.qk_rope_hd, m.v_hd_mla)
+				if L.mla.gpu do gen_gpu_pack_mla(m, p, il, L, dry)
+				else if !dry do L.mla = gen_load_mla(g, il, m.n_ctx, m.q_lora_rank, m.kv_lora_rank, m.qk_nope_hd, m.qk_rope_hd, m.v_hd_mla)
 			} else if L.is_gdn {
 				if !dry {
 					ak :: proc(arch, k: string) -> string {return fmt.tprintf("%s.%s", arch, k)}
@@ -522,6 +534,8 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 				L.ffn_gate = gen_pk_proj(p, gguf_tensor(g, tn(il, "ffn_gate.weight")), dry)
 				L.ffn_up = gen_pk_proj(p, gguf_tensor(g, tn(il, "ffn_up.weight")), dry)
 				L.ffn_down = gen_pk_proj(p, gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
+			} else if L.moe_gpu {
+				gen_gpu_pack_moe(m, p, il, L, dry)
 			} else if !dry {
 				gen_load_moe_experts(g, il, m.n_expert, L)
 			}
@@ -696,6 +710,9 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 		m.lay_lo, m.lay_end = 0, m.n_gpu
 	}
 
+	gen_gpu_plan(m)
+	m.gemm_mx = !m.use_gemm && gen_has_mxfp4(g)
+	
 	freeweights_init(&m.fw, path, g, m.arch, m.n_embd, m.n_layer)
 
 	// Pulsar MT12 (opt-out): lossless-packed Q4_0 projections (Q4_K with --pulsar) never get a raw VRAM copy.
@@ -720,7 +737,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	gemm_mt12_report(&m.gemm.mt12)
 	fmt.eprintfln("generic [%s]: %dL (%d GPU + %d CPU%s) d=%d h=%d/%d hd=%d ff=%d V=%d | %.1f MiB VRAM in %.2fs",
 		m.arch, m.n_layer, m.n_gpu, m.n_layer - m.n_gpu,
-		m.n_expert > 0 ? fmt.tprintf(", MoE %d/%d RAM", m.n_expert_used, m.n_expert) : "",
+		m.n_expert > 0 ? fmt.tprintf(", MoE %d/%d %s", m.n_expert_used, m.n_expert, m.gpu_moe ? "GPU" : "RAM") : "",
 		m.n_embd, m.n_head, m.n_kv, m.hd, m.n_ff, m.n_vocab,
 		f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
 
@@ -734,7 +751,10 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	for &L in m.layers {
 		if L.is_attn do L.kv_cap = (L.is_swa && m.swa_window > 0) ? min(m.swa_window + m.ubatch, n_ctx) : n_ctx
 		if m.pp_stage && !L.on_gpu do continue
-		if L.is_attn {
+		if L.is_mla {
+			// MLA keeps its own latent cache (GPU: in kvbuf; CPU: GenMLA.h_latent_kv), never the standard K / V rings
+			if L.on_gpu && L.mla.gpu {L.mla.lat_off = kvo; kvo += n_ctx * (m.kv_lora_rank + m.qk_rope_hd)}
+		} else if L.is_attn {
 			L.kv_cap = (L.is_swa && m.swa_window > 0) ? min(m.swa_window + m.ubatch, n_ctx) : n_ctx
 			if hkv_ok && L.on_gpu && !(L.is_swa && m.swa_window > 0) {
 				L.hkv_on = true
@@ -802,12 +822,15 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 			L.state_bak = A(&o, m.n_embd * (m.l_cache - 1))
 		}
 	}
-	if m.use_gemm {
-		kmax := max(m.n_embd, max(m.n_ff, m.n_head * m.hd))
-		m.xq = A(&o, M * kmax / 4)
-		m.xd = A(&o, M * kmax / 32)
-		m.xs = A(&o, M * kmax / 32)
+	if m.use_gemm || m.gemm_mx {
+		kmax := gen_gpu_kmax(m)
+		rows_k := M * kmax
+		if m.gpu_moe do rows_k = max(rows_k, M * m.n_expert_used * m.n_ff_exp) // down-projection input rows (one per routed slot)
+		m.xq = A(&o, rows_k / 4)
+		m.xd = A(&o, rows_k / 32)
+		m.xs = A(&o, rows_k / 32)
 	}
+	gen_gpu_alloc_acts(m, &o)
 	a.total = o
 	m.acts = buffer_create(ctx, int(o) * 4, .Device, bda = m.acts_bda || m.gemm.mt12.active)
 	if m.gemm.mt12.active do m.gemm.mt12.acts_addr = buffer_address(ctx, m.acts)
@@ -817,6 +840,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 
 	if m.use_gemm do gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true, exact = true)
+	else if m.gemm_mx do gemm_init(&m.gemm, ctx, want_q4k = false, want_q8 = false, want_multi = false, exact = true, want_mxfp4 = true) // .MXFP4 -> dp4a
 	has_iq := false
 	for _, t in g.tensors do if gen_tune_is_iq(u32(t.type)) { has_iq = true; break }
 	m.p_mv = pipeline_create(ctx, "generic_mv", has_iq ? SPV_GEN_MV_REF : SPV_GEN_MV_REF_FAST)
@@ -824,6 +848,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	if m.qx_nq > 0 do m.p_nq = pipeline_create(ctx, "nanoquant_mv", SPV_NQ_MV)
 	m.p_ops = pipeline_create(ctx, "generic_ops", SPV_GEN_OPS)
 	m.p_attn = pipeline_create(ctx, "generic_attn", SPV_GEN_ATTN)
+	gen_gpu_make_pipes(m)
 	gen_tune_init(m, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	freeweights_pipeline(&m.fw, ctx)
 	if !m.pp_stage do engram_maybe_init(&m.engram, ctx, path, m.n_embd, ubatch)
@@ -878,7 +903,7 @@ gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u
 			return
 		}
 	}
-	if m.use_gemm && mode == 0 && scale == 1.0 && W.host_w == nil && W.bias_off == 0xFFFFFFFF {
+	if (m.use_gemm || (W.type == .MXFP4 && m.gemm.has_mxfp4)) && mode == 0 && scale == 1.0 && W.host_w == nil && W.bias_off == 0xFFFFFFFF {
 		Wa := W
 		Wa.byte_off = addr
 		gemm_mat_prep(&m.gemm, cb, Wa, x_off, m.xq, m.xd, m.xs, M)
@@ -1263,7 +1288,9 @@ generic_forward_stage :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans
 		L := &m.layers[il]
 		gen_rmsnorm(m, cb, a.x, a.xn, L.attn_norm, m.n_embd, M)
 
-		if L.is_mla || L.is_gdn {
+		if L.is_mla && L.mla.gpu {
+			gen_gpu_mla(m, cb, L, M)
+		} else if L.is_mla || L.is_gdn {
 			// Run MLA or Gated DeltaNet on CPU (1 tiny M*n_embd transfer round-trip)
 			xbytes := vk.DeviceSize(M * m.n_embd * 4)
 			rd := vk.BufferCopy{srcOffset = vk.DeviceSize(a.xn * 4), dstOffset = 0, size = xbytes}
@@ -1342,7 +1369,9 @@ generic_forward_stage :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans
 
 		// FFN (GPU dense, or RAM-offloaded MoE)
 		gen_rmsnorm(m, cb, a.x, a.xn, L.ffn_norm, m.n_embd, M)
-		if L.is_moe {
+		if L.is_moe && L.moe_gpu {
+			gen_gpu_moe(m, cb, L, M)
+		} else if L.is_moe {
 			xbytes := vk.DeviceSize(M * m.n_embd * 4)
 			rd := vk.BufferCopy{srcOffset = vk.DeviceSize(a.xn * 4), dstOffset = 0, size = xbytes}
 			vk.CmdCopyBuffer(cb, m.acts.buf, m.io.buf, 1, &rd)
@@ -1633,6 +1662,7 @@ generic_destroy :: proc(m: ^GenModel) {
 	hkv_destroy(m)
 	engram_destroy(&m.engram)
 	gen_tune_destroy(m)
+	gen_gpu_destroy(m)
 	gemm_mt12_destroy(&m.gemm.mt12)
 	buffer_destroy(m.ctx, &m.weights)
 	buffer_destroy(m.ctx, &m.acts)

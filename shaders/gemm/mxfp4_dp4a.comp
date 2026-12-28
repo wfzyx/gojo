@@ -33,7 +33,18 @@ layout(push_constant) uniform PC {
     uint mode;
     uint aux;        // f32 offset of the scales xd[M, K/32] in act[]
     uint pad;
+#ifdef MOE_IDX
+    // mxfp4_dp4a_moe (routed experts, BM = 1): workgroup.y = slot j in [0, n_tok * n_used).  Weight base = (w_lo/hi) + expert * moe_stride,
+    // expert = act_u[moe_idx_off + j].  Gate / up read the token's quantized row (xt = j / n_used); down reads slot j's own row
+    // (bit 31 of moe_nused_x).  Y[j] goes to y_off + j * y_stride (0 => N).
+    uint moe_stride;    // bytes per expert (multiple of 4)
+    uint moe_idx_off;   // u32 offset in act[] of the expert ids
+    uint moe_nused_x;   // n_used | (x_per_slot << 31)
+#endif
 };
+
+uint g_x_off;  // u32 offset of this slot's quantized X row in act_u[]
+uint g_aux;    // f32 offset of this slot's scales in act[]
 
 // 4 nibbles (one per byte, 0..15) -> 4 packed int8 holding LUT[nibble]
 uint dec4(uint n) {
@@ -68,7 +79,7 @@ void do_block(WRef w, uint64_t row_b, uint b, uint nb, uint xq_stride, inout flo
     uint wh0 = dec4((q0 >> 4u) & 0x0F0F0F0Fu), wh1 = dec4((q1 >> 4u) & 0x0F0F0F0Fu);
     uint wh2 = dec4((q2 >> 4u) & 0x0F0F0F0Fu), wh3 = dec4((q3 >> 4u) & 0x0F0F0F0Fu);
 
-    uint xb = x_off + b * 8u;
+    uint xb = g_x_off + b * 8u;
     [[unroll]] for (uint t = 0u; t < BM; t++) {
         uint xo = xb + t * xq_stride;
         int dot = dotPacked4x8EXT(int(wl0), int(act_u[xo]));
@@ -79,7 +90,7 @@ void do_block(WRef w, uint64_t row_b, uint b, uint nb, uint xq_stride, inout flo
         dot += dotPacked4x8EXT(int(wh1), int(act_u[xo + 5u]));
         dot += dotPacked4x8EXT(int(wh2), int(act_u[xo + 6u]));
         dot += dotPacked4x8EXT(int(wh3), int(act_u[xo + 7u]));
-        acc[t] += float(dot) * (d * act[aux + t * nb + b]);
+        acc[t] += float(dot) * (d * act[g_aux + t * nb + b]);
     }
 }
 
@@ -111,6 +122,20 @@ void main() {
 
     WRef w = WRef((uint64_t(w_hi) << 32ul) | uint64_t(w_lo));
     uint nb = K >> 5u;
+    g_x_off = x_off;
+    g_aux = aux;
+    uint y_base = y_off;
+#ifdef MOE_IDX
+    {
+        uint j = gl_WorkGroupID.y;
+        uint ex = act_u[moe_idx_off + j];
+        w = WRef(((uint64_t(w_hi) << 32ul) | uint64_t(w_lo)) + uint64_t(ex) * uint64_t(moe_stride));
+        uint xt = ((moe_nused_x & 0x80000000u) != 0u) ? j : j / (moe_nused_x & 0xFFFFu);
+        g_x_off = x_off + xt * (K >> 2u);
+        g_aux = aux + xt * nb;
+        y_base = y_off + j * ((y_stride != 0u) ? y_stride : N);
+    }
+#endif
     uint64_t row_b = uint64_t(n) * uint64_t(nb) * 17ul;
     uint xq_stride = K >> 2u;
     uint ys = (y_stride != 0u) ? y_stride : N;
@@ -132,6 +157,6 @@ void main() {
         v += subgroupShuffleXor(v, 4u);
         v += subgroupShuffleXor(v, 8u);
         v += subgroupShuffleXor(v, 16u);
-        if (lane == 0u) act[y_off + t * ys + n] = v;
+        if (lane == 0u) act[y_base + t * ys + n] = v;
     }
 }

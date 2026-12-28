@@ -25,6 +25,7 @@ usage:
                    [--pos-only | --full-proj] [--chat] [--max-pairs N] [--generic]  (write a freeweights direction map; no --pos/--neg = built-in security/RE preset; native on nemochonk, else generic backend)
   gojo fw-test      (verify freeweights orthogonal subspace projection kernel on GPU)
   gojo draft-test   (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
+  gojo generic-gpu-test [--device N] [--devices A,B]  (GPU MoE / GPU MLA / MXFP4 DP4A parity vs the CPU reference on synthetic GGUFs)
   gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
   gojo quant-test   (GPTQ INT4 + NanoQuant kernels: GPU vs CPU exactness and GB/s microbenchmarks)
   gojo tune-test    (Seismic-lite: generic_mv tuned-config parity + speedup benchmark; fills the per-GPU tune cache)
@@ -178,7 +179,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || (a.cmd == "doctor" && a.doctor_url != "") || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "batch-test" || a.cmd == "hkv-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
+	ok = a.model != "" || (a.cmd == "doctor" && a.doctor_url != "") || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "generic-gpu-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "batch-test" || a.cmd == "hkv-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
 	return
 }
 
@@ -324,7 +325,7 @@ main :: proc() {
 			core.vk_init(&ctx, dev_ids[0])
 		}
 		if len(dev_ids) > 1 {
-			if !a.generic || (a.cmd != "gen" && a.cmd != "serve" && a.cmd != "kld") {
+			if a.cmd != "generic-gpu-test" && (!a.generic || (a.cmd != "gen" && a.cmd != "serve" && a.cmd != "kld")) {
 				fmt.eprintln("error: --devices with more than one device needs --generic and the gen / serve / kld command"); os.exit(2)
 			}
 			core.gen_pp_devs = make([dynamic]^core.VkCtx)
@@ -421,6 +422,7 @@ main :: proc() {
 		}
 	case "draft-test":   core.cmd_draft_test(&ctx)
 	case "generic-test": core.cmd_generic_test(&ctx)
+	case "generic-gpu-test": core.cmd_generic_gpu_test(&ctx)
 	case "pulsar-test":  core.cmd_pulsar_test(&ctx)
 	case "quant-test":   core.cmd_quant_test(&ctx)
 	case "tune-test":    core.cmd_tune_test(&ctx)

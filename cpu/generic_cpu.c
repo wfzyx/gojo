@@ -37,6 +37,7 @@ static inline size_t ggml_row_bytes(uint32_t ty, uint32_t K) {
         case 14: return (size_t)(K / 256) * 210;
         case 20: return (size_t)(K / 32) * 18;
         case 23: return (size_t)(K / 256) * 136;
+        case 39: return (size_t)(K / 32) * 17;
         default: return (size_t)K * 4;
     }
 }
@@ -217,6 +218,22 @@ static void dequant_row_f32(uint32_t ty, const uint8_t *src, float *dst, uint32_
                     oo[l]      = ds * KVALUES_IQ4NL[qp[l] & 15];
                     oo[l + 16] = ds * KVALUES_IQ4NL[qp[l] >> 4];
                 }
+            }
+        }
+        return;
+    }
+    if (ty == 39) {
+        // MXFP4: 32 elems / 17 bytes: u8 E8M0 exponent e, then 16 bytes (low nibble = elem j, high nibble = elem j + 16).
+        // value = doubled-E2M1 LUT[nibble] * 2^(e - 128)
+        static const float MXLUT[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        uint32_t nb = K / 32;
+        for (uint32_t b = 0; b < nb; b++) {
+            const uint8_t *p = src + (size_t)b * 17;
+            float d = ldexpf(1.0f, (int)p[0] - 128);
+            float *o = dst + (size_t)b * 32;
+            for (uint32_t j = 0; j < 16; j++) {
+                o[j]      = MXLUT[p[1 + j] & 15] * d;
+                o[j + 16] = MXLUT[p[1 + j] >> 4] * d;
             }
         }
         return;

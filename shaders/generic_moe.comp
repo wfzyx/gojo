@@ -1,0 +1,120 @@
+#version 460
+// Routed-MoE router + combine for `--generic` (GPU MoE).  Math mirrors gen_cpu_moe_ffn in src/core/generic.odin.
+//
+//   op 0 route:   dispatch (1, M, 1).  logits[t, 0..n_exp) -> softmax / sigmoid probs, + optional selection bias, top-K (ties -> lowest
+//                 expert index, like the CPU's strict `>` scan), optional renormalisation, multiplier.  Writes expert ids as u32 bits to
+//                 act_u[ids_off + t * n_used + k] and routing weights to act[wts_off + t * n_used + k].
+//   op 1 combine: dispatch (ceil(D / 256), M, 1).  out[t, i] = sum_k w[t, k] * yd[t * n_used + k, i]
+//                 (+ sh_w(t) * sh[t, i] for the shared expert; sh_w = sigmoid(shg[t]) or 1).  Same k-order as the CPU loop.
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint n_exp;
+    uint n_used;
+    uint D;          // combine: hidden size
+    uint logit_off;  // route: f32 offset of the router logits [M, n_exp]
+    uint ids_off;    // route: u32 offset of ids [M, n_used];     combine: same
+    uint wts_off;    // route: f32 offset of weights [M, n_used]; combine: same
+    uint bias_off;   // route: f32 offset in w_f32[] of the selection bias (0xFFFFFFFF = none)
+    uint flags;      // bit 0: sigmoid gating (else softmax); bit 1: renormalise the top-K weights; bit 2: has shared expert (combine)
+    uint yd_off;     // combine: f32 offset of the per-slot down outputs [M * n_used, D]
+    uint out_off;    // combine: f32 offset of the output [M, D]
+    uint sh_off;     // combine: f32 offset of the shared-expert output [M, D]
+    uint shg_off;    // combine: f32 offset of the shared-expert gate logit [M] (0xFFFFFFFF = none)
+    float w_scale;   // route: multiplier applied after the optional renormalisation
+};
+
+const uint MAX_EXP = 1024u;
+shared float s_p[MAX_EXP];   // probabilities
+shared float s_s[MAX_EXP];   // selection scores
+shared float s_rv[256];
+shared uint  s_ri[256];
+shared float s_tw[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+
+    if (op == 1u) {
+        uint i = gl_WorkGroupID.x * 256u + tid;
+        if (i >= D) return;
+        float acc = 0.0;
+        for (uint k = 0u; k < n_used; k++)
+            acc += act[wts_off + t * n_used + k] * act[yd_off + (t * n_used + k) * D + i];
+        if ((flags & 4u) != 0u) {
+            float shw = (shg_off == 0xFFFFFFFFu) ? 1.0 : sigmoid_f(act[shg_off + t]);
+            acc += shw * act[sh_off + t * D + i];
+        }
+        act[out_off + t * D + i] = acc;
+        return;
+    }
+
+    // ---- route
+    bool sig = (flags & 1u) != 0u;
+    for (uint e = tid; e < n_exp; e += 256u) s_p[e] = act[logit_off + t * n_exp + e];
+    barrier();
+    if (!sig) {
+        float mx = -3.0e38;
+        for (uint e = tid; e < n_exp; e += 256u) mx = max(mx, s_p[e]);
+        s_rv[tid] = mx;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) { if (tid < s) s_rv[tid] = max(s_rv[tid], s_rv[tid + s]); barrier(); }
+        mx = s_rv[0];
+        barrier();
+        float se = 0.0;
+        for (uint e = tid; e < n_exp; e += 256u) { float v = exp(s_p[e] - mx); s_p[e] = v; se += v; }
+        s_rv[tid] = se;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) { if (tid < s) s_rv[tid] += s_rv[tid + s]; barrier(); }
+        float inv = 1.0 / s_rv[0];
+        barrier();
+        for (uint e = tid; e < n_exp; e += 256u) s_p[e] *= inv;
+    } else {
+        for (uint e = tid; e < n_exp; e += 256u) s_p[e] = sigmoid_f(s_p[e]);
+    }
+    barrier();
+    for (uint e = tid; e < n_exp; e += 256u)
+        s_s[e] = s_p[e] + ((bias_off != 0xFFFFFFFFu) ? w_f32[bias_off + e] : 0.0);
+    barrier();
+
+    for (uint k = 0u; k < n_used; k++) {
+        float bv = -1.0e30;
+        uint bi = 0xFFFFFFFFu;
+        for (uint e = tid; e < n_exp; e += 256u) {
+            float v = s_s[e];
+            if (v > bv) { bv = v; bi = e; } // ascending e per thread: first max wins
+        }
+        s_rv[tid] = bv;
+        s_ri[tid] = bi;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                float ov = s_rv[tid + s];
+                uint  oi = s_ri[tid + s];
+                float mv = s_rv[tid];
+                uint  mi = s_ri[tid];
+                if (ov > mv || (ov == mv && oi < mi)) { s_rv[tid] = ov; s_ri[tid] = oi; }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            uint e = s_ri[0];
+            if (e >= n_exp) e = 0u; // NaN logits: keep the id in range
+            act_u[ids_off + t * n_used + k] = e;
+            s_tw[k] = s_p[e];
+            s_s[e] = -1.0e30;
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        if ((flags & 2u) != 0u) {
+            float ws = 0.0;
+            for (uint k = 0u; k < n_used; k++) ws += s_tw[k];
+            if (ws > 0.0) for (uint k = 0u; k < n_used; k++) s_tw[k] /= ws;
+        }
+        for (uint k = 0u; k < n_used; k++) act[wts_off + t * n_used + k] = s_tw[k] * w_scale;
+    }
+}

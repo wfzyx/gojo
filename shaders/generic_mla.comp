@@ -1,0 +1,170 @@
+#version 460
+// DeepSeek-style MLA (multi-head latent attention) elementwise + attention for `--generic` (GPU MLA).
+// Math mirrors gen_cpu_mla_attn (src/core/generic_primitives.odin).  The projections (attn_q_a / q_b / kv_a_mqa / kv_b / output) and the
+// q_a RMSNorm run through gen_mv / generic_ops; this shader owns the parts that need MLA-specific layout.
+//
+//   op 0 prep:  dispatch (n_head + 1, M, 1).
+//               group h < n_head: RoPE (rope_neox / interleaved pairs) on q_pe = q_full[t, h, qkn .. qkn + qkr) in place.
+//               group h == n_head: RMSNorm c_kv = kv_a[t, 0 .. kvl) with kv_a_norm; RoPE on k_pe = kv_a[t, kvl .. kvl + qkr);
+//                 stores [c_kv_n, k_pe] as f16 into the latent cache kv[lat_off + (pos + t) * (kvl + qkr)] and writes the f16-rounded
+//                 c_kv_n as f32 to act[cn_off + t * kvl] (the input of the kv_b expansion, exactly what the CPU reads back from its f16 cache).
+//   op 1 attn:  dispatch (n_head, M, 1).  Online-softmax attention over positions 0 .. end of the expanded cache kvx
+//               (act[kvx_off + s * n_head * (qkn + vhd) + h * (qkn + vhd) + {0 .. qkn: k_nope, qkn .. qkn + vhd: v}]) plus the shared
+//               rotary key k_pe[s] (f16 latent cache).  Writes mid[t, h, 0 .. vhd).
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint op;
+    uint qf_off;     // f32 offset of q_full [M, n_head, qkn + qkr]
+    uint kva_off;    // f32 offset of kv_a [M, kvl + qkr]
+    uint cn_off;     // f32 offset of the rounded normalised c_kv [M, kvl]
+    uint lat_off;    // f16 offset in kv[] of this layer's latent cache [n_ctx, kvl + qkr]
+    uint n_head, kvl, qkn, qkr, vhd;
+    uint kvn_w;      // f32 offset in w_f32[] of attn_kv_a_norm
+    uint rf_off;     // f32 offset in w_f32[] of rope_freqs (0xFFFFFFFF = none)
+    uint flags;      // bit 0: neox RoPE, bit 1: bidirectional attention
+    uint n_ctx;
+    uint kvx_off;    // f32 offset of the expanded KV cache (attn)
+    uint mid_off;    // f32 offset of the attention output [M, n_head, vhd] (attn)
+    float rope_base;
+    float eps;
+    float scale;
+};
+
+shared float s_red[16];
+shared float s_q[1024];
+shared float s_pw[256];
+
+void rope_pair(inout float x0, inout float x1, uint i, uint hd, uint pos) {
+    float freq = pow(rope_base, -float(2u * i) / float(hd));
+    if (rf_off != 0xFFFFFFFFu) freq /= w_f32[rf_off + i];
+    float ang = float(pos) * freq;
+    float cs = cos(ang);
+    float sn = sin(ang);
+    float a = x0 * cs - x1 * sn;
+    float b = x0 * sn + x1 * cs;
+    x0 = a;
+    x1 = b;
+}
+
+float wg_sum(float v) {
+    uint n_sg = 256u / gl_SubgroupSize;
+    v = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) s_red[gl_SubgroupID] = v;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < n_sg; s++) tot += s_red[s];
+    return tot;
+}
+
+float wg_max(float v) {
+    uint n_sg = 256u / gl_SubgroupSize;
+    v = subgroupMax(v);
+    barrier();
+    if (subgroupElect()) s_red[gl_SubgroupID] = v;
+    barrier();
+    float m = -3.0e38;
+    for (uint s = 0u; s < n_sg; s++) m = max(m, s_red[s]);
+    return m;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.x;
+    bool neox = (flags & 1u) != 0u;
+    uint lat_dim = kvl + qkr;
+    uint half_d = qkr >> 1u;
+
+    if (op == 0u) {
+        uint pos = p_pos + t;
+        if (h < n_head) {
+            uint base = qf_off + (t * n_head + h) * (qkn + qkr) + qkn;
+            for (uint i = tid; i < half_d; i += 256u) {
+                uint i0 = neox ? i : 2u * i;
+                uint i1 = neox ? i + half_d : 2u * i + 1u;
+                float x0 = act[base + i0];
+                float x1 = act[base + i1];
+                rope_pair(x0, x1, i, qkr, pos);
+                act[base + i0] = x0;
+                act[base + i1] = x1;
+            }
+            return;
+        }
+        // c_kv RMSNorm + latent store, k_pe RoPE + store
+        uint kb = kva_off + t * lat_dim;
+        float ss = 0.0;
+        for (uint i = tid; i < kvl; i += 256u) { float v = act[kb + i]; ss += v * v; }
+        ss = wg_sum(ss);
+        float inv = inversesqrt(ss / float(kvl) + eps);
+        uint slot = pos % n_ctx;
+        uint lb = lat_off + slot * lat_dim;
+        for (uint i = tid; i < kvl; i += 256u) {
+            float y = act[kb + i] * inv * w_f32[kvn_w + i];
+            float16_t yh = float16_t(y);
+            kv[lb + i] = yh;
+            act[cn_off + t * kvl + i] = float(yh);
+        }
+        for (uint i = tid; i < half_d; i += 256u) {
+            uint i0 = neox ? i : 2u * i;
+            uint i1 = neox ? i + half_d : 2u * i + 1u;
+            float x0 = act[kb + kvl + i0];
+            float x1 = act[kb + kvl + i1];
+            rope_pair(x0, x1, i, qkr, pos);
+            kv[lb + kvl + i0] = float16_t(x0);
+            kv[lb + kvl + i1] = float16_t(x1);
+        }
+        return;
+    }
+
+    // ---- op 1: attention for (t, h)
+    uint q_hd = qkn + qkr;
+    uint kx_row = n_head * (qkn + vhd);
+    for (uint i = tid; i < q_hd; i += 256u) s_q[i] = act[qf_off + (t * n_head + h) * q_hd + i];
+    barrier();
+    uint end_pos = ((flags & 2u) != 0u) ? (p_pos + p_ntok - 1u) : (p_pos + t);
+    float mrun = -1.0e30;
+    float lrun = 0.0;
+    float accv[2] = float[2](0.0, 0.0);
+    for (uint s0 = 0u; s0 <= end_pos; s0 += 256u) {
+        uint s = s0 + tid;
+        bool valid = s <= end_pos;
+        float sc = -3.0e38;
+        if (valid) {
+            uint kb = kvx_off + s * kx_row + h * (qkn + vhd);
+            float dot = 0.0;
+            for (uint i = 0u; i < qkn; i++) dot += s_q[i] * act[kb + i];
+            uint lb = lat_off + (s % n_ctx) * lat_dim + kvl;
+            for (uint i = 0u; i < qkr; i++) dot += s_q[qkn + i] * float(kv[lb + i]);
+            sc = dot * scale;
+        }
+        float cmax = wg_max(sc);
+        float mnew = max(mrun, cmax);
+        float alpha = exp(mrun - mnew);
+        float pv = valid ? exp(sc - mnew) : 0.0;
+        s_pw[tid] = pv;
+        float csum = wg_sum(pv);
+        lrun = lrun * alpha + csum;
+        mrun = mnew;
+        barrier();
+        uint cn = min(256u, end_pos + 1u - s0);
+        for (uint r = 0u; r < 2u; r++) {
+            uint d = tid + r * 256u;
+            if (d < vhd) {
+                float a = accv[r] * alpha;
+                for (uint j = 0u; j < cn; j++)
+                    a += s_pw[j] * act[kvx_off + (s0 + j) * kx_row + h * (qkn + vhd) + qkn + d];
+                accv[r] = a;
+            }
+        }
+        barrier();
+    }
+    float inv_l = lrun > 0.0 ? 1.0 / lrun : 0.0;
+    for (uint r = 0u; r < 2u; r++) {
+        uint d = tid + r * 256u;
+        if (d < vhd) act[mid_off + (t * n_head + h) * vhd + d] = accv[r] * inv_l;
+    }
+}

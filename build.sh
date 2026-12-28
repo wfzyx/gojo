@@ -42,6 +42,9 @@ compile_variant qwen4exp_mv_iq  shaders/qwen4exp_mv.comp  -DQX_GSQ
 compile_variant generic_mv_ref      shaders/generic_mv.comp  -DFORCE_REF
 compile_variant generic_mv_fast     shaders/generic_mv.comp  -DNO_IQ
 compile_variant generic_mv_ref_fast shaders/generic_mv.comp  -DFORCE_REF -DNO_IQ
+compile_variant generic_mv_moe        shaders/generic_mv.comp  -DMOE_IDX
+compile_variant generic_mv_moe_fast   shaders/generic_mv.comp  -DMOE_IDX -DNO_IQ
+compile_variant mxfp4_dp4a_moe        shaders/gemm/mxfp4_dp4a.comp -DMOE_IDX
 compile_variant generic_mv_mb8        shaders/generic_mv.comp  -DMB=8
 compile_variant generic_mv_mb8_fast   shaders/generic_mv.comp  -DMB=8  -DNO_IQ
 compile_variant generic_attn_prefix_tail shaders/generic_attn_prefix.comp -DPASS_TAIL

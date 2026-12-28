@@ -51,6 +51,14 @@ layout(push_constant) uniform PC {
     float scale;     // output multiplier (1.0 normally, or router weight for MoE)
     uint  bias_off;  // f32 offset of optional bias in w_f32[] (0xFFFFFFFF = none)
     uint  split_off; // f32 offset of the split-K partial-sum region in act[] (SPLIT_K > 1 and mode 0/2/3/4 only)
+#ifdef MOE_IDX
+    // generic_mv_moe (routed experts): workgroup.y = slot j in [0, n_tok * n_used).  The weight base is
+    // (w_byte_lo/hi) + expert * moe_stride with expert = act_u[moe_idx_off + j]; Y[j] = W_expert . X[xt], where
+    // xt = j / n_used (gate / up: one X row per token) or j when bit 31 of moe_nused_x is set (down: one X row per slot).
+    uint  moe_stride;   // bytes per expert (multiple of 4)
+    uint  moe_idx_off;  // u32 offset in act[] of the expert ids
+    uint  moe_nused_x;  // n_used | (x_per_slot << 31)
+#endif
 };
 
 const float KVALUES_IQ4NL[16] = float[16](
@@ -606,8 +614,17 @@ void main() {
         return;
     }
 
+#ifdef MOE_IDX
+    {
+        uint ex = act_u[moe_idx_off + t];
+        w = WRef(((uint64_t(w_byte_hi) << 32ul) | uint64_t(w_byte_lo)) + uint64_t(ex) * uint64_t(moe_stride));
+    }
+    uint xt = ((moe_nused_x & 0x80000000u) != 0u) ? t : t / (moe_nused_x & 0xFFFFu);
+#else
+    uint xt = t;
+#endif
     uint xs = (x_stride != 0u) ? x_stride : K;
-    uint xbase = x_off + t * xs;
+    uint xbase = x_off + xt * xs;
     uint lane = tid & 63u;
     uint grp = tid >> 6u;
     uint n_sg = (WG_X + gl_SubgroupSize - 1u) / gl_SubgroupSize;
