@@ -1,0 +1,44 @@
+<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CLI Reference — gojo</title><meta name="description" content="gojo: run massive MoE and dense LLMs on a single AMD or NVIDIA GPU in pure Vulkan.">
+<link rel="stylesheet" href="style.css"><script src="site.js"></script></head><body>
+<header class="top"><button id="menu" aria-label="Menu">☰</button><a class="brand" href="index.html">🕶️ gojo</a><span class="sp"></span><a href="https://github.com/wfzyx/gojo">GitHub</a><button id="theme">◐ Theme</button></header>
+<div class="wrap"><nav class="side"><a href="index.html">Overview & Quick Start</a><a href="architectures.html">Architectures & Backends</a><a href="quantization.html">Quantization & MXFP4 DP4A</a><a href="multi-gpu.html">Multi-GPU & GPU MoE / MLA</a><a href="memory.html">Speculative Decoding & Memory</a><a href="api.html">Server & API Reference</a><a href="benchmarks.html">Benchmarks & Self-Tests</a><a href="cli.html" class="cur">CLI Reference</a><div class="h">Links</div><a href="https://github.com/wfzyx/gojo">GitHub</a></nav><main>
+<h1>CLI Options Reference</h1>
+<div class="tw"><table>
+<tr><th>Option</th><th>Applies to</th><th>Meaning</th></tr>
+<tr><td><code>-m, --model FILE</code></td><td>all</td><td>GGUF model</td></tr>
+<tr><td><code>-c N</code></td><td>serve / gen / bench</td><td>context size</td></tr>
+<tr><td><code>--generic</code></td><td>serve / gen / kld</td><td>force the generic reference backend (required for unsupported architectures, GPTQ / NanoQuant, HorizonKV)</td></tr>
+<tr><td><code>-ngl N</code></td><td>generic</td><td>GPU layers (default: auto-fit VRAM)</td></tr>
+<tr><td><code>--devices LIST</code>, <code>--tensor-split W</code></td><td>generic</td><td>multi-GPU layer-split: devices <code>0,1,..</code> / <code>all</code> (duplicates allowed), per-device layer weights (default: VRAM)</td></tr>
+<tr><td><code>--gemm mxfp4_generic</code></td><td>generic</td><td>force the f32 <code>generic_mv</code> decode for <code>MXFP4</code> instead of DP4A</td></tr>
+<tr><td><code>--draft N</code>, <code>-md FILE</code></td><td>gen / specgen</td><td>MTP depth / DFlash 2 draft model</td></tr>
+<tr><td><code>--parallel N</code> (<code>-np</code>)</td><td>serve</td><td>shared-prefix agent slots, 1..16 (default 1)</td></tr>
+<tr><td><code>--kv-cache-dir DIR</code> (<code>--slot-save-path</code>)</td><td>serve</td><td>disk-backed prompt-KV snapshots</td></tr>
+<tr><td><code>--no-overthink</code>, <code>--think-bias VAL</code>, <code>--think-bias-words LIST</code>, <code>--think-budget N</code>, <code>--think-loop-break</code></td><td>serve</td><td><strong>OPT-IN, all OFF by default (exact <code>llama.cpp</code> KLD parity).</strong> <code>--think-bias</code> lowers hesitation tokens (default words <code>Actually,Wait,Hmm,Maybe,Perhaps,Alternatively,reconsider,rethink,revisit</code>, resolved to single tokens per vocab) only inside the thinking block; <code>--think-budget</code> / <code>--think-loop-break</code> close the block cleanly by feeding <code>&lt;/think&gt;</code> / <code>[/THINK]</code> through the model; <code>--no-overthink</code> = <code>--think-bias -4.0</code> + <code>--think-loop-break</code></td></tr>
+<tr><td><code>--logit-bias SPEC</code></td><td>serve</td><td>OPT-IN server-default token biases (<code>ID:VAL,...</code> or llama.cpp <code>ID-VAL</code>); a request <code>logit_bias</code> (even <code>{}</code>) replaces it</td></tr>
+<tr><td><code>--tune</code>, <code>--no-tune</code>, <code>--tune-refresh</code></td><td>generic</td><td>per-GPU kernel auto-tuner and its cache</td></tr>
+<tr><td><code>--pulsar</code>, <code>--disable-pulsar</code></td><td>all</td><td>Pulsar <code>MT12</code> lossless compression (default ON for <code>Q4_0</code>; <code>--pulsar</code> adds <code>Q4_K</code>)</td></tr>
+<tr><td><code>--disable-freehands</code> (<code>--disable-freeweights</code>)</td><td>all</td><td>turn off orthogonal subspace projection (or <code>GOJO_DISABLE_FREEHANDS=1</code>)</td></tr>
+<tr><td><code>doctor</code> / <code>--doctor</code>, <code>--url URL</code></td><td>doctor</td><td>end-to-end soft-gateway smoke test</td></tr>
+<tr><td><code>--horizon-kv</code></td><td>generic</td><td><strong>opt-in</strong> constant-VRAM tiered KV cache (approximate attention)</td></tr>
+<tr><td><code>--horizon-kv-budget N</code></td><td>generic</td><td>active GPU KV tokens per full-attention layer (default <code>1024</code>)</td></tr>
+<tr><td><code>--horizon-kv-refresh N</code></td><td>generic</td><td>decode steps between cold-block recall refreshes (default <code>16</code>)</td></tr>
+<tr><td><code>--horizon-kv-dir DIR</code></td><td>generic</td><td>spill cold <code>int8</code> blocks to NVMe instead of Host RAM</td></tr>
+</table></div>
+
+<h2 id="env">Environment variables</h2>
+<div class="tw"><table>
+<tr><th>Variable</th><th>Effect</th></tr>
+<tr><td><code>GOJO_DISABLE_FREEHANDS=1</code></td><td>disable Freehands projection</td></tr>
+<tr><td><code>GOJO_FW_SCALE</code></td><td>projection scale (<code>0</code> disables)</td></tr>
+<tr><td><code>GOJO_DISABLE_PULSAR=1</code></td><td>disable Pulsar <code>MT12</code> compression</td></tr>
+<tr><td><code>GOJO_GEN_VRAM_MIB=&lt;n&gt;</code></td><td>override the generic VRAM budget</td></tr>
+<tr><td><code>GOJO_GEN_CPU_MOE=1</code>, <code>GOJO_GEN_CPU_MLA=1</code></td><td>force CPU MoE / MLA reference</td></tr>
+<tr><td><code>GOJO_GGT_BENCH=1</code></td><td>benchmark mode for <code>generic-gpu-test</code></td></tr>
+</table></div>
+<p>Deep docs for the remaining env vars: <a href="https://github.com/wfzyx/gojo/blob/master/CONTRIBUTING.md">CONTRIBUTING.md</a>.</p>
+
+<h2 id="tests">Self-tests</h2>
+<p><code>fw-test</code>, <code>draft-test</code>, <code>generic-test</code>, <code>generic-gpu-test</code>, <code>quant-test</code>, <code>tune-test</code>, <code>batch-test</code>, <code>hkv-test</code>, <code>pulsar-test</code> — see <a href="benchmarks.html#selftests">Benchmarks &amp; Self-Tests</a>.</p>
+<div class="pager"><span><a href="benchmarks.html">← Benchmarks & Self-Tests</a></span><span></span></div></main></div></body></html>

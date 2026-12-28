@@ -1,0 +1,45 @@
+<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quantization &amp; MXFP4 DP4A — gojo</title><meta name="description" content="gojo: run massive MoE and dense LLMs on a single AMD or NVIDIA GPU in pure Vulkan.">
+<link rel="stylesheet" href="style.css"><script src="site.js"></script></head><body>
+<header class="top"><button id="menu" aria-label="Menu">☰</button><a class="brand" href="index.html">🕶️ gojo</a><span class="sp"></span><a href="https://github.com/wfzyx/gojo">GitHub</a><button id="theme">◐ Theme</button></header>
+<div class="wrap"><nav class="side"><a href="index.html">Overview & Quick Start</a><a href="architectures.html">Architectures & Backends</a><a href="quantization.html" class="cur">Quantization & MXFP4 DP4A</a><a href="multi-gpu.html">Multi-GPU & GPU MoE / MLA</a><a href="memory.html">Speculative Decoding & Memory</a><a href="api.html">Server & API Reference</a><a href="benchmarks.html">Benchmarks & Self-Tests</a><a href="cli.html">CLI Reference</a><div class="h">Links</div><a href="https://github.com/wfzyx/gojo">GitHub</a></nav><main>
+<h1>Quantization &amp; MXFP4 → INT8 DP4A</h1>
+<p>Exotic and standard quants, one engine.</p>
+<h2 id="standard">Standard GGUF types</h2>
+<p><code>F32</code>, <code>F16</code>, <code>BF16</code>, <code>Q4_0</code>, <code>Q8_0</code>, <code>Q2_K</code>–<code>Q6_K</code> (<code>Q2_K … Q8_0</code>), <code>IQ1_S</code>, <code>IQ2_XXS/XS/S</code>, <code>IQ3_XXS/S</code>, <code>IQ4_NL/XS</code>, <code>Q2_0</code>, <code>MXFP4</code> — all verified against <code>llama.cpp</code> KLD. <code>MXFP4</code> MTP (native multi-token prediction heads) is supported too.</p>
+
+<h2 id="eq">Magnitude Elastic Quantization (<code>EQ1–EQ8</code> + <code>RHT256</code>)</h2>
+<p>Native Vulkan trellis decoding with fused <code>RHT256</code> Hadamard. gojo runs Magnitude's own format natively: <strong><code>127.1 t/s</code> MTP / <code>94.8 t/s</code> plain</strong> on <code>Qwen4-35B-A3B-EQ3</code> (15.6 GB, <code>-c 4096</code>, 100% VRAM on both). That is <code>+39%</code> vs Magnitude DFlash2 (<code>91.7 t/s</code>), <code>+25%</code> plain and <code>+71%</code> MTP. <a href="benchmarks.html">Full numbers</a>.</p>
+
+<h2 id="pulsar">Pulsar <code>MT12</code> lossless weight compression</h2>
+<p>Bit-exact automatic lossless packing, <strong>default ON for <code>Q4_0</code></strong> projections. Add <code>--pulsar</code> to also pack <code>Q4_K</code>. <code>--disable-pulsar</code> or <code>GOJO_DISABLE_PULSAR=1</code> turns it off. Check with <code>gojo pulsar-test</code>.</p>
+
+<h2 id="gptq">GPTQ INT4 &amp; NanoQuant</h2>
+<ul>
+<li><strong>GPTQ INT4</strong> (<code>desc_act</code>, symmetric and asymmetric): kernel <code>gptq_mv.comp</code>, converter <a href="https://github.com/wfzyx/gojo/blob/master/tools/convert_gptq.py">tools/convert_gptq.py</a>.</li>
+<li><strong>NanoQuant sub-1-bit</strong> low-rank binary weights: kernel <code>nanoquant_mv.comp</code>, converter <a href="https://github.com/wfzyx/gojo/blob/master/tools/convert_nanoquant.py">tools/convert_nanoquant.py</a>.</li>
+<li>Both run through <code>--generic</code>. <code>gojo quant-test</code> checks GPU vs CPU exactness (GPTQ INT4 + NanoQuant parity &amp; GB/s).</li>
+</ul>
+
+<h2 id="dp4a">Integer-exact MXFP4 → INT8 DP4A</h2>
+<p>Uses <code>dotPacked4x8EXT</code> (<code>v_dot4_i32_i8</code> / <code>dp4a</code>).</p>
+<ul>
+<li>Raw 17 B / 32-weight <code>MXFP4</code> blocks stay in VRAM (zero bloat).</li>
+<li>Every <code>E2M1</code> weight doubled is an exact <code>int8</code> in <code>[-12, 12]</code>, so the weight conversion error is <strong><code>0.000%</code></strong>. The only error is the per-32 <code>INT8</code> activation quantization, <code>~0.37%</code> RMS.</li>
+<li>Works on Vega 20 / MI60, RDNA and NVIDIA via <code>VK_KHR_shader_integer_dot_product</code>.</li>
+<li><code>--generic</code> and <code>core.gemm</code> use it <strong>automatically</strong> for any <code>MXFP4</code> tensor, including GPU MoE experts and MLA weights. GPUs without <code>dp4a</code> fall back to the f32 <code>generic_mv</code> decode (force with <code>--gemm mxfp4_generic</code>).</li>
+<li>Kernels: <code>mxfp4_dp4a.comp</code> (matvec), <code>mxfp4_dp4a_mm.comp</code> (tiled GEMM).</li>
+<li>Inspired by <code>arXiv:2611.00486</code>.</li>
+</ul>
+<p>Verify with <code>gojo quant-test</code>: it compares the GPU against an exact CPU reference and reports GB/s and TOPS.</p>
+<h3>Measured parity</h3>
+<p>From <code>gojo generic-gpu-test</code> (synthetic GGUFs, CPU reference vs GPU on RTX 3070 Ti and RX 7900 XT, single device and layer-split):</p>
+<div class="tw"><table>
+<tr><th>Case</th><th class="n">relRMS</th></tr>
+<tr><td>Exact quant types, MoE</td><td class="n"><code>1e-7</code></td></tr>
+<tr><td>Exact quant types, MLA (f16 latent cache flips a rounding on a few elements)</td><td class="n"><code>1.6e-5</code></td></tr>
+<tr><td><code>MXFP4</code>, MoE</td><td class="n"><code>3e-4</code></td></tr>
+<tr><td><code>MXFP4</code>, MLA + MoE (per-32 <code>INT8</code> activation quantization)</td><td class="n"><code>2e-3</code></td></tr>
+<tr><td><code>MXFP4</code> with <code>--gemm mxfp4_generic</code></td><td class="n"><code>6e-8</code></td></tr>
+</table></div>
+<div class="pager"><span><a href="architectures.html">← Architectures & Backends</a></span><span><a href="multi-gpu.html">Multi-GPU & GPU MoE / MLA →</a></span></div></main></div></body></html>

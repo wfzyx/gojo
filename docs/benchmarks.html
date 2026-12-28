@@ -1,0 +1,53 @@
+<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Benchmarks &amp; Self-Tests — gojo</title><meta name="description" content="gojo: run massive MoE and dense LLMs on a single AMD or NVIDIA GPU in pure Vulkan.">
+<link rel="stylesheet" href="style.css"><script src="site.js"></script></head><body>
+<header class="top"><button id="menu" aria-label="Menu">☰</button><a class="brand" href="index.html">🕶️ gojo</a><span class="sp"></span><a href="https://github.com/wfzyx/gojo">GitHub</a><button id="theme">◐ Theme</button></header>
+<div class="wrap"><nav class="side"><a href="index.html">Overview & Quick Start</a><a href="architectures.html">Architectures & Backends</a><a href="quantization.html">Quantization & MXFP4 DP4A</a><a href="multi-gpu.html">Multi-GPU & GPU MoE / MLA</a><a href="memory.html">Speculative Decoding & Memory</a><a href="api.html">Server & API Reference</a><a href="benchmarks.html" class="cur">Benchmarks & Self-Tests</a><a href="cli.html">CLI Reference</a><div class="h">Links</div><a href="https://github.com/wfzyx/gojo">GitHub</a></nav><main>
+<h1>Benchmarks &amp; Self-Tests</h1>
+<img src="moe_offload.png" alt="MoE Offload Benchmarks">
+<h2 id="amd">Same-GPU — AMD RX 7900 XT (20 GB)</h2>
+<div class="tw"><table>
+<tr><th>Engine</th><th class="n">Qwen4-35B-A3B (<code>UD-Q4_K_M</code>, 35.2 GB)</th><th class="n">Qwen4-35B-A3B (<code>EQ3</code>, 15.6 GB)</th><th class="n">Qwen3.8-Flash-Next 125B (<code>UD-IQ1_S</code>, 66.4 GB)</th><th class="n">Inkling 2 Mini (<code>UD-Q4_K_M</code>, Looped)</th><th class="n">NemoChonk-Nano-95B (<code>UD-IQ2_XXS</code>, 26.8 GB)</th></tr>
+<tr><td><strong><code>gojo</code> (Vulkan · Lossless)</strong></td><td class="n"><strong><code>175.9 t/s</code></strong></td><td class="n"><strong><code>127.1 t/s</code></strong> <em>(MTP)</em> · <strong><code>94.8 t/s</code></strong> <em>(plain)</em></td><td class="n"><strong><code>109.1 t/s</code></strong></td><td class="n"><strong><code>66.5 t/s</code></strong></td><td class="n"><strong><code>114.4 t/s</code></strong></td></tr>
+<tr><td><strong>Avalon</strong></td><td class="n"><code>151.0 t/s</code></td><td class="n">—</td><td class="n"><code>98.0 t/s</code></td><td class="n">—</td><td class="n">—</td></tr>
+<tr><td><strong>Magnitude (v0.3.55)</strong></td><td class="n">—</td><td class="n"><code>91.7 t/s</code> <em>(DFlash2)</em> · <code>75.8 t/s</code> <em>(plain)</em> · <code>74.5 t/s</code> <em>(MTP)</em></td><td class="n">—</td><td class="n">—</td><td class="n">—</td></tr>
+<tr><td><strong>Strata (ROCm HIP)</strong></td><td class="n"><code>116.4 t/s</code></td><td class="n">—</td><td class="n"><code>68.0 t/s</code></td><td class="n">—</td><td class="n">—</td></tr>
+<tr><td><strong><code>llama.cpp</code> (Vulkan)</strong></td><td class="n"><code>61.9 t/s</code></td><td class="n">—</td><td class="n"><code>~5.0 t/s</code></td><td class="n"><code>49.0 t/s</code></td><td class="n">—</td></tr>
+</table></div>
+<img src="magnitude_eq3_h2h.png" alt="Magnitude Elastic Quants EQ3 Head-to-Head">
+<p>EQ3 head-to-head: <code>Qwen4-35B-A3B-EQ3</code>, <code>-c 4096</code>, 100% VRAM on both engines. gojo is <code>+39%</code> vs Magnitude DFlash2, <code>+25%</code> plain, <code>+71%</code> MTP.</p>
+
+<h2 id="nvidia">Same-GPU — NVIDIA RTX 3070 Ti Laptop (8 GB)</h2>
+<div class="tw"><table>
+<tr><th>Engine</th><th class="n">Qwen4-35B-A3B (<code>UD-Q4_K_M</code>, 35.2 GB)</th></tr>
+<tr><td><strong><code>gojo</code> (Vulkan · Lossless)</strong></td><td class="n"><strong><code>72.1 t/s</code></strong></td></tr>
+<tr><td><strong>Strata (CUDA)</strong></td><td class="n"><code>66.8 t/s</code></td></tr>
+<tr><td><strong><code>llama.cpp</code> (Vulkan)</strong></td><td class="n"><code>~19–33 t/s</code></td></tr>
+</table></div>
+
+<h2 id="dense">Dense speculative decoding</h2>
+<p><strong>LFM3-1.7B + DFlash2:</strong> gojo hits <code>2,447 tok/s</code> (<code>3.07 ms/cycle</code>, 512/512 exact parity) on an RX 7900 XT — matching Apple Metal 4 on an M5 Max (<code>2,439.7 tok/s</code>, <code>3.185 ms/cycle</code>).</p>
+
+<h2 id="other">Other headline numbers</h2>
+<div class="tw"><table>
+<tr><th>Feature</th><th>Result</th><th>Check</th></tr>
+<tr><td>Seismic-Lite <code>--generic</code> + <code>--tune</code></td><td><code>2.61×</code> decode on LFM3-1.7B (up to <code>2.6×</code> on unseen archs)</td><td><code>gojo tune-test</code></td></tr>
+<tr><td><code>--parallel N</code> shared-prefix</td><td><code>10.5×</code> (RX 7900 XT), <code>7.5×</code> (RTX 3070 Ti) attention throughput</td><td><code>gojo batch-test</code></td></tr>
+<tr><td><code>--kv-cache-dir</code></td><td><code>60.8×</code> faster cold-restart TTFT</td><td><code>gojo batch-test</code></td></tr>
+<tr><td>HorizonKV</td><td><code>16×</code> / <code>64×</code> smaller GPU KV at 16K / 64K, 100% sharp-needle recall</td><td><code>gojo hkv-test</code></td></tr>
+<tr><td>GPU MoE + MLA (<code>--generic</code>)</td><td>decode up to <code>362×</code> vs CPU (RX 7900 XT, <code>MXFP4</code>)</td><td><code>GOJO_GGT_BENCH=1 gojo generic-gpu-test</code></td></tr>
+<tr><td><code>MXFP4 → INT8</code> DP4A</td><td><code>0.000%</code> weight error, <code>~0.37%</code> RMS activation error</td><td><code>gojo quant-test</code></td></tr>
+<tr><td>Multi-GPU layer-split</td><td>bit-identical to one device (64/64 tokens, <code>max|logit diff| = 0</code>)</td><td><code>gojo generic-gpu-test --devices 0,0</code></td></tr>
+</table></div>
+<p>Details: <a href="memory.html">Speculative Decoding &amp; Memory</a>, <a href="multi-gpu.html">Multi-GPU &amp; GPU MoE / MLA</a>, <a href="quantization.html">Quantization</a>.</p>
+
+<h2 id="selftests">Built-in verification &amp; benchmark suites</h2>
+<pre><code>./build/gojo fw-test            # Freehands / Freeweights orthogonal projection
+./build/gojo quant-test         # GPTQ INT4 + NanoQuant + MXFP4 DP4A parity &amp; GB/s / TOPS
+./build/gojo tune-test          # Seismic-lite per-GPU auto-tuner &amp; cache
+./build/gojo batch-test         # Shared-prefix multi-agent attention + --kv-cache-dir
+./build/gojo hkv-test           # HorizonKV DC-Box recall + Host RAM / NVMe roundtrip
+./build/gojo generic-gpu-test   # GPU MoE / MLA vs CPU reference (--device N, --devices A,B)
+./build/gojo doctor -m model.gguf   # end-to-end soft-gateway smoke test</code></pre>
+<p>Full list: <code>fw-test</code>, <code>draft-test</code>, <code>generic-test</code>, <code>generic-gpu-test</code>, <code>quant-test</code>, <code>tune-test</code>, <code>batch-test</code>, <code>hkv-test</code>, <code>pulsar-test</code>, plus <code>verify-arch</code> and <code>doctor</code>.</p>
+<div class="pager"><span><a href="api.html">← Server & API Reference</a></span><span><a href="cli.html">CLI Reference →</a></span></div></main></div></body></html>

@@ -1,0 +1,48 @@
+<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Server &amp; API Reference — gojo</title><meta name="description" content="gojo: run massive MoE and dense LLMs on a single AMD or NVIDIA GPU in pure Vulkan.">
+<link rel="stylesheet" href="style.css"><script src="site.js"></script></head><body>
+<header class="top"><button id="menu" aria-label="Menu">☰</button><a class="brand" href="index.html">🕶️ gojo</a><span class="sp"></span><a href="https://github.com/wfzyx/gojo">GitHub</a><button id="theme">◐ Theme</button></header>
+<div class="wrap"><nav class="side"><a href="index.html">Overview & Quick Start</a><a href="architectures.html">Architectures & Backends</a><a href="quantization.html">Quantization & MXFP4 DP4A</a><a href="multi-gpu.html">Multi-GPU & GPU MoE / MLA</a><a href="memory.html">Speculative Decoding & Memory</a><a href="api.html" class="cur">Server & API Reference</a><a href="benchmarks.html">Benchmarks & Self-Tests</a><a href="cli.html">CLI Reference</a><div class="h">Links</div><a href="https://github.com/wfzyx/gojo">GitHub</a></nav><main>
+<h1>Server &amp; API Reference</h1>
+<p><code>gojo serve</code> is a drop-in OpenAI-compatible server for <code>llama-swap</code>, Open WebUI and any OpenAI-compatible client. It applies vendor-recommended sampling defaults per architecture (enforced in CI by <code>scripts/ci_check_sampling.py</code>).</p>
+<pre><code>./build/gojo serve -m /path/to/model.gguf --port 8080</code></pre>
+<h2 id="openai">OpenAI-compatible endpoints</h2>
+<div class="tw"><table>
+<tr><th>Endpoint</th><th>Purpose</th></tr>
+<tr><td><code>POST /v1/chat/completions</code></td><td>Chat, streaming (SSE), thinking, tool calls.</td></tr>
+<tr><td><code>POST /v1/completions</code></td><td>Raw text completion.</td></tr>
+<tr><td><code>GET /v1/models</code></td><td>Model list.</td></tr>
+<tr><td><code>GET /props</code></td><td>Server properties.</td></tr>
+<tr><td><code>GET /health</code></td><td>Health check.</td></tr>
+</table></div>
+<p>Server-side options: <code>--logit-bias SPEC</code> sets opt-in default token biases (<code>ID:VAL,...</code> or llama.cpp <code>ID-VAL</code>); a request <code>logit_bias</code> (even <code>{}</code>) replaces it. See <a href="cli.html">CLI reference</a> for <code>--parallel</code>, <code>--kv-cache-dir</code> and the thinking flags.</p>
+
+<h2 id="decision">One-pass decisions (Rubick-compatible)</h2>
+<p>Available on every backend with host logits / hidden states.</p>
+<h3><code>POST /v1/decision</code></h3>
+<p>Request <code>{state, question, options:{"A":"..","B":".."}}</code> → response <code>{best_option, best_description, probabilities, usage}</code>. One prefill (chat-templated, thinking off), softmax over the option-label logits.</p>
+<h3><code>POST /v1/decision/multi</code></h3>
+<p>Request <code>{state, questions:[..1-5..]}</code> → response <code>{results:{question: P(true)}, usage}</code>. One prefill over the <code>2^N</code> bitmask labels, marginalised per bit. HTTP 400 outside 1–5 questions.</p>
+<pre><code>curl -s localhost:8080/v1/decision -H 'content-type: application/json' -d '{
+  "state": "The build is red and the deploy window closes in 10 minutes.",
+  "question": "What should we do?",
+  "options": {"A": "Roll back", "B": "Hotfix forward"}
+}'</code></pre>
+
+<h2 id="embeddings">Embeddings (<code>POST /v1/embeddings</code>)</h2>
+<p>Request <code>{input: str|[str], pooling: last|mean|none, layer: -1|0..n_layer-1|"platonic", prompt_eol, normalize}</code> → OpenAI-style vectors.</p>
+<ul>
+<li><strong>Default:</strong> the PromptEOL last-token state of the final layer.</li>
+<li><code>layer</code> picks the residual after that layer. <code>"platonic"</code> = <code>n_layer/3</code>, the early-middle band of <strong>Platonic-Context</strong>.</li>
+<li><code>pooling:"none"</code> returns every token state for ColBERT-style MaxSim (<code>prompt_eol</code> defaults off then).</li>
+<li>Vectors are L2-normalised unless <code>normalize:false</code>.</li>
+<li>Backends without hidden-state hooks answer HTTP 501. Multi-GPU <code>--devices</code> mode does not provide hidden states.</li>
+</ul>
+<pre><code>curl -s localhost:8080/v1/embeddings -H 'content-type: application/json' \
+  -d '{"input": "hello world", "layer": "platonic"}'</code></pre>
+
+<h2 id="llama-swap">Behind llama-swap</h2>
+<p>llama-swap's router only knows the OpenAI paths. Call the extra endpoints through <code>/upstream/&lt;model&gt;/v1/...</code>.</p>
+<h2 id="doctor">Smoke test</h2>
+<p><code>gojo doctor</code> exercises the whole gateway surface — see <a href="index.html#doctor">Quick Start</a>.</p>
+<div class="pager"><span><a href="memory.html">← Speculative Decoding & Memory</a></span><span><a href="benchmarks.html">Benchmarks & Self-Tests →</a></span></div></main></div></body></html>

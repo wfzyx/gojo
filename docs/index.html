@@ -1,0 +1,62 @@
+<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Overview &amp; Quick Start — gojo</title><meta name="description" content="gojo: run massive MoE and dense LLMs on a single AMD or NVIDIA GPU in pure Vulkan.">
+<link rel="stylesheet" href="style.css"><script src="site.js"></script></head><body>
+<header class="top"><button id="menu" aria-label="Menu">☰</button><a class="brand" href="index.html">🕶️ gojo</a><span class="sp"></span><a href="https://github.com/wfzyx/gojo">GitHub</a><button id="theme">◐ Theme</button></header>
+<div class="wrap"><nav class="side"><a href="index.html" class="cur">Overview & Quick Start</a><a href="architectures.html">Architectures & Backends</a><a href="quantization.html">Quantization & MXFP4 DP4A</a><a href="multi-gpu.html">Multi-GPU & GPU MoE / MLA</a><a href="memory.html">Speculative Decoding & Memory</a><a href="api.html">Server & API Reference</a><a href="benchmarks.html">Benchmarks & Self-Tests</a><a href="cli.html">CLI Reference</a><div class="h">Links</div><a href="https://github.com/wfzyx/gojo">GitHub</a></nav><main>
+<h1>gojo</h1>
+<p><strong>Run massive MoE &amp; dense LLMs on a single AMD or NVIDIA GPU in pure Vulkan — faster than Strata, Avalon, Magnitude, and <code>llama.cpp</code>, with exact <code>llama.cpp</code> output quality.</strong></p>
+<p>Written from scratch in <strong>Odin + GLSL</strong>. No CUDA lock-in, no ROCm headaches, no quality-degrading shortcuts.</p>
+<img src="moe_offload.png" alt="MoE Offload Benchmarks">
+
+<h2 id="why">Why gojo?</h2>
+<ul>
+<li><strong>Beats Strata (+51–60%), Magnitude (+39% on its own EQ3 format), &amp; Avalon (+11–16%) — losslessly:</strong> every model runs stock GGUFs with verified <code>llama.cpp</code> KLD parity and vendor-recommended sampling defaults. Fast without making your model dumber.</li>
+<li><strong>Broadest exotic &amp; standard quant support in Vulkan</strong> — see <a href="quantization.html">Quantization</a>.</li>
+<li><strong>Built-in opt-out Freehands / Freeweights orthogonal projection:</strong> drop a compatible <code>.gguf</code> direction map next to your model (or in <code>~/.cache/llama-decensor/</code>) and gojo applies runtime orthogonal subspace projection automatically — zero weight edits, zero overhead when absent, instant opt-out via <code>--disable-freehands</code> (or <code>GOJO_DISABLE_FREEHANDS=1</code> / <code>GOJO_FW_SCALE=0</code>). See <a href="memory.html#freehands">Freehands</a>.</li>
+<li><strong>Opt-in HorizonKV (<code>--horizon-kv</code> / <code>--horizon-kv-dir</code>):</strong> constant-VRAM tiered <code>int8</code> KV offloading with <code>DC-Box</code> (<code>UB ∪ Midpoint</code>) pruning in Host RAM (default) or NVMe for ultra-long contexts (<code>64K–1M</code>) on 8–20 GB GPUs. <em>Strictly opt-in approximate attention (OFF by default); standard mode stays bit-exact full-KV.</em></li>
+<li><strong>Seismic-Lite <code>--generic</code> + first-load per-GPU <code>--tune</code> cache:</strong> vectorized LDS-staged multi-row + deterministic split-K generic matmul with automatic per-GPU benchmarking, parity verification and disk caching (<code>~/.cache/gojo/tune/</code>). Up to <strong>2.6×</strong> decode speedup on any unseen GGUF architecture across AMD, NVIDIA and Intel GPUs (<code>gojo tune-test</code>).</li>
+<li><strong>Shared-prefix multi-agent batching (<code>--parallel N</code>) + disk prompt KV cache (<code>--kv-cache-dir</code>):</strong> inspired by <code>blood.cpp</code> / <code>llama.blood</code> — up to 16 concurrent local agents share one prefix KV read (<code>10.5×</code> attention throughput on RX 7900 XT, <code>7.5×</code> on RTX 3070 Ti, bit-exact greedy parity); <code>--kv-cache-dir</code> gives <code>60.8×</code> faster cold-restart TTFT.</li>
+<li><strong>AMD &amp; NVIDIA via Vulkan 1.3:</strong> one codebase, one binary, both vendors. Fast specialized kernels for <code>qwen4exp</code>, <code>nemochonk</code>, <code>hy_v4_flash</code>, <code>inkling2</code>, <code>lfm2moe</code>, <code>lfm3</code>, <code>muse-glimmer</code>, <code>qwen35</code> and <code>dory2</code>, plus hybrid VRAM + pinned-RAM + SDMA lookahead MoE offloading and the <code>--generic</code> fallback.</li>
+<li><strong>Speculative decoding built in:</strong> native MTP (<code>--draft 3</code>), DFlash 2 / DSpark (<code>-md draft.gguf</code>), and zero-weight N-gram lookup.</li>
+<li><strong>Drop-in OpenAI API server:</strong> ready for <code>llama-swap</code>, Open WebUI and any OpenAI-compatible client, with automatic vendor-recommended sampling defaults (<code>scripts/ci_check_sampling.py</code>).</li>
+</ul>
+
+<h2 id="quickstart">Quick Start</h2>
+<p><strong>Requirements:</strong> <code>odin</code>, <code>glslc</code> (shaderc), <code>cc</code>, and a Vulkan 1.3 driver (<code>libvulkan.so.1</code>).</p>
+<pre><code># 1. Build
+./build.sh
+
+# 2. Start an OpenAI-compatible server (/v1/chat/completions, /v1/models, /health)
+./build/gojo serve -m /path/to/model.gguf --port 8080
+
+# 3. Optional power-user flags
+./build/gojo serve -m /path/to/model.gguf --kv-cache-dir ~/.cache/gojo/kv --parallel 8
+./build/gojo gen   -m /path/to/model.gguf --generic --tune -n 512
+./build/gojo gen   -m /path/to/model.gguf --generic --horizon-kv --horizon-kv-budget 1024 -n 512</code></pre>
+
+<h3 id="gen">Generate text: <code>gojo gen</code></h3>
+<pre><code>./build/gojo gen -m /path/to/model.gguf -n 256 -c 4096
+./build/gojo gen -m /path/to/model.gguf --generic -n 512      # any architecture, Day-0
+./build/gojo gen -m /path/to/model.gguf --draft 3 -n 256      # MTP speculative decoding
+./build/gojo gen -m /path/to/model.gguf -md draft.gguf -n 256 # DFlash 2 draft model</code></pre>
+
+<h3 id="serve">Serve: <code>gojo serve</code></h3>
+<p>Starts the OpenAI-compatible server. See the <a href="api.html">API reference</a>.</p>
+
+<h3 id="doctor">Soft-gateway smoke test: <code>gojo doctor</code></h3>
+<p>Checks health, <code>/v1/models</code>, chat + clean EOS, thinking, forced tool call + tool-result round-trip, and SSE. It spawns <code>gojo serve</code> on a free port and tears it down. Exit <code>0</code> = all pass, <code>1</code> = any failure.</p>
+<pre><code>./build/gojo doctor -m /path/to/model.gguf                  # same as: gojo --doctor -m ...
+./build/gojo doctor --url http://127.0.0.1:9090 -m my-model # test a running server (llama-swap, gojo serve)</code></pre>
+
+<h3 id="generic">Unsupported architecture? Use <code>--generic</code></h3>
+<p><code>--generic</code> forces the generic reference backend. It is required for unsupported architectures, GPTQ / NanoQuant, and HorizonKV. See <a href="architectures.html#generic">Day-0 generic support</a>.</p>
+
+<h2 id="contribute">Add your favorite model (human or AI agent)</h2>
+<p>Want gojo to run your favorite model at flagship speed? A step-by-step kernel authoring skill serves human contributors and coding agents:</p>
+<ul>
+<li><strong>Kernel Authoring Skill:</strong> <a href="https://github.com/wfzyx/gojo/blob/master/skills/gojo-kernel-authoring/SKILL.md">skills/gojo-kernel-authoring/SKILL.md</a> — day-0 <code>--generic</code> bootstrap to custom Vulkan shaders, KLD parity checks, vendor-recommended sampling, and PR verification.</li>
+<li><strong>Architecture, env vars &amp; deep docs:</strong> <a href="https://github.com/wfzyx/gojo/blob/master/CONTRIBUTING.md">CONTRIBUTING.md</a></li>
+</ul>
+<h2 id="license">License</h2>
+<p>MIT + NC (No Anthropic / No Claude) — see <a href="https://github.com/wfzyx/gojo/blob/master/LICENSE.md">LICENSE.md</a>.</p>
+<div class="pager"><span></span><span><a href="architectures.html">Architectures & Backends →</a></span></div></main></div></body></html>

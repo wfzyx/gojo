@@ -1,0 +1,50 @@
+<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Multi-GPU &amp; GPU MoE / MLA — gojo</title><meta name="description" content="gojo: run massive MoE and dense LLMs on a single AMD or NVIDIA GPU in pure Vulkan.">
+<link rel="stylesheet" href="style.css"><script src="site.js"></script></head><body>
+<header class="top"><button id="menu" aria-label="Menu">☰</button><a class="brand" href="index.html">🕶️ gojo</a><span class="sp"></span><a href="https://github.com/wfzyx/gojo">GitHub</a><button id="theme">◐ Theme</button></header>
+<div class="wrap"><nav class="side"><a href="index.html">Overview & Quick Start</a><a href="architectures.html">Architectures & Backends</a><a href="quantization.html">Quantization & MXFP4 DP4A</a><a href="multi-gpu.html" class="cur">Multi-GPU & GPU MoE / MLA</a><a href="memory.html">Speculative Decoding & Memory</a><a href="api.html">Server & API Reference</a><a href="benchmarks.html">Benchmarks & Self-Tests</a><a href="cli.html">CLI Reference</a><div class="h">Links</div><a href="https://github.com/wfzyx/gojo">GitHub</a></nav><main>
+<h1>Multi-GPU &amp; GPU MoE / MLA</h1>
+<h2 id="layer-split">Multi-GPU layer-split (<code>--devices</code>, <code>--tensor-split</code>)</h2>
+<p>Applies to <code>--generic</code> gen / serve / kld. Pipeline parallelism over N Vulkan devices, so a model larger than one GPU (e.g. 4x MI60) splits cleanly. Layers <code>[0, n_layer)</code> are cut into contiguous ranges, one per device; each device owns its weights, KV cache, activations and shader pipelines (including the GEMM kernels). Embedding runs on the first device, output norm + <code>lm_head</code> on the last. Only the <code>[M, n_embd]</code> f32 hidden state crosses a boundary (device → host-visible staging → next device), about 0.5 ms per hop on an RTX 3070 Ti.</p>
+<ul>
+<li><code>--devices 0,1,...</code> or <code>--devices all</code> (every discrete GPU). Repeating an index (<code>--devices 0,0</code>) makes N independent logical <code>VkDevice</code>s on one GPU: a parity / handoff test on a single-GPU machine. Output is bit-identical to one device (64/64 greedy tokens, <code>max|logit diff| = 0</code>).</li>
+<li><code>--tensor-split w0,w1,...</code> sets the layer-split weights (default: each device's VRAM). Example: <code>--devices 0,1 --tensor-split 1,3</code> puts 25% of the layers on device 0.</li>
+<li>Needs devices of one vendor / driver. <code>-ngl</code> is ignored (all layers live on the GPUs). <code>--horizon-kv</code>, <code>--parallel N</code>, <code>--kv-cache-dir</code>, <code>/v1/embeddings</code> hidden states and dory2 are not supported in this mode. Without <code>--devices</code> the single-GPU path is unchanged.</li>
+</ul>
+<pre><code>./build/gojo serve -m model.gguf --generic --devices all
+./build/gojo gen   -m model.gguf --generic --devices 0,1 --tensor-split 1,3 -n 256
+./build/gojo generic-gpu-test --devices 0,0     # single-GPU handoff parity test</code></pre>
+
+<h2 id="moe">GPU routed MoE, GPU MLA and automatic MXFP4 DP4A in <code>--generic</code></h2>
+<p><code>--generic</code> no longer sends routed experts and DeepSeek-style MLA attention through the CPU. Both run in Vulkan compute shaders, chosen per layer at load time with no flags.</p>
+<ul>
+<li><strong>GPU routed MoE</strong> (<code>shaders/generic_moe.comp</code>, <code>generic_mv.comp -DMOE_IDX</code>, <code>gemm/mxfp4_dp4a.comp -DMOE_IDX</code>): router logits → <code>softmax</code> / <code>sigmoid</code> → top-K (lowest index wins ties, like the CPU) → optional selection bias, weight renormalisation and scale → SwiGLU / GeGLU expert FFN → weighted sum, plus the shared expert (with its optional sigmoid gate). The expert matvecs index the fused <code>ffn_{gate,up,down}_exps</code> tensors through the GPU-resident expert ids, so there is no host round trip. Every quant type <code>generic_mv</code> decodes works, and <code>MXFP4</code> experts take the integer-exact DP4A kernel.</li>
+<li><strong>GPU MLA</strong> (<code>shaders/generic_mla.comp</code>): <code>attn_q_a</code> → <code>attn_q_a_norm</code> → <code>attn_q_b</code> (or <code>attn_q</code>), <code>attn_kv_a_mqa</code>, RoPE on <code>qk_rope_hd</code>, <code>attn_kv_a_norm</code>, f16 latent KV cache, <code>attn_kv_b</code> expansion of each new token (cached once in f32), online-softmax attention, <code>attn_output</code>. It matches <code>gen_cpu_mla_attn</code>.</li>
+<li><strong>Automatic <code>MXFP4</code> DP4A:</strong> if the GGUF holds any <code>.MXFP4</code> tensor (dense, MLA or expert), <code>--generic</code> initialises <code>core.gemm</code> on each stage's device and sends every <code>.MXFP4</code> matmul through <code>mxfp4_dp4a.comp</code> / <code>mxfp4_dp4a_mm.comp</code> (f32 <code>generic_mv</code> decode on GPUs without <code>dp4a</code>; force it with <code>--gemm mxfp4_generic</code>). Other quant types keep the <code>generic_mv</code> path. See <a href="quantization.html#dp4a">MXFP4 DP4A</a>.</li>
+<li><strong>Fit check and fallback:</strong> a layer's experts (or MLA weights and caches) go to VRAM while they fit in the device budget (device-local heap − 1.5 GiB). A layer that does not fit keeps the CPU path, and gojo prints <code>generic: GPU MoE a/b layers, GPU MLA c/d layers</code>.</li>
+<li><strong><code>--devices</code>:</strong> each pipeline stage plans and uploads only its own layer range's experts and MLA weights.</li>
+<li><strong>Limits:</strong> up to 1024 experts and 64 active experts per token, fused <code>ffn_*_exps</code> tensors only (per-expert tensors stay on CPU), a 4-byte-aligned expert stride. MLA keeps a per-layer f32 expansion cache of <code>n_ctx × n_head × (qk_nope + v_hd)</code> floats, so very long contexts push MLA layers back to the CPU.</li>
+</ul>
+
+<h3 id="env">Environment overrides</h3>
+<div class="tw"><table>
+<tr><th>Variable</th><th>Effect</th></tr>
+<tr><td><code>GOJO_GEN_VRAM_MIB=&lt;n&gt;</code></td><td>Overrides the total VRAM budget for the fit check. Needed on GPUs shared with other jobs.</td></tr>
+<tr><td><code>GOJO_GEN_CPU_MOE=1</code></td><td>Force the CPU reference for MoE (A/B parity runs).</td></tr>
+<tr><td><code>GOJO_GEN_CPU_MLA=1</code></td><td>Force the CPU reference for MLA (A/B parity runs).</td></tr>
+<tr><td><code>GOJO_GGT_BENCH=1</code></td><td>Make <code>gojo generic-gpu-test</code> print the CPU vs GPU speed benchmark.</td></tr>
+</table></div>
+
+<h3 id="parity">Parity</h3>
+<p><code>gojo generic-gpu-test [--device N] [--devices A,B]</code> (synthetic GGUFs, CPU reference vs GPU on RTX 3070 Ti and RX 7900 XT, single device and layer-split): exact quant types <code>relRMS</code> <code>1e-7</code> (MoE) to <code>1.6e-5</code> (MLA, the f16 latent cache flips a rounding on a few elements); <code>MXFP4</code> <code>3e-4</code> (MoE) to <code>2e-3</code> (MLA + MoE), which is the per-32 <code>INT8</code> activation quantization; with <code>--gemm mxfp4_generic</code> the <code>MXFP4</code> cases drop to <code>6e-8</code>.</p>
+
+<h3 id="speed">Speed</h3>
+<p><code>GOJO_GGT_BENCH=1 gojo generic-gpu-test</code>, DeepSeek-V2-Lite-shaped synthetic model: 2048 hidden, 16 heads, MLA 512/128/64/128, 64 experts top-6 + 2×1408 shared; CPU vs GPU MoE + MLA.</p>
+<div class="tw"><table>
+<tr><th>GPU</th><th>Case</th><th class="n">Decode</th><th class="n">Prefill (M=64)</th></tr>
+<tr><td>RTX 3070 Ti (4 layers)</td><td><code>Q4_K</code> experts</td><td class="n"><code>302 → 5.0 ms/token</code> (60×)</td><td class="n"><code>3741 → 222 ms</code> (17×)</td></tr>
+<tr><td>RTX 3070 Ti (4 layers)</td><td><code>MXFP4</code></td><td class="n"><code>335 → 2.4 ms/token</code> (140×)</td><td class="n"><code>4727 → 82 ms</code> (57×)</td></tr>
+<tr><td>RX 7900 XT (2 layers)</td><td><code>Q4_K</code> experts</td><td class="n"><code>231 → 1.2 ms</code> (198×)</td><td class="n">—</td></tr>
+<tr><td>RX 7900 XT (2 layers)</td><td><code>MXFP4</code></td><td class="n"><code>248 → 0.68 ms</code> (362×)</td><td class="n">—</td></tr>
+</table></div>
+<div class="pager"><span><a href="quantization.html">← Quantization & MXFP4 DP4A</a></span><span><a href="memory.html">Speculative Decoding & Memory →</a></span></div></main></div></body></html>
