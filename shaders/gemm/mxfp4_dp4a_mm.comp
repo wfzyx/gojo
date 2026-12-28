@@ -1,0 +1,141 @@
+#version 460
+// Integer-exact MXFP4 x INT8 dp4a tiled GEMM for prefill (M >= 16), companion of mxfp4_dp4a.comp (same weight layout, same
+// pre-quantized activations: xq packed i8x4 in act_u[], per-32 scales xd in act[]).  Tile 64 rows x 64 tokens, 256 threads,
+// 4x4 outputs per thread; four 32-weight blocks (4 x 17 B per row) per barrier (K tail zero-padded).  The E2M1 -> int8 decode happens once per tile
+// element in shared memory and is reused by 64 tokens.
+//
+// Dispatch: ((N + 63) / 64, (M + 63) / 64, 1).  Push constants as mxfp4_dp4a.comp (mode ignored; x_stride unused).
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { uint u[]; };
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint w_lo, w_hi;
+    uint N, K, M;
+    uint x_off;      // u32 offset of xq in act_u[]
+    uint y_off;      // f32 offset of Y in act[]
+    uint x_stride;
+    uint y_stride;   // 0 => N
+    uint mode;
+    uint aux;        // f32 offset of xd[M, K/32] in act[]
+    uint pad;
+};
+
+uint dec4(uint n) {
+    uint m  = n & 0x07070707u;
+    uint f5 = ((m + 0x03030303u) & 0x08080808u) >> 3u;
+    uint f7 = ((m + 0x01010101u) & 0x08080808u) >> 3u;
+    uint mag = m + ((m & 0x03030303u) & (f5 * 255u)) + (f7 << 1u);
+    uint neg = mag & (((n >> 3u) & 0x01010101u) * 255u);
+    return ((mag | 0x80808080u) - (neg << 1u)) ^ 0x80808080u;
+}
+
+#define KB 4u            // 32-weight blocks per barrier
+#define SS (KB * 8u + 1u) // LDS row stride in words (odd: conflict-free token / row strides)
+
+shared uint  sw[64 * SS];
+shared uint  sx[64 * SS];
+shared float sdw[KB * 64];
+shared float sdx[KB * 64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint t0 = gl_WorkGroupID.y * 64u;
+    uint nb = K >> 5u;
+    WRef w = WRef((uint64_t(w_hi) << 32ul) | uint64_t(w_lo));
+    bool x_vec = (x_off & 3u) == 0u;
+
+    uint tx = tid & 15u, ty = tid >> 4u;
+    float acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = 0.0;
+
+    for (uint b0 = 0u; b0 < nb; b0 += KB) {
+        // weights: 64 rows x KB blocks x 4 parts = 1024 tasks, 4 per thread; task = (row, block, part of 8 weights)
+        [[unroll]] for (uint it = 0u; it < 4u; it++) {
+            uint task = tid + 256u * it;
+            uint lr = task >> 4u, lb = (task >> 2u) & 3u, lq = task & 3u;
+            uint b = b0 + lb;
+            uint wa = 0u, wb = 0u;
+            float dd = 0.0;
+            if ((n0 + lr) < N && b < nb) {
+                uint64_t p = uint64_t(n0 + lr) * uint64_t(nb) * 17ul + uint64_t(b) * 17ul;
+                uint wi = uint(p >> 2ul);
+                uint sh = (uint(p) & 3u) * 8u;
+                uint ish = 31u - sh;
+                uint c0 = w.u[wi], c1 = w.u[wi + 1u], c2 = w.u[wi + 2u], c3 = w.u[wi + 3u], c4 = w.u[wi + 4u];
+                uint v0 = (c0 >> sh) | ((c1 << 1u) << ish);
+                uint v1 = (c1 >> sh) | ((c2 << 1u) << ish);
+                uint v2 = (c2 >> sh) | ((c3 << 1u) << ish);
+                uint v3 = (c3 >> sh) | ((c4 << 1u) << ish);
+                uint v4 = c4 >> sh;
+                uint e = v0 & 255u;
+                dd = (e < 2u) ? uintBitsToFloat(0x00200000u << e) : uintBitsToFloat((e - 1u) << 23u);
+                uint q0 = (v0 >> 8u) | (v1 << 24u);
+                uint q1 = (v1 >> 8u) | (v2 << 24u);
+                uint q2 = (v2 >> 8u) | (v3 << 24u);
+                uint q3 = (v3 >> 8u) | (v4 << 24u);
+                uint qa = ((lq & 1u) == 0u) ? q0 : q2;
+                uint qb = ((lq & 1u) == 0u) ? q1 : q3;
+                uint sh4 = (lq >> 1u) * 4u; // parts 0,1: low nibbles (weights 0..15); 2,3: high nibbles (16..31)
+                wa = dec4((qa >> sh4) & 0x0F0F0F0Fu);
+                wb = dec4((qb >> sh4) & 0x0F0F0F0Fu);
+            }
+            sw[lr * SS + lb * 8u + lq * 2u]      = wa;
+            sw[lr * SS + lb * 8u + lq * 2u + 1u] = wb;
+            if (lq == 0u) sdw[lb * 64u + lr] = dd;
+        }
+        // activations: 64 tokens x KB*8 words, 2 x uvec4 per thread
+        [[unroll]] for (uint it = 0u; it < 2u; it++) {
+            uint idx = tid + 256u * it;      // 512 uvec4
+            uint tk = idx >> 3u, w4 = idx & 7u; // w4: uvec4 index in the token's 32 words
+            uint t = t0 + tk;
+            uvec4 v = uvec4(0u);
+            uint wo = b0 * 8u + w4 * 4u;
+            if (t < M && wo < K / 4u) {
+                uint o = x_off + t * (K >> 2u) + wo;
+                if (x_vec) v = act_u4[o >> 2u];
+                else v = uvec4(act_u[o], act_u[o + 1u], act_u[o + 2u], act_u[o + 3u]);
+            }
+            uint so = tk * SS + w4 * 4u;
+            sx[so] = v.x; sx[so + 1u] = v.y; sx[so + 2u] = v.z; sx[so + 3u] = v.w;
+        }
+        [[unroll]] for (uint lb = 0u; lb < KB; lb++) {
+            if (tid < 64u) sdx[lb * 64u + tid] = ((t0 + tid) < M && (b0 + lb) < nb) ? act[aux + (t0 + tid) * nb + b0 + lb] : 0.0;
+        }
+        barrier();
+
+        [[dont_unroll]] for (uint lb = 0u; lb < KB; lb++) {
+            int idot[4][4];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) [[unroll]] for (uint j = 0u; j < 4u; j++) idot[i][j] = 0;
+            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                uint wv[4], xv[4];
+                [[unroll]] for (uint i = 0u; i < 4u; i++) wv[i] = sw[(ty + 16u * i) * SS + lb * 8u + k];
+                [[unroll]] for (uint j = 0u; j < 4u; j++) xv[j] = sx[(tx + 16u * j) * SS + lb * 8u + k];
+                [[unroll]] for (uint i = 0u; i < 4u; i++)
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) idot[i][j] += dotPacked4x8EXT(int(wv[i]), int(xv[j]));
+            }
+            float sc_x[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) sc_x[j] = sdx[lb * 64u + tx + 16u * j];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                float sw_i = sdw[lb * 64u + ty + 16u * i];
+                [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] += float(idot[i][j]) * (sw_i * sc_x[j]);
+            }
+        }
+        barrier();
+    }
+
+    uint ys = (y_stride != 0u) ? y_stride : N;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        uint n = n0 + ty + 16u * i;
+        if (n >= N) continue;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint t = t0 + tx + 16u * j;
+            if (t < M) act[y_off + t * ys + n] = acc[i][j];
+        }
+    }
+}

@@ -1,0 +1,137 @@
+#version 460
+// Integer-exact MXFP4 -> INT8 dp4a matvec / small-M GEMM (arXiv:2611.00486).
+//
+// Weights stay as raw GGUF MXFP4 blocks in VRAM (17 B / 32 weights: u8 E8M0 exponent e, then 16 bytes where the low nibble of
+// byte j is weight j and the high nibble is weight j + 16).  Every E2M1 value doubled is an exact int8 in [-12, 12]
+//   LUT = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}
+// so the block dot product is one exact integer dotPacked4x8EXT chain against the INT8 activations; the float scale
+// 2^(e-128) (= 0.5 * 2^(e-127), the 0.5 undoes the doubling) * d_x is applied once per 32 weights.  Zero weight requantization.
+// The LUT is evaluated branch-free on 4 nibbles at once (dec4, SWAR); the host self-test checks it against the LUT bit for bit.
+//
+// Dispatch:
+//   mode 0 (matmul, write): ((N + 3) / 4, 1, 1), local_size_x = 128, BM tokens per dispatch (spec const 1, 2, 4, 8)
+//   mode 4 (quantize f32 -> int8 + per-32 scale): ((K + 511) / 512, M, 1)
+//          writes packed i8x4 to act_u[y_off + t*(K/4)], f32 scales to act[aux + t*(K/32)]
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+#include "common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { uint u[]; };
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BM = 1;
+
+layout(push_constant) uniform PC {
+    uint w_lo, w_hi; // 64-bit GPU address of the raw MXFP4 tensor
+    uint N;          // output rows
+    uint K;          // inner dim (multiple of 32)
+    uint M;          // tokens in this dispatch
+    uint x_off;      // mode 0: u32 offset of xq in act_u[]; mode 4: f32 offset of X in act[]
+    uint y_off;      // mode 0: f32 offset of Y in act[]; mode 4: u32 offset of xq in act_u[]
+    uint x_stride;   // mode 4: f32 stride of X per token (0 => K)
+    uint y_stride;   // mode 0: f32 stride of Y per token (0 => N)
+    uint mode;
+    uint aux;        // f32 offset of the scales xd[M, K/32] in act[]
+    uint pad;
+};
+
+// 4 nibbles (one per byte, 0..15) -> 4 packed int8 holding LUT[nibble]
+uint dec4(uint n) {
+    uint m  = n & 0x07070707u;
+    uint f5 = ((m + 0x03030303u) & 0x08080808u) >> 3u;  // m >= 5
+    uint f7 = ((m + 0x01010101u) & 0x08080808u) >> 3u;  // m == 7
+    uint mag = m + ((m & 0x03030303u) & (f5 * 255u)) + (f7 << 1u); // 0 1 2 3 4 6 8 12
+    uint neg = mag & (((n >> 3u) & 0x01010101u) * 255u);
+    return ((mag | 0x80808080u) - (neg << 1u)) ^ 0x80808080u;
+}
+
+void do_block(WRef w, uint64_t row_b, uint b, uint nb, uint xq_stride, inout float acc[BM]) {
+    uint64_t p = row_b + uint64_t(b) * 17ul;
+    uint wi = uint(p >> 2ul);
+    uint sh = (uint(p) & 3u) * 8u;
+    uint b0 = w.u[wi], b1 = w.u[wi + 1u], b2 = w.u[wi + 2u], b3 = w.u[wi + 3u], b4 = w.u[wi + 4u];
+    // byte-shifted view starting at the block's first byte (e): v0..v3 = bytes 0..15, v4 low byte = byte 16
+    uint ish = 31u - sh;
+    uint v0 = (b0 >> sh) | ((b1 << 1u) << ish);
+    uint v1 = (b1 >> sh) | ((b2 << 1u) << ish);
+    uint v2 = (b2 >> sh) | ((b3 << 1u) << ish);
+    uint v3 = (b3 >> sh) | ((b4 << 1u) << ish);
+    uint v4 = (b4 >> sh);
+    uint e = v0 & 255u;
+    float d = (e < 2u) ? uintBitsToFloat(0x00200000u << e) : uintBitsToFloat((e - 1u) << 23u);
+    // qs words (bytes 1..16)
+    uint q0 = (v0 >> 8u) | (v1 << 24u);
+    uint q1 = (v1 >> 8u) | (v2 << 24u);
+    uint q2 = (v2 >> 8u) | (v3 << 24u);
+    uint q3 = (v3 >> 8u) | (v4 << 24u);
+    uint wl0 = dec4(q0 & 0x0F0F0F0Fu), wl1 = dec4(q1 & 0x0F0F0F0Fu), wl2 = dec4(q2 & 0x0F0F0F0Fu), wl3 = dec4(q3 & 0x0F0F0F0Fu);
+    uint wh0 = dec4((q0 >> 4u) & 0x0F0F0F0Fu), wh1 = dec4((q1 >> 4u) & 0x0F0F0F0Fu);
+    uint wh2 = dec4((q2 >> 4u) & 0x0F0F0F0Fu), wh3 = dec4((q3 >> 4u) & 0x0F0F0F0Fu);
+
+    uint xb = x_off + b * 8u;
+    [[unroll]] for (uint t = 0u; t < BM; t++) {
+        uint xo = xb + t * xq_stride;
+        int dot = dotPacked4x8EXT(int(wl0), int(act_u[xo]));
+        dot += dotPacked4x8EXT(int(wl1), int(act_u[xo + 1u]));
+        dot += dotPacked4x8EXT(int(wl2), int(act_u[xo + 2u]));
+        dot += dotPacked4x8EXT(int(wl3), int(act_u[xo + 3u]));
+        dot += dotPacked4x8EXT(int(wh0), int(act_u[xo + 4u]));
+        dot += dotPacked4x8EXT(int(wh1), int(act_u[xo + 5u]));
+        dot += dotPacked4x8EXT(int(wh2), int(act_u[xo + 6u]));
+        dot += dotPacked4x8EXT(int(wh3), int(act_u[xo + 7u]));
+        acc[t] += float(dot) * (d * act[aux + t * nb + b]);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (mode == 4u) {
+        uint t = gl_WorkGroupID.y;
+        uint k4 = (gl_WorkGroupID.x * 512u >> 2u) + tid;
+        if (k4 >= (K >> 2u)) return;
+        uint xs4 = ((x_stride != 0u) ? x_stride : K) >> 2u;
+        vec4 v = act4[(x_off >> 2u) + t * xs4 + k4];
+        float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
+        amax = max(amax, subgroupShuffleXor(amax, 4u));
+        float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        ivec4 q4 = clamp(ivec4(roundEven(v * inv)), ivec4(-127), ivec4(127));
+        act_u[y_off + t * (K >> 2u) + k4] = (uint(q4.x) & 255u) | ((uint(q4.y) & 255u) << 8u)
+                                          | ((uint(q4.z) & 255u) << 16u) | ((uint(q4.w) & 255u) << 24u);
+        if ((tid & 7u) == 0u) act[aux + t * (K >> 5u) + (k4 >> 3u)] = amax * (1.0 / 127.0);
+        return;
+    }
+
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint n = gl_WorkGroupID.x * 4u + warp;
+    if (n >= N) return;
+
+    WRef w = WRef((uint64_t(w_hi) << 32ul) | uint64_t(w_lo));
+    uint nb = K >> 5u;
+    uint64_t row_b = uint64_t(n) * uint64_t(nb) * 17ul;
+    uint xq_stride = K >> 2u;
+    uint ys = (y_stride != 0u) ? y_stride : N;
+
+    float acc[BM];
+    [[unroll]] for (uint t = 0u; t < BM; t++) acc[t] = 0.0;
+
+    uint b = lane;
+    for (; b + 32u < nb; b += 64u) { // two independent blocks per iteration: more loads in flight
+        do_block(w, row_b, b, nb, xq_stride, acc);
+        do_block(w, row_b, b + 32u, nb, xq_stride, acc);
+    }
+    if (b < nb) do_block(w, row_b, b, nb, xq_stride, acc);
+
+    [[unroll]] for (uint t = 0u; t < BM; t++) {
+        float v = acc[t];
+        v += subgroupShuffleXor(v, 1u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 16u);
+        if (lane == 0u) act[y_off + t * ys + n] = v;
+    }
+}

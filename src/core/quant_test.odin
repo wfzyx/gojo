@@ -218,6 +218,263 @@ bench_case :: proc(t: ^QT, c: Case, label: string, r: ^Rng) {
 		f64(copies * g.stride) / (1 << 20), cold, gbs(len(c.blob), cold), warm, gbs(len(c.blob), warm))
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MXFP4 -> INT8 dp4a (exact 2 x E2M1): GPU mxfp4_dp4a[_mm] vs CPU references + bandwidth / TOPS benchmark
+// ---------------------------------------------------------------------------------------------------------------------
+
+@(private = "file")
+MX_LUT := [16]i32{0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}
+
+@(private = "file")
+mx_round_even :: proc(v: f32) -> f32 { // GLSL roundEven (the GPU quantizer): ties go to the even integer
+	f := math.floor(v)
+	d := v - f
+	if d < 0.5 do return f
+	if d > 0.5 do return f + 1
+	return math.mod(f, 2) == 0 ? f : f + 1
+}
+
+@(private = "file")
+mx_scale :: proc(e: u8) -> f32 { // 2^(e-128), exact (denormal for e < 2 like ggml's E8M0 half-scale)
+	return e < 2 ? transmute(f32)(u32(0x00200000) << u32(e)) : transmute(f32)((u32(e) - 1) << 23)
+}
+
+// device buffers for one MXFP4 case: weight copies (BDA) + f32 activations / output / int8 activations in the act binding
+@(private = "file")
+MxRig :: struct {
+	wb, ab, stage, dummy: Buffer,
+	stride, copies, M, K, N: int,
+	x_off, y_off, xq_off, xd_off: u32, // f32 / u32 offsets in the act buffer
+}
+
+@(private = "file")
+mx_rig_make :: proc(t: ^QT, blob: []u8, M, K, N, copies: int) -> (g: MxRig) {
+	ctx := t.ctx
+	g.M, g.K, g.N, g.copies = M, K, N, copies
+	g.stride = align_up(len(blob), 256)
+	g.wb = buffer_create(ctx, g.stride * copies, .Device, bda = true)
+	up: Uploader
+	uploader_init(ctx, &up, 64 << 20)
+	for i in 0 ..< copies {
+		off := 0
+		for off < len(blob) {
+			n := min(len(blob) - off, 32 << 20)
+			dst := uploader_alloc(ctx, &up, &g.wb, i * g.stride + off, n)
+			copy(dst, blob[off:off + n])
+			off += n
+		}
+	}
+	uploader_destroy(ctx, &up)
+	g.x_off = 0
+	g.y_off = u32(align_up(M * K, 64))
+	g.xq_off = g.y_off + u32(align_up(M * N, 64))
+	g.xd_off = g.xq_off + u32(align_up(M * K / 4, 64))
+	total := int(g.xd_off) + align_up(M * K / 32, 64)
+	g.ab = buffer_create(ctx, total * 4, .Device)
+	g.stage = buffer_create(ctx, total * 4, .Host)
+	g.dummy = buffer_create(ctx, 256, .Device)
+	vk_bind_buffers(ctx, {&g.wb, &g.ab, &g.dummy, &g.dummy, &g.dummy})
+	return
+}
+
+@(private = "file")
+mx_rig_free :: proc(t: ^QT, g: ^MxRig) {
+	buffer_destroy(t.ctx, &g.wb)
+	buffer_destroy(t.ctx, &g.ab)
+	buffer_destroy(t.ctx, &g.stage)
+	buffer_destroy(t.ctx, &g.dummy)
+}
+
+@(private = "file")
+mx_barrier_xfer :: proc(cb: vk.CommandBuffer) {
+	mb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.SHADER_WRITE, .TRANSFER_WRITE}, dstAccessMask = {.SHADER_READ, .SHADER_WRITE, .TRANSFER_READ, .TRANSFER_WRITE, .HOST_READ}}
+	vk.CmdPipelineBarrier(cb, {.COMPUTE_SHADER, .TRANSFER}, {.COMPUTE_SHADER, .TRANSFER, .HOST}, {}, 1, &mb, 0, nil, 0, nil)
+}
+
+@(private = "file")
+mx_mat :: proc(g: ^MxRig, base: u64, ty: GGML_Type) -> GenMat {
+	return GenMat{byte_off = base, type = ty, N = u32(g.N), K = u32(g.K), bias_off = 0xFFFFFFFF}
+}
+
+// timed average (us) of the weight matmul only (activations already quantized), over `iters` dispatches
+@(private = "file")
+mx_time_us :: proc(t: ^QT, gc: ^GemmCtx, g: ^MxRig, iters: int, rotate: bool) -> f64 {
+	base := buffer_address(t.ctx, g.wb)
+	rec :: proc(t: ^QT, gc: ^GemmCtx, g: ^MxRig, base: u64, n: int, rotate: bool) {
+		cmd_begin(t.ctx, t.cb, true)
+		vk.CmdResetQueryPool(t.cb, t.ctx.query_pool, 0, 2)
+		vk.CmdWriteTimestamp(t.cb, {.TOP_OF_PIPE}, t.ctx.query_pool, 0)
+		for i in 0 ..< n {
+			W := mx_mat(g, base + u64((rotate ? i % g.copies : 0) * g.stride), .MXFP4)
+			gemm_mxfp4(gc, t.cb, W, g.xq_off, g.xd_off, g.y_off, u32(g.M))
+		}
+		vk.CmdWriteTimestamp(t.cb, {.BOTTOM_OF_PIPE}, t.ctx.query_pool, 1)
+		cmd_end(t.cb)
+		submit_wait(t.ctx, t.cb)
+	}
+	rec(t, gc, g, base, max(g.copies, 3000 / max(1, g.M / 8)), rotate) // long warm-up: lets the GPU clocks ramp
+	rec(t, gc, g, base, iters, rotate)
+	ts: [2]u64
+	res := vk.GetQueryPoolResults(t.ctx.device, t.ctx.query_pool, 0, 2, size_of(ts), &ts[0], 8, {._64, .WAIT})
+	assert(res == .SUCCESS)
+	return f64(ts[1] - ts[0]) * t.ctx.timestamp_ns / 1e3 / f64(iters)
+}
+
+@(private = "file")
+mxfp4_case :: proc(t: ^QT, gc: ^GemmCtx, p_mv: Pipeline, K, N, M: int, r: ^Rng) {
+	nb := K / 32
+	blob := make([]u8, N * nb * 17)
+	defer delete(blob)
+	for &v in blob do v = u8(rng_u32(r))
+	for i in 0 ..< N * nb do blob[i * 17] = u8(118 + rng_u32(r) % 5) // E8M0 e in [118, 122]: scales 2^-10 .. 2^-6
+	x := make([]f32, M * K)
+	defer delete(x)
+	for &v in x do v = rng_f(r, -1, 1)
+
+	g := mx_rig_make(t, blob, M, K, N, 1)
+	defer mx_rig_free(t, &g)
+	xs := slice.reinterpret([]f32, g.stage.mapped[:M * K * 4])
+	copy(xs, x)
+	W := mx_mat(&g, buffer_address(t.ctx, g.wb), .MXFP4)
+	cmd_begin(t.ctx, t.cb, true)
+	vk.CmdCopyBuffer(t.cb, g.stage.buf, g.ab.buf, 1, &vk.BufferCopy{size = vk.DeviceSize(M * K * 4)})
+	mx_barrier_xfer(t.cb)
+	gemm_mxfp4_prep(gc, t.cb, g.x_off, g.xq_off, g.xd_off, u32(K), u32(M))
+	gemm_mxfp4(gc, t.cb, W, g.xq_off, g.xd_off, g.y_off, u32(M))
+	mx_barrier_xfer(t.cb)
+	vk.CmdCopyBuffer(t.cb, g.ab.buf, g.stage.buf, 1, &vk.BufferCopy{srcOffset = vk.DeviceSize(g.y_off * 4), dstOffset = vk.DeviceSize(g.y_off * 4), size = vk.DeviceSize(g.ab.size - int(g.y_off) * 4)})
+	cmd_end(t.cb)
+	submit_wait(t.ctx, t.cb)
+	y := slice.reinterpret([]f32, g.stage.mapped[int(g.y_off) * 4:][:M * N * 4])
+
+	gxq := slice.reinterpret([]u32, g.stage.mapped[int(g.xq_off) * 4:][:M * K])
+	gxd := slice.reinterpret([]f32, g.stage.mapped[int(g.xd_off) * 4:][:M * nb * 4])
+	// CPU references.  A: int8 activations (same quantizer as the GPU) x exact 2*E2M1 ints, integer-exact block dots.
+	// B: f32 activations x f32 MXFP4 weights (f64 accumulation).
+	ya := make([]f64, M * N)
+	yb := make([]f64, M * N)
+	defer {delete(ya); delete(yb)}
+	xq := make([]i32, K)
+	xd := make([]f32, nb)
+	defer {delete(xq); delete(xd)}
+	q_mismatch := 0
+	for tk in 0 ..< M {
+		xr := x[tk * K:(tk + 1) * K]
+		for b in 0 ..< nb {
+			// int8 acts / scales = the GPU quantizer's own output (read back), so reference A isolates the weight matmul;
+			// the CPU re-quantization only counts quantizer disagreements (non-IEEE division / FMA ulps on the GPU)
+			amax: f32
+			for j in 0 ..< 32 do amax = max(amax, abs(xr[b * 32 + j]))
+			inv: f32 = amax > 0 ? 127.0 / amax : 0
+			xd[b] = gxd[tk * nb + b]
+			for j in 0 ..< 32 {
+				wq := gxq[tk * (K / 4) + (b * 32 + j) / 4] >> (u32(j & 3) * 8)
+				xq[b * 32 + j] = i32(i8(wq & 255))
+				if xq[b * 32 + j] != i32(clamp(mx_round_even(xr[b * 32 + j] * inv), -127, 127)) do q_mismatch += 1
+			}
+		}
+		for n in 0 ..< N {
+			sa, sb: f64
+			for b in 0 ..< nb {
+				blk := blob[(n * nb + b) * 17:][:17]
+				d := f64(mx_scale(blk[0]))
+				idot: i32
+				fdot: f64
+				for j in 0 ..< 32 {
+					q := blk[1 + (j & 15)]
+					nib := j < 16 ? q & 15 : q >> 4
+					w := MX_LUT[nib]
+					idot += w * xq[b * 32 + j]
+					fdot += f64(w) * f64(xr[b * 32 + j])
+				}
+				sa += f64(idot) * (d * f64(xd[b]))
+				sb += fdot * d
+			}
+			ya[tk * N + n] = sa
+			yb[tk * N + n] = sb
+		}
+	}
+
+
+	max_a, ss_a, ss_ra, ss_b, ss_rb, max_ref: f64
+	for i in 0 ..< M * N {
+		ea := f64(y[i]) - ya[i]
+		eb := f64(y[i]) - yb[i]
+		max_a = max(max_a, abs(ea))
+		max_ref = max(max_ref, abs(ya[i]))
+		ss_a += ea * ea; ss_ra += ya[i] * ya[i]
+		ss_b += eb * eb; ss_rb += yb[i] * yb[i]
+	}
+	rel_a := math.sqrt(ss_a / ss_ra)
+	rel_b := math.sqrt(ss_b / ss_rb)
+	ok := max_a < QT_TOL && rel_a < 1e-4 && rel_b < 0.004
+	// portable fallback (no dp4a): generic_mv's f32 MXFP4 decode on f32 activations must match reference B to f32 rounding
+	mv_note := ""
+	if M == 8 {
+		pc := [12]u32{u32(W.byte_off), u32(W.byte_off >> 32), u32(GGML_Type.MXFP4), u32(N), u32(K), g.x_off, g.y_off, 0, 0, 0, f32w(1.0), 0xFFFFFFFF}
+		cmd_begin(t.ctx, t.cb, true)
+		cmd_dispatch(t.cb, t.ctx, p_mv, u32(N), u32(M), 1, pc[:])
+		mx_barrier_xfer(t.cb)
+		vk.CmdCopyBuffer(t.cb, g.ab.buf, g.stage.buf, 1, &vk.BufferCopy{srcOffset = vk.DeviceSize(g.y_off * 4), dstOffset = vk.DeviceSize(g.y_off * 4), size = vk.DeviceSize(M * N * 4)})
+		cmd_end(t.cb)
+		submit_wait(t.ctx, t.cb)
+		ym := slice.reinterpret([]f32, g.stage.mapped[int(g.y_off) * 4:][:M * N * 4])
+		ss_m: f64
+		for i in 0 ..< M * N do ss_m += (f64(ym[i]) - yb[i]) * (f64(ym[i]) - yb[i])
+		rel_m := math.sqrt(ss_m / ss_rb)
+		if rel_m > 1e-5 do ok = false
+		mv_note = fmt.tprintf(" | generic_mv f32 fallback vs f32 ref: relRMS=%.6f%%", rel_m * 100)
+	}
+	if !ok do t.fails += 1
+	fmt.printfln("mxfp4 dp4a %5dx%-5d M=%-3d (%s): vs INT8-act x 2*E2M1 ref: relRMS=%.6f%% max|err|=%.3e | vs f32-act x f32-MXFP4 ref: relRMS=%.4f%% (act-only quant) max|ref|=%.2f quantizer mismatches=%d/%d%s %s",
+		K, N, M, M >= 16 ? "tiled" : "matvec", rel_a * 100, max_a, rel_b * 100, max_ref, q_mismatch, M * K, mv_note, ok ? "OK" : "FAIL")
+}
+
+@(private = "file")
+mxfp4_bench :: proc(t: ^QT, gc: ^GemmCtx, K, N: int, r: ^Rng) {
+	nb := K / 32
+	blob := make([]u8, N * nb * 17)
+	defer delete(blob)
+	for &v in blob do v = u8(rng_u32(r))
+	for i in 0 ..< N * nb do blob[i * 17] = u8(118 + rng_u32(r) % 5)
+	{ // M = 1: effective weight GB/s, cold (working set >> L2 / Infinity Cache) and warm
+		copies := clamp((512 << 20) / align_up(len(blob), 256), 2, 1024)
+		g := mx_rig_make(t, blob, 1, K, N, copies)
+		defer mx_rig_free(t, &g)
+		warm := mx_time_us(t, gc, &g, 1000, false)
+		cold := mx_time_us(t, gc, &g, 1000, true)
+		gbs :: proc(bytes: int, us: f64) -> f64 {return f64(bytes) / us / 1e3}
+		fmt.printfln("bench mxfp4 dp4a %5dx%-5d M=1   blob=%.2f MiB (%d copies, %.0f MiB): cold %7.2f us %7.1f GB/s | warm %7.2f us %7.1f GB/s",
+			K, N, f64(len(blob)) / (1 << 20), copies, f64(copies * g.stride) / (1 << 20), cold, gbs(len(blob), cold), warm, gbs(len(blob), warm))
+	}
+	for M in ([?]int{8, 16, 128, 512}) { // decode batch / prefill: effective INT8 TOPS (2*M*N*K ops)
+		g := mx_rig_make(t, blob, M, K, N, 1)
+		defer mx_rig_free(t, &g)
+		us := mx_time_us(t, gc, &g, M >= 128 ? 100 : 200, false)
+		tops := 2.0 * f64(M) * f64(N) * f64(K) / us / 1e6
+		fmt.printfln("bench mxfp4 dp4a %5dx%-5d M=%-3d (%s): %8.2f us  %6.2f TOPS (INT8 dp4a, dequant+scale included)", K, N, M, M >= 16 ? "tiled" : "matvec", us, tops)
+	}
+}
+
+// the SWAR dec4 / LUT agreement is covered by the random-nibble blobs above; this exercises every (e, nibble) corner once
+@(private = "file")
+mxfp4_section :: proc(t: ^QT, r: ^Rng) {
+	fmt.println("--- MXFP4 -> INT8 DP4A (exact 2*E2M1) ---")
+	if .DP4A not_in t.ctx.caps {
+		fmt.println("mxfp4 dp4a: device lacks VK_KHR_shader_integer_dot_product, skipped (gemm_mat falls back to the generic_mv f32 decode)")
+		return
+	}
+	gc: GemmCtx
+	gemm_init(&gc, t.ctx, want_q4k = false, want_mxfp4 = true)
+	if !gc.has_mxfp4 do return
+	p_mv := pipeline_create(t.ctx, "generic_mv", SPV_GEN_MV_FAST)
+	for sh in ([?][2]int{{4096, 4096}, {4096, 14336}}) {
+		for M in ([?]int{1, 8, 128}) do mxfp4_case(t, &gc, p_mv, sh[0], sh[1], M, r)
+	}
+	for sh in ([?][2]int{{4096, 4096}, {4096, 14336}}) do mxfp4_bench(t, &gc, sh[0], sh[1], r)
+}
+
 cmd_quant_test :: proc(ctx: ^VkCtx) {
 	t := QT{ctx = ctx}
 	if v := os.get_env("GOJO_QX_STAGE", context.temp_allocator); v != "" do qx_dbg_stage = atoi(v)
@@ -279,6 +536,7 @@ cmd_quant_test :: proc(ctx: ^VkCtx) {
 			delete(c.blob)
 		}
 	}
+	mxfp4_section(&t, &r)
 	if t.fails > 0 {
 		fmt.printfln("quant-test: %d case(s) FAILED", t.fails)
 		os.exit(1)

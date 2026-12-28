@@ -18,6 +18,8 @@ SPV_Q4K_I8_RDNA3_N32 :: #load("../../build/shaders/q4k_i8_rdna3_n32.spv")
 SPV_Q4K_I8_RDNA3_N64 :: #load("../../build/shaders/q4k_i8_rdna3_n64.spv")
 SPV_Q8_I8_RDNA3      :: #load("../../build/shaders/q8_i8_rdna3.spv")
 SPV_QUANT_CM_F16     :: #load("../../build/shaders/quant_cm_f16.spv")
+SPV_MXFP4_DP4A       :: #load("../../build/shaders/mxfp4_dp4a.spv")
+SPV_MXFP4_DP4A_MM    :: #load("../../build/shaders/mxfp4_dp4a_mm.spv")
 
 GemmKernelDesc :: struct {
 	name:     string,
@@ -114,6 +116,10 @@ GemmCtx :: struct {
 	has_quant_cm:    bool,
 	p_mv:            Pipeline,
 	has_mv:          bool,
+	// Integer-exact MXFP4 -> INT8 dp4a (mxfp4_dp4a.comp matvec / M < 16, mxfp4_dp4a_mm.comp tiled prefill); needs .DP4A.
+	p_mxfp4:         [9]Pipeline, // BM = 1, 2, 4, 8 (index 1 doubles as the f32 -> int8 activation quantizer, mode 4)
+	p_mxfp4_mm:      Pipeline,
+	has_mxfp4:       bool,
 	// Pulsar MT12 packed-weight table (GenMat.mt12 != 0); populated by generic_load unless --disable-pulsar.
 	mt12:            GemmMT12,
 	// exact: never quantize activations to Q8_1 (portable FP16 coopmat Q4_K kernels for every M, no dp4a / int8 paths).
@@ -140,9 +146,17 @@ gemm_select :: proc(ctx: ^VkCtx, table: []GemmKernelDesc, fallback_name: string,
 	return best, found
 }
 
-gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, want_multi := false, exact := false) {
+gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, want_multi := false, exact := false, want_mxfp4 := false) {
 	g.ctx = ctx
 	g.exact = exact
+	if (want_mxfp4 || want_multi) && .DP4A in ctx.caps && ctx.gemm_mode != "mxfp4_generic" {
+		for bm in ([4]u32{1, 2, 4, 8}) {
+			sp := [1]u32{bm}
+			g.p_mxfp4[bm] = pipeline_create(ctx, "mxfp4_dp4a", SPV_MXFP4_DP4A, sp[:])
+		}
+		g.p_mxfp4_mm = pipeline_create(ctx, "mxfp4_dp4a_mm", SPV_MXFP4_DP4A_MM)
+		g.has_mxfp4 = true
+	}
 	if want_q4k {
 		for bm in ([4]u32{1, 2, 4, 8}) {
 			sp := [1]u32{bm}
@@ -313,12 +327,57 @@ gemm_q8 :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, qs_off, d_off, N, K, xq_off, 
 	}
 }
 
+// True when gemm_mat serves this weight type (MXFP4 additionally needs .DP4A, otherwise it takes the generic_mv f32 decode).
+gemm_can_handle :: proc(g: ^GemmCtx, t: GGML_Type) -> bool {
+	#partial switch t {
+	case .MXFP4: return g.has_mxfp4
+	case .Q4_K: return true
+	}
+	return g.has_mv
+}
+
+// Quantize X[M, K] f32 -> int8 (per-32 scale max|x| / 127, symmetric) into xq (packed i8x4) / xd for the MXFP4 dp4a kernels.
+gemm_mxfp4_prep :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, x_off, xq_off, xd_off, K, M: u32) {
+	pc := [12]u32{0, 0, 0, K, M, x_off, xq_off, 0, 0, 4, xd_off, 0}
+	cmd_dispatch(cb, g.ctx, g.p_mxfp4[1], (K + 511) / 512, M, 1, pc[:])
+	cmd_barrier(cb)
+}
+
+// Y[M, N] = X[M, K] @ W^T for raw GGUF MXFP4 (17 B / 32), activations pre-quantized by gemm_mxfp4_prep.
+// M >= 16: 64x64 tiled kernel (compute-bound); otherwise the row-per-warp matvec kernel, up to 8 tokens per dispatch.
+gemm_mxfp4 :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, xq_off, xd_off, y_off, M: u32, y_stride: u32 = 0) {
+	addr := W.byte_off
+	if M >= 16 {
+		pc := [12]u32{u32(addr), u32(addr >> 32), W.N, W.K, M, xq_off, y_off, 0, y_stride, 0, xd_off, 0}
+		cmd_dispatch(cb, g.ctx, g.p_mxfp4_mm, (W.N + 63) / 64, (M + 63) / 64, 1, pc[:])
+		return
+	}
+	gx := (W.N + 3) / 4
+	t0: u32 = 0
+	for t0 < M {
+		rem := M - t0
+		bm: u32 = 1
+		if rem >= 8 do bm = 8
+		else if rem >= 4 do bm = 4
+		else if rem >= 2 do bm = 2
+		ys := y_stride != 0 ? y_stride : W.N
+		pc := [12]u32{
+			u32(addr), u32(addr >> 32), W.N, W.K, bm,
+			xq_off + t0 * (W.K / 4), y_off + t0 * ys, 0, y_stride, 0,
+			xd_off + t0 * (W.K / 32), 0,
+		}
+		cmd_dispatch(cb, g.ctx, g.p_mxfp4[bm], gx, 1, 1, pc[:])
+		t0 += bm
+	}
+}
+
 // Pre-quantize X[M, K] -> Q8_1 when the weight type's kernel needs it (Q4_K int8 kernels / dp4a fallback).
 // No-op for every other type (they read FP32 X directly). Repacked Q8_0 weights use gemm_q8_prep / gemm_q8 directly.
 gemm_mat_prep :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd_off, xs_off, M: u32) {
 	if W.mt12 != 0 do return
 	#partial switch W.type {
 	case .Q4_K: gemm_q4k_prep(g, cb, x_off, xq_off, xd_off, xs_off, W.K, M)
+	case .MXFP4: if g.has_mxfp4 && W.bias_off == 0xFFFFFFFF && (W.K % 32) == 0 do gemm_mxfp4_prep(g, cb, x_off, xq_off, xd_off, W.K, M)
 	}
 }
 
@@ -332,6 +391,12 @@ gemm_mat :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd
 		return
 	}
 	#partial switch W.type {
+	case .MXFP4:
+		// prep (gemm_mat_prep) quantized a contiguous X; strided X or a fused bias take the f32 generic_mv decode below
+		if g.has_mxfp4 && W.bias_off == 0xFFFFFFFF && (W.K % 32) == 0 && (x_stride == 0 || x_stride == W.K) {
+			gemm_mxfp4(g, cb, W, xq_off, xd_off, y_off, M, y_stride)
+			return
+		}
 	case .Q4_K:
 		assert((x_stride == 0 || x_stride == W.K) && (y_stride == 0 || y_stride == W.N), "gemm_mat: Q4_K needs contiguous X/Y")
 		gemm_q4k(g, cb, W, x_off, xq_off, xd_off, xs_off, y_off, M)

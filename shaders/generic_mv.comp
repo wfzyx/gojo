@@ -160,6 +160,7 @@ uint row_bytes(uint ty, uint k) {
     if (ty == 20u) return (k / 32u) * 18u;      // IQ4_NL
     if (ty == 21u) return (k / 256u) * 110u;    // IQ3_S
     if (ty == 23u) return (k / 256u) * 136u;    // IQ4_XS
+    if (ty == 39u) return (k / 32u) * 17u;      // MXFP4
     return k * 4u;
 }
 
@@ -194,6 +195,19 @@ float dequant_elem(WRef w, uint ty, uint64_t row_b, uint k) {
         uint q = rd_u8(w, p + 2ul + uint64_t(j & 15u));
         uint idx = (j < 16u) ? (q & 15u) : (q >> 4u);
         return d * KVALUES_IQ4NL[idx];
+    }
+    if (ty == 39u) {
+        // MXFP4: 32 elems / 17 bytes: u8 E8M0 e, 16 bytes qs (low nibble = elem j, high nibble = elem j + 16); value = LUT[nib] * 2^(e-128)
+        uint blk = k >> 5u;
+        uint j = k & 31u;
+        uint64_t p = row_b + uint64_t(blk) * 17ul;
+        uint e = rd_u8(w, p);
+        uint q = rd_u8(w, p + 1ul + uint64_t(j & 15u));
+        uint nib = (j < 16u) ? (q & 15u) : (q >> 4u);
+        int mag = int(nib & 7u);
+        mag = mag < 5 ? mag : (mag == 5 ? 6 : (mag == 6 ? 8 : 12));
+        float d = (e < 2u) ? uintBitsToFloat(0x00200000u << e) : uintBitsToFloat((e - 1u) << 23u);
+        return d * float((nib & 8u) != 0u ? -mag : mag);
     }
     if (ty == 12u) {
         // Q4_K: 256 elems / 144 bytes: f16 d (0), f16 dmin (2), scales[12] (4), qs[128] (16)
