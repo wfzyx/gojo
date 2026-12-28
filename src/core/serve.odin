@@ -73,6 +73,11 @@ ServeBackend :: struct {
 	rewind:       proc(ud: rawptr, new_pos: int) -> bool,
 	snap_save:    proc(ud: rawptr) -> bool,
 	snap_restore: proc(ud: rawptr) -> bool,
+	// Optional /v1/embeddings hook: the residual hidden state after layer `layer` (< 0: the last layer; else 0 <= layer < n_layer)
+	// of the last token (all_tokens = false: n_toks = 1) or of every token (len(hidden) = len(toks) * n_embd). The state is
+	// computed from position 0 of a freshly reset backend; `hidden` is valid until the next backend call.
+	n_layer:        int,
+	prefill_hidden: proc(ud: rawptr, toks: []i32, layer: int, all_tokens: bool) -> (hidden: []f32, n_toks: int, ok: bool),
 }
 
 // Per-request multimodal collector: content_text() replaces each media part by a sentinel and records the encoded item.
@@ -2518,6 +2523,253 @@ handle_nll :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, re
 		`{{"n_tokens":%d,"mean_nll":%.6f,"ppl":%.4f}}`, n_eval, mean_nll, ppl))
 }
 
+// ───────────────────────────── /v1/decision, /v1/decision/multi, /v1/embeddings (Rubick-compatible) ─────────────────────────────
+
+// One prefill pass over `ids` for logits: reuses prefix_cache (exact prefix, or an LCP rewind when the backend supports it)
+// and otherwise resets. The logits row is the next-token distribution after `ids`.
+@(private = "file")
+logits_for_prompt :: proc(be: ServeBackend, ids: []i32) -> []f32 {
+	hit := 0
+	if len(prefix_cache) > 0 && len(ids) > len(prefix_cache) && slice.equal(ids[:len(prefix_cache)], prefix_cache[:]) {
+		hit = len(prefix_cache)
+	} else if be.rewind != nil && len(prefix_cache) > 0 {
+		lcp := 0
+		for lcp < len(ids) && lcp < len(prefix_cache) && ids[lcp] == prefix_cache[lcp] do lcp += 1
+		lcp = min(lcp, len(ids) - 1) // at least one token must run to produce logits
+		if lcp > 0 && be.rewind(be.userdata, lcp) {
+			resize(&prefix_cache, lcp)
+			clear(&snap_prefix)
+			hit = lcp
+		}
+	}
+	if hit == 0 do backend_reset(be)
+	logits: []f32
+	suffix := ids[hit:]
+	for i := 0; i < len(suffix); i += PREFILL_CHUNK {
+		chunk := suffix[i:min(i + PREFILL_CHUNK, len(suffix))]
+		logits = be.prefill_logits(be.userdata, chunk)
+		append(&prefix_cache, ..chunk)
+	}
+	return logits
+}
+
+// Token id of an option label: the single token of `key`, else of " " + key.
+@(private = "file")
+label_token :: proc(tok: ^Tokenizer, key: string) -> (id: i32, ok: bool) {
+	for cand in ([2]string{key, strings.concatenate({" ", key}, context.temp_allocator)}) {
+		ids := tok_encode(tok, cand, add_bos = false)
+		defer delete(ids)
+		if len(ids) == 1 do return ids[0], true
+	}
+	return 0, false
+}
+
+// Chat-render a single user message with thinking disabled and tokenize it.
+@(private = "file")
+render_user_prompt :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, text: string) -> [dynamic]i32 {
+	msg := make(json.Object, context.temp_allocator)
+	msg["role"] = json.String("user")
+	msg["content"] = json.String(text)
+	msgs := make(json.Array, context.temp_allocator)
+	append(&msgs, json.Value(msg))
+	ids := tok_encode(tok, render_chat(tok, cfg, msgs, nil, false), add_bos = false)
+	if len(ids) == 0 do append(&ids, max(tok.bos_id, 1))
+	return ids
+}
+
+// Softmax over the logits of `ids` (numerically stable). Returns probabilities in the order of `ids`.
+@(private = "file")
+softmax_at :: proc(logits: []f32, ids: []i32) -> []f64 {
+	p := make([]f64, len(ids), context.temp_allocator)
+	mx := math.inf_f64(-1)
+	for id in ids do mx = max(mx, f64(logits[id]))
+	sum: f64 = 0
+	for id, i in ids {p[i] = math.exp(f64(logits[id]) - mx); sum += p[i]}
+	for &v in p do v /= sum
+	return p
+}
+
+// Run the decision prompt and softmax over the labels. `labels` order matches the returned probabilities.
+@(private = "file")
+decide :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg: ^Serve_Cfg, prompt: string, labels: []string) -> (probs: []f64, n_prompt: int, ok: bool) {
+	if be.prefill_logits == nil {http_err(client, 501, "501 Not Implemented", "backend does not expose logits"); return}
+	ids := render_user_prompt(tok, cfg, prompt)
+	defer delete(ids)
+	if cfg.n_ctx > 0 && len(ids) >= cfg.n_ctx {
+		http_err(client, 400, "400 Bad Request", fmt.tprintf("prompt of %d tokens exceeds n_ctx %d", len(ids), cfg.n_ctx))
+		return
+	}
+	lids := make([]i32, len(labels), context.temp_allocator)
+	for l, i in labels {
+		id, found := label_token(tok, l)
+		if !found {http_err(client, 400, "400 Bad Request", fmt.tprintf("option label %q is not a single token", l)); return}
+		lids[i] = id
+	}
+	logits := logits_for_prompt(be, ids[:])
+	if len(logits) == 0 {http_err(client, 500, "500 Internal Server Error", "prefill produced no logits"); return}
+	for id in lids do if int(id) >= len(logits) {http_err(client, 400, "400 Bad Request", "option label outside the vocabulary"); return}
+	return softmax_at(logits, lids), len(ids), true
+}
+
+@(private = "file")
+handle_decision :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg: ^Serve_Cfg, req: json.Value) {
+	state, _ := jstr(jget(req, "state"))
+	question, _ := jstr(jget(req, "question"))
+	opts, is_obj := jget(req, "options").(json.Object)
+	if !is_obj || len(opts) == 0 {http_err(client, 400, "400 Bad Request", "missing 'options' dictionary"); return}
+	keys := make([dynamic]string, context.temp_allocator)
+	for k in opts do append(&keys, k)
+	slice.sort(keys[:])
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	for k in keys {
+		d, _ := jstr(opts[k])
+		fmt.sbprintf(&b, "%s%s: %s", len(b.buf) > 0 ? "\n" : "", k, d)
+	}
+	prompt := fmt.tprintf("State:\n%s\n\n### DECISION\nQuestion:\n%s\n\nOptions:\n%s\n\nReply with exactly one option label.", state, question, strings.to_string(b))
+	probs, n_prompt, ok := decide(client, tok, be, cfg, prompt, keys[:])
+	if !ok do return
+	best := 0
+	for p, i in probs do if p > probs[best] do best = i
+	bd, _ := jstr(opts[keys[best]])
+	out: strings.Builder
+	strings.builder_init(&out, context.temp_allocator)
+	fmt.sbprintf(&out, `{{"best_option":"%s","best_description":"%s","probabilities":{{`, json_escape(keys[best]), json_escape(bd))
+	for k, i in keys do fmt.sbprintf(&out, `%s"%s":%.6f`, i > 0 ? "," : "", json_escape(k), probs[i])
+	fmt.sbprintf(&out, `}},"question":"%s","usage":{{"prompt_tokens":%d}}}}`, json_escape(question), n_prompt)
+	http_send(client, "200 OK", "application/json", strings.to_string(out))
+}
+
+@(private = "file")
+handle_decision_multi :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg: ^Serve_Cfg, req: json.Value) {
+	state, _ := jstr(jget(req, "state"))
+	qs := jarr(jget(req, "questions"))
+	n := len(qs)
+	if n < 1 || n > 5 {http_err(client, 400, "400 Bad Request", "'questions' must hold 1 to 5 statements"); return}
+	questions := make([]string, n, context.temp_allocator)
+	for q, i in qs {
+		s, is_s := jstr(q)
+		if !is_s {http_err(client, 400, "400 Bad Request", "'questions' must be strings"); return}
+		questions[i] = s
+	}
+	nc := 1 << uint(n)
+	labels := make([]string, nc, context.temp_allocator)
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	ql: strings.Builder
+	strings.builder_init(&ql, context.temp_allocator)
+	for q, i in questions do fmt.sbprintf(&ql, "%s%d. %s", i > 0 ? "\n" : "", i + 1, q)
+	for i in 0 ..< nc {
+		labels[i] = fmt.tprintf("%c", rune('A' + i))
+		for bit in 0 ..< n do strings.write_byte(&b, ((i >> uint(n - 1 - bit)) & 1) == 1 ? '1' : '0')
+		strings.write_string(&b, "\x00")
+	}
+	bits := strings.split(strings.to_string(b), "\x00", context.temp_allocator)
+	ol: strings.Builder
+	strings.builder_init(&ol, context.temp_allocator)
+	for i in 0 ..< nc do fmt.sbprintf(&ol, "%s%s: %s", i > 0 ? "\n" : "", labels[i], bits[i])
+	prompt := fmt.tprintf("State:\n%s\n\n### MULTI-DECISION\nEvaluate each of the following statements as 0 (False) or 1 (True):\n%s\n\nOptions (binary string corresponding to statements in order):\n%s\n\nReply with exactly one option label.",
+		state, strings.to_string(ql), strings.to_string(ol))
+	probs, n_prompt, ok := decide(client, tok, be, cfg, prompt, labels)
+	if !ok do return
+	out: strings.Builder
+	strings.builder_init(&out, context.temp_allocator)
+	strings.write_string(&out, `{"results":{`)
+	for q, qi in questions {
+		pt: f64 = 0
+		for i in 0 ..< nc do if bits[i][qi] == '1' do pt += probs[i]
+		fmt.sbprintf(&out, `%s"%s":%.4f`, qi > 0 ? "," : "", json_escape(q), pt)
+	}
+	fmt.sbprintf(&out, `}},"usage":{{"prompt_tokens":%d}}}}`, n_prompt)
+	http_send(client, "200 OK", "application/json", strings.to_string(out))
+}
+
+@(private = "file")
+write_vec :: proc(b: ^strings.Builder, v: []f32, normalize: bool) {
+	inv: f32 = 1
+	if normalize {
+		ss: f64 = 0
+		for x in v do ss += f64(x) * f64(x)
+		if ss > 0 do inv = f32(1.0 / math.sqrt(ss))
+	}
+	strings.write_byte(b, '[')
+	for x, i in v do fmt.sbprintf(b, "%s%.6f", i > 0 ? "," : "", x * inv)
+	strings.write_byte(b, ']')
+}
+
+@(private = "file")
+handle_embeddings :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, cfg: ^Serve_Cfg, req: json.Value) {
+	if be.prefill_hidden == nil {http_err(client, 501, "501 Not Implemented", "backend does not expose hidden states"); return}
+	texts := make([dynamic]string, context.temp_allocator)
+	#partial switch v in jget(req, "input") {
+	case json.String: append(&texts, string(v))
+	case json.Array:
+		for x in v {
+			s, is_s := jstr(x)
+			if !is_s {http_err(client, 400, "400 Bad Request", "'input' must be a string or an array of strings"); return}
+			append(&texts, s)
+		}
+	}
+	if len(texts) == 0 {http_err(client, 400, "400 Bad Request", "missing required 'input' field"); return}
+	pooling := "last"
+	if p, has := jstr(jget(req, "pooling")); has do pooling = p
+	if pooling != "last" && pooling != "mean" && pooling != "none" {http_err(client, 400, "400 Bad Request", "'pooling' must be last, mean or none"); return}
+	layer := -1
+	layer_set := false
+	switch lv in jget(req, "layer") {
+	case json.String:
+		if string(lv) != "platonic" {http_err(client, 400, "400 Bad Request", "'layer' must be an integer or \"platonic\""); return}
+		layer, layer_set = be.n_layer / 3, true
+	case json.Integer, json.Float:
+		layer, layer_set = jint(lv, -1), true
+	case json.Null, json.Boolean, json.Array, json.Object:
+	}
+	if layer >= be.n_layer {http_err(client, 400, "400 Bad Request", fmt.tprintf("'layer' must be below n_layer %d", be.n_layer)); return}
+	actual := layer < 0 ? be.n_layer - 1 : layer
+	prompt_eol := jbool(jget(req, "prompt_eol"), pooling != "none" && !layer_set)
+	normalize := jbool(jget(req, "normalize"), true)
+
+	out: strings.Builder
+	strings.builder_init(&out, context.temp_allocator)
+	strings.write_string(&out, `{"object":"list","data":[`)
+	total := 0
+	for text, idx in texts {
+		ids: [dynamic]i32
+		if prompt_eol do ids = render_user_prompt(tok, cfg, fmt.tprintf("Text: %s\nSummary in one word:", strings.trim_space(text)))
+		else do ids = tok_encode(tok, text, add_bos = true)
+		defer delete(ids)
+		if len(ids) == 0 {http_err(client, 400, "400 Bad Request", "input tokenizes to nothing"); return}
+		if cfg.n_ctx > 0 && len(ids) >= cfg.n_ctx {http_err(client, 400, "400 Bad Request", fmt.tprintf("input of %d tokens exceeds n_ctx %d", len(ids), cfg.n_ctx)); return}
+		backend_reset(be) // hidden states are computed from position 0; the slot holds a different prompt afterwards
+		hidden, n_toks, ok := be.prefill_hidden(be.userdata, ids[:], layer, pooling != "last")
+		if !ok || n_toks == 0 {backend_reset(be); http_err(client, 500, "500 Internal Server Error", "hidden-state extraction failed"); return}
+		D := len(hidden) / n_toks
+		total += len(ids)
+		fmt.sbprintf(&out, `%s{{"object":"embedding","index":%d,"n_tokens":%d,"embedding":`, idx > 0 ? "," : "", idx, n_toks)
+		switch pooling {
+		case "none":
+			strings.write_byte(&out, '[')
+			for t in 0 ..< n_toks {
+				if t > 0 do strings.write_byte(&out, ',')
+				write_vec(&out, hidden[t * D:][:D], normalize)
+			}
+			strings.write_byte(&out, ']')
+		case "mean":
+			mean := make([]f32, D, context.temp_allocator)
+			for t in 0 ..< n_toks do for i in 0 ..< D do mean[i] += hidden[t * D + i]
+			for &x in mean do x /= f32(n_toks)
+			write_vec(&out, mean, normalize)
+		case:
+			write_vec(&out, hidden[(n_toks - 1) * D:][:D], normalize)
+		}
+		strings.write_byte(&out, '}')
+	}
+	backend_reset(be)
+	fmt.sbprintf(&out, `],"model":"%s","layer":%d,"pooling":"%s","usage":{{"prompt_tokens":%d,"total_tokens":%d}}}}`,
+		json_escape(cfg.model_name), actual, pooling, total, total)
+	http_send(client, "200 OK", "application/json", strings.to_string(out))
+}
+
 serve_run :: proc(tok: ^Tokenizer, be: ServeBackend, model_path, host: string, port: int, n_ctx: int = 0, alias: string = "") {
 	ip, _ := net.parse_ip4_address(host == "" ? "127.0.0.1" : host)
 	ep := net.Endpoint{address = ip, port = port > 0 ? port : 8080}
@@ -2599,6 +2851,12 @@ serve_run :: proc(tok: ^Tokenizer, be: ServeBackend, model_path, host: string, p
 			handle_detokenize(client, tok, req)
 		case method == "POST" && path == "/nll":
 			handle_nll(client, tok, be, req)
+		case method == "POST" && path == "/v1/decision":
+			handle_decision(client, tok, be, &cfg, req)
+		case method == "POST" && path == "/v1/decision/multi":
+			handle_decision_multi(client, tok, be, &cfg, req)
+		case method == "POST" && (path == "/v1/embeddings" || path == "/embeddings"):
+			handle_embeddings(client, tok, be, &cfg, req)
 		case:
 			http_err(client, 404, "404 Not Found", "not found")
 		}

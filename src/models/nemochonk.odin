@@ -2042,6 +2042,36 @@ cmd_nemochonk_kld :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	fmt.printfln("Same top p       : %.3f %%", 100 * f64(st.n_same_top) / N)
 }
 
+// /v1/embeddings backend: the mean of the 3 hyper-connection streams after layer `layer` (< 0: the last layer) for the
+// last token, or for every token (one forward per token: the capture hook records only a forward's last row). The
+// capture buffer is allocated on first use; the result lives in the temp allocator. The caller resets the backend after.
+nemochonk_prefill_hidden :: proc(m: ^NemoChonkModel, toks: []i32, layer: int, all_tokens: bool) -> (hidden: []f32, n_toks: int, ok: bool) {
+	n := len(toks)
+	if n == 0 || layer >= int(m.n_layer) || int(m.pos) + n > int(m.n_ctx) do return
+	il := layer < 0 ? int(m.n_layer) - 1 : layer
+	D := int(m.n_embd)
+	if m.cap.size == 0 do m.cap = core.buffer_create(m.ctx, int(m.n_layer) * 3 * D * 4, .Host)
+	m.cap_on = true
+	defer m.cap_on = false
+	cap := (cast([^]f32)m.cap.mapped)[:int(m.n_layer) * 3 * D]
+	rows := all_tokens ? n : 1
+	out := make([]f32, rows * D, context.temp_allocator)
+	grab :: proc(cap: []f32, il, D: int, dst: []f32) {
+		r := cap[il * 3 * D:][:3 * D]
+		for i in 0 ..< D do dst[i] = (r[i] + r[D + i] + r[2 * D + i]) * (1.0 / 3.0)
+	}
+	if all_tokens {
+		for i in 0 ..< n {
+			nemochonk_forward(m, toks[i:i + 1], -1)
+			grab(cap, il, D, out[i * D:][:D])
+		}
+	} else {
+		for off := 0; off < n; off += int(m.ubatch) do nemochonk_forward(m, toks[off:min(off + int(m.ubatch), n)], -1)
+		grab(cap, il, D, out)
+	}
+	return out, rows, true
+}
+
 cmd_nemochonk_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	tok: core.Tokenizer
 	if !core.tokenizer_load(&tok, a.model) do return
@@ -2058,6 +2088,10 @@ cmd_nemochonk_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		snap_save      = proc(ud: rawptr) -> bool {return nemochonk_snap_save((^NemoChonkModel)(ud))},
 		snap_restore   = proc(ud: rawptr) -> bool {return nemochonk_snap_restore((^NemoChonkModel)(ud))},
 		n_embd   = int(m.n_embd),
+		n_layer  = int(m.n_layer),
+		prefill_hidden = proc(ud: rawptr, toks: []i32, layer: int, all_tokens: bool) -> ([]f32, int, bool) {
+			return nemochonk_prefill_hidden((^NemoChonkModel)(ud), toks, layer, all_tokens)
+		},
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(m.n_ctx), a.alias)
 }

@@ -288,6 +288,7 @@ QxModel :: struct {
 	pf:           QxBatch,
 	dbg:          core.Buffer,      // GOJO_QX_DUMP: residual streams after every layer (host)
 	dbg_on:       bool,
+	emb_cb:       vk.CommandBuffer, // serve /v1/embeddings: lazily recorded T = 1 step that dumps the streams after every layer into `dbg`
 	dbg_sum:      []f64,
 }
 
@@ -3365,6 +3366,43 @@ qwen4exp_verify_eval :: proc(ctx: ^core.VkCtx, a: core.Args, prompt, ref_toks: [
 	return
 }
 
+// /v1/embeddings backend: residual of the last token (or every token) after layer `layer` (< 0: the last layer), the
+// 4 hyper-connection streams collapsed by their mean. Tokens go through a dedicated T = 1 command buffer that copies
+// the streams after every layer; it is recorded on first use, so normal decode pays nothing. The result lives in the
+// temp allocator. The caller resets the backend afterwards (the KV state now holds `toks`).
+qx_prefill_hidden :: proc(m: ^QxModel, toks: []i32, layer: int, all_tokens: bool) -> (hidden: []f32, n_toks: int, ok: bool) {
+	n := len(toks)
+	if n == 0 || layer >= m.n_layer || int(m.pos) + n > int(m.n_ctx) do return
+	il := layer < 0 ? m.n_layer - 1 : layer
+	if m.emb_cb == nil {
+		if m.dbg.size == 0 do m.dbg = core.buffer_create(m.ctx, m.n_layer * QX_HC * QX_E * 4, .Host)
+		saved := m.dbg_on
+		m.dbg_on = true
+		m.emb_cb = core.cmd_alloc(m.ctx)
+		qx_record_step(m, m.emb_cb, 1)
+		m.dbg_on = saved
+	}
+	saved_cb, saved_la := m.step_cb[1], m.la_on
+	m.step_cb[1] = m.emb_cb
+	m.la_on = false
+	defer {m.step_cb[1] = saved_cb; m.la_on = saved_la}
+	qx_df2_serve_pre(m)
+	start := 0
+	if !all_tokens && n > 1 {
+		_ = qx_prefill(m, toks[:n - 1], false)
+		start = n - 1
+	}
+	rows := all_tokens ? n : 1
+	out := make([]f32, rows * QX_E, context.temp_allocator)
+	for i in start ..< n {
+		_ = qx_decode(m, toks[i])
+		d := ([^]f32)(m.dbg.mapped)[il * QX_HC * QX_E:]
+		r := out[(all_tokens ? i : 0) * QX_E:]
+		for k in 0 ..< QX_E do r[k] = (d[k] + d[QX_E + k] + d[2 * QX_E + k] + d[3 * QX_E + k]) * 0.25
+	}
+	return out, rows, true
+}
+
 cmd_qx_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	tok: core.Tokenizer
 	if !core.tokenizer_load(&tok, a.model) do return
@@ -3395,6 +3433,10 @@ cmd_qx_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 			return qx_prefill(m, toks, false)
 		},
 		decode_logits  = proc(ud: rawptr, id: i32) -> []f32 {return qx_decode((^QxModel)(ud), id)},
+		n_layer        = m.n_layer,
+		prefill_hidden = proc(ud: rawptr, toks: []i32, layer: int, all_tokens: bool) -> ([]f32, int, bool) {
+			return qx_prefill_hidden((^QxModel)(ud), toks, layer, all_tokens)
+		},
 		snap_save      = proc(ud: rawptr) -> bool {qx_df2_snap_save((^QxModel)(ud)); return qx_snap_save((^QxModel)(ud))},
 		snap_restore   = proc(ud: rawptr) -> bool {
 			ok := qx_snap_restore((^QxModel)(ud))
@@ -3402,10 +3444,8 @@ cmd_qx_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 			return ok
 		},
 	}
-	// DFlash 2 verifies drafts against the greedy argmax: no host-logit sampling hooks (serve falls back to greedy)
-	if m.df != nil {
-		be.prefill_logits = nil
-		be.decode_logits = nil
-	}
+	// DFlash 2 verifies drafts against the greedy argmax: no host-logit decode hook (serve falls back to greedy
+	// sampling); prefill_logits stays so /v1/decision works with -md.
+	if m.df != nil do be.decode_logits = nil
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

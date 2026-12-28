@@ -88,6 +88,12 @@ The `--generic` matvec is a vectorized, LDS-staged multi-row + split-K kernel. `
 - **`--parallel N` (up to 16 agents):** the shared system-prompt KV is streamed **once** per decode step for all agents — `10.5×` attention throughput on an RX 7900 XT and `7.5×` on an RTX 3070 Ti, with output identical to independent decodes.
 - **`--kv-cache-dir DIR`:** persistent SSD prompt-KV snapshots; a restart reloads the longest matching prefix and prefills only the suffix (`60.8×` faster cold-restart TTFT). Verify with `gojo batch-test [-m model.gguf]`.
 
+### One-pass decisions and embeddings (Rubick-compatible, every backend with host logits / hidden states)
+- **`POST /v1/decision`** `{state, question, options:{"A":"..","B":".."}}` → `{best_option, best_description, probabilities, usage}`. One prefill (chat-templated, thinking off), softmax over the option-label logits.
+- **`POST /v1/decision/multi`** `{state, questions:[..1-5..]}` → `{results:{question: P(true)}, usage}`. One prefill over the `2^N` bitmask labels, marginalised per bit (HTTP 400 outside 1-5 questions).
+- **`POST /v1/embeddings`** `{input: str|[str], pooling: last|mean|none, layer: -1|0..n_layer-1|"platonic", prompt_eol, normalize}` → OpenAI-style vectors. Default is the PromptEOL last-token state of the final layer. `layer` picks the residual after that layer (`"platonic"` = `n_layer/3`, the early-middle band of Platonic-Context); `pooling:"none"` returns every token state for ColBERT-style MaxSim (`prompt_eol` defaults off then). Vectors are L2-normalised unless `normalize:false`. Backends without hidden-state hooks answer HTTP 501.
+- Behind llama-swap, call these through `/upstream/<model>/v1/...` (its router only knows the OpenAI paths).
+
 ### Also built in
 - **Hybrid VRAM + pinned-RAM MoE offload with SDMA expert lookahead:** experts that do not fit in VRAM live in pinned RAM and are prefetched over the SDMA queue.
 - **Speculative decoding:** native MTP (`--draft N`), DFlash 2 / DSpark (`-md draft.gguf`), and zero-weight N-gram lookup.

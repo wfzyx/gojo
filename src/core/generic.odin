@@ -1525,6 +1525,32 @@ generic_prefill_embeds :: proc(g: ^GenModel, toks: []i32, spans: []MM_Embed_Span
 	return i32(gen_argmax(logits))
 }
 
+// /v1/embeddings backend: residual stream of the last token (or every token) after layer `layer` (< 0: the last layer).
+// The capture hook records only a forward's last row, so all_tokens runs one forward per token. The capture buffer is
+// allocated on first use; the result lives in the temp allocator. The caller resets the backend afterwards.
+generic_prefill_hidden :: proc(m: ^GenModel, toks: []i32, layer: int, all_tokens: bool) -> (hidden: []f32, n_toks: int, ok: bool) {
+	n := len(toks)
+	if n == 0 || layer >= int(m.n_layer) do return
+	il := layer < 0 ? int(m.n_layer) - 1 : layer
+	D := int(m.n_embd)
+	if m.cap.size == 0 do m.cap = buffer_create(m.ctx, int(m.n_layer) * D * 4, .Host)
+	m.cap_on = true
+	defer m.cap_on = false
+	cap := (cast([^]f32)m.cap.mapped)[:int(m.n_layer) * D]
+	rows := all_tokens ? n : 1
+	out := make([]f32, rows * D, context.temp_allocator)
+	if all_tokens {
+		for i in 0 ..< n {
+			_ = generic_forward(m, toks[i:i + 1], false)
+			copy(out[i * D:][:D], cap[il * D:][:D])
+		}
+	} else {
+		for off := 0; off < n; off += int(m.ubatch) do _ = generic_forward(m, toks[off:min(off + int(m.ubatch), n)], false)
+		copy(out, cap[il * D:][:D])
+	}
+	return out, rows, true
+}
+
 cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args, mm: ServeMM = {}) {
 	tok: Tokenizer
 	if !tokenizer_load(&tok, a.model) do return
@@ -1575,6 +1601,10 @@ cmd_generic_serve :: proc(ctx: ^VkCtx, a: Args, mm: ServeMM = {}) {
 		},
 		mm = mm,
 		n_embd = int(m.n_embd),
+		n_layer = int(m.n_layer),
+		prefill_hidden = proc(ud: rawptr, toks: []i32, layer: int, all_tokens: bool) -> ([]f32, int, bool) {
+			return generic_prefill_hidden((^GenModel)(ud), toks, layer, all_tokens)
+		},
 	}
 	// Prefix-cache hooks: pure-attention models rewind (rewind itself refuses ring-wrapped / unsupported states at runtime),
 	// short-conv hybrids checkpoint right after prompt prefill.
