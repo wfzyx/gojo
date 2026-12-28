@@ -415,16 +415,18 @@ void main() {
         mslot[0] = k;
         mwk[0] = MODE == 3 ? act[pc.sel_off + zo + QS_W + k] : 1.0;
         if (NT > 1) {
-            // Dedupe across verify tokens: the earliest token selecting this GPU expert computes all matching tokens
-            // in one weight pass; later tokens return immediately.
+            // Group verify tokens that select this GPU expert: its selecting tokens, in order, form groups of NT; the first
+            // token of a group computes the whole group in one weight pass, the others return immediately.
+            uint before = 0u;
             for (uint t = 0u; t < gl_WorkGroupID.z; t++) {
                 const uint tzo = t * pc.fs;
                 const uint tzm = floatBitsToUint(act[pc.sel_off + tzo + QS_ZC]);
                 [[unroll]] for (uint j = 0u; j < QTOPK; j++) {
-                    if (floatBitsToUint(act[pc.sel_off + tzo + j]) == id && qx_exp_addr(pc.tbl_off, id, tzm, j) == base) return;
+                    if (floatBitsToUint(act[pc.sel_off + tzo + j]) == id && qx_exp_addr(pc.tbl_off, id, tzm, j) == base) before++;
                 }
             }
-            for (uint t = gl_WorkGroupID.z + 1u; t < NT; t++) {
+            if (before % NT != 0u) return;
+            for (uint t = gl_WorkGroupID.z + 1u; t < pc.n_silu && n_tok < NT; t++) { // n_silu (MODE 2 / 3): the step token count
                 const uint tzo = t * pc.fs;
                 const uint tzm = floatBitsToUint(act[pc.sel_off + tzo + QS_ZC]);
                 [[unroll]] for (uint j = 0u; j < QTOPK; j++) {

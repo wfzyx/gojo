@@ -23,6 +23,9 @@ SPV_DFLASH_ATTN_CAUSAL :: #load("../../build/shaders/dflash_attn_causal.spv")
 
 QX_DF2_EMB_OFF :: 64 // f32 offset of the staged block embeddings inside df.io (words 0 .. B hold the selector's answer)
 QX_DF2_INJ_ROWS :: 128 // taps one inject submit takes
+QX_DF2_SKIP_MAX :: 16
+QX_DF2_PMIN_DEFAULT :: 0.9 // a verify token costs ~40% of a plain step on this engine: only confident drafts pay
+QX_DF2_VOCAB_DEFAULT :: 32768 // token ids the drafter's head scores (lossless: drafts are verified; GOJO_DF2_VOCAB=0: all)
 
 QxDF2 :: struct {
 	df:           MuseDFlash2,
@@ -31,6 +34,9 @@ QxDF2 :: struct {
 	causal:       bool,
 	mask_row:     []f32, // embedding of the mask token
 	pending:      int, // accepted rows of the last verify step whose taps the drafter has not seen
+	stash:        int, // older rows whose taps wait in the drafter's tap buffer (cycles that skipped the drafter)
+	miss, skip_left: int, // consecutive cycles that drafted nothing; cycles left before the drafter runs again
+	no_gate:      bool, // GOJO_DF2_GATE=0: run the drafter every cycle
 	draft_limit:  int,
 	// serve: tokens already verified but not yet returned
 	q_toks:       [32]i32,
@@ -38,8 +44,11 @@ QxDF2 :: struct {
 	q_expect_in:  i32,
 	snap_pos:     u32,
 	dbg:          int,
+	prof_at, prof_calls: int, // GOJO_PROF_DRAFT
+	uniq_sum, pick_sum: int, // routed experts: unique / picked over the multi-token verify steps
+	dvocab:       u32, // token ids the drafter's output head scores (GOJO_DF2_VOCAB; 0 / >= n_vocab: all)
 	// stats
-	t_draft, t_verify: f64,
+	t_draft, t_verify, t_step, t_argmax: f64,
 	steps, drafted, accepted: int,
 	acc_pos:      [QX_TMAX]int,
 }
@@ -61,7 +70,8 @@ qx_df2_peek :: proc(path: string) -> (taps: [dynamic]int, size: int, ok: bool) {
 }
 
 // Load the drafter once the trunk is up (the trunk reserved m.reserve for it).
-qx_df2_attach :: proc(m: ^QxModel, path: string, p_min: f32, limit: int) -> bool {
+qx_df2_attach :: proc(m: ^QxModel, path: string, p_min_arg: f32, limit: int) -> bool {
+	p_min := p_min_arg < 0 ? QX_DF2_PMIN_DEFAULT : p_min_arg
 	q := new(QxDF2)
 	df := &q.df
 	if !muse_dflash2_load(df, m.ctx, path, m.n_ctx, u32(m.n_vocab), p_min, QX_DF2_INJ_ROWS) {free(q); return false}
@@ -88,6 +98,12 @@ qx_df2_attach :: proc(m: ^QxModel, path: string, p_min: f32, limit: int) -> bool
 	q.cb = core.cmd_alloc(m.ctx)
 	q.mask_row = make([]f32, QX_E)
 	qx_emb_row(m, df.mask_token_id, raw_data(q.mask_row))
+	q.dvocab = u32(m.n_vocab)
+	dv := QX_DF2_VOCAB_DEFAULT
+	if v := os.get_env("GOJO_DF2_VOCAB", context.temp_allocator); v != "" do dv = core.atoi(v)
+	if dv >= 4096 && dv < m.n_vocab do q.dvocab = u32(dv) &~ 63
+	q.no_gate = os.get_env("GOJO_DF2_GATE", context.temp_allocator) == "0"
+	if v := os.get_env("GOJO_PROF_DRAFT", context.temp_allocator); v != "" do q.prof_at = core.atoi(v)
 	q.draft_limit = limit > 0 ? min(limit, int(df.block_size) - 1) : int(df.block_size) - 1
 	m.df = q
 	if os.get_env("GOJO_DF2_SELFTEST", context.temp_allocator) != "" do qx_df2_selftest(m)
@@ -110,19 +126,20 @@ qx_df2_reset :: proc(m: ^QxModel) {
 	if m.df == nil do return
 	m.df.df.ctx_pos = 0
 	m.df.pending = 0
+	m.df.stash, m.df.miss, m.df.skip_left = 0, 0, 0
 	m.df.q_head, m.df.q_len = 0, 0
 }
 
 // Copy M tap rows (from row r0 of the target's tap region) into the drafter's tap buffer.
 @(private = "file")
-qx_df2_copy_taps :: proc(m: ^QxModel, cb: vk.CommandBuffer, r0, M: u32) {
+qx_df2_copy_taps :: proc(m: ^QxModel, cb: vk.CommandBuffer, r0, M: u32, d0: u32 = 0) {
 	df := &m.df.df
 	if os.get_env("GOJO_DF2_ABL", context.temp_allocator) == "1" {
-		vk.CmdFillBuffer(cb, df.acts.buf, vk.DeviceSize(df.a_tap) * 4, vk.DeviceSize(M * u32(len(m.tap_after) * QX_E)) * 4, 0)
+		vk.CmdFillBuffer(cb, df.acts.buf, vk.DeviceSize(df.a_tap + d0 * u32(len(m.tap_after) * QX_E)) * 4, vk.DeviceSize(M * u32(len(m.tap_after) * QX_E)) * 4, 0)
 		return
 	}
 	w := u32(len(m.tap_after) * QX_E)
-	reg := vk.BufferCopy{srcOffset = vk.DeviceSize(m.act.tap + r0 * w) * 4, dstOffset = vk.DeviceSize(df.a_tap) * 4, size = vk.DeviceSize(M * w) * 4}
+	reg := vk.BufferCopy{srcOffset = vk.DeviceSize(m.act.tap + r0 * w) * 4, dstOffset = vk.DeviceSize(df.a_tap + d0 * w) * 4, size = vk.DeviceSize(M * w) * 4}
 	vk.CmdCopyBuffer(cb, m.acts.buf, df.acts.buf, 1, &reg)
 }
 
@@ -176,15 +193,57 @@ qx_df2_inject :: proc(m: ^QxModel, abs0, n, end_abs: u32) {
 	}
 }
 
-// One draft cycle: inject the n_inj pending taps (rows 0 .. n_inj - 1), draft after `anchor`. Returns the draft count.
-qx_df2_draft :: proc(m: ^QxModel, n_inj: int, anchor: i32, out: []i32) -> (n_out: int) {
+
+// Cycles that skip the drafter keep its inputs: copy the `rows` tap rows of the last trunk step into the drafter's tap
+// buffer behind the rows already stashed (the next draft cycle injects them all in one pass).
+@(private = "file")
+qx_df2_stash_rows :: proc(m: ^QxModel, rows: int) {
 	q := m.df
+	if rows <= 0 do return
+	c := m.ctx
+	cb := q.cb
+	core.cmd_begin(c, cb, true)
+	qx_df2_copy_taps(m, cb, 0, u32(rows), u32(q.stash))
+	hb := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.TRANSFER_READ, .SHADER_READ}}
+	vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.TRANSFER, .COMPUTE_SHADER}, {}, 1, &hb, 0, nil, 0, nil)
+	core.cmd_end(cb)
+	core.submit_wait(c, cb)
+	q.stash += rows
+}
+
+// Drafts for the next verify step after `anchor`: runs the drafter unless the last cycles drafted nothing (a skipped
+// cycle is a plain T = 1 step; its taps wait in the stash). The first empty cycle skips nothing; the retry gap then grows by one per empty cycle, up to QX_DF2_SKIP_MAX.
+qx_df2_next_drafts :: proc(m: ^QxModel, anchor: i32, buf: []i32) -> int {
+	q := m.df
+	if !q.no_gate && q.skip_left > 0 && q.stash + q.pending < QX_DF2_INJ_ROWS - 16 {
+		q.skip_left -= 1
+		qx_df2_stash_rows(m, q.pending)
+		q.pending = 0
+		return 0
+	}
+	td := time.tick_now()
+	k := qx_df2_draft(m, q.pending, anchor, buf)
+	q.t_draft += time.duration_seconds(time.tick_since(td))
+	q.pending, q.stash = 0, 0
+	if k == 0 {
+		q.miss += 1
+		q.skip_left = min(q.miss - 1, QX_DF2_SKIP_MAX)
+	} else {
+		q.miss, q.skip_left = 0, 0
+	}
+	return k
+}
+
+// One draft cycle: inject the n_inj pending taps (rows 0 .. n_inj - 1), draft after `anchor`. Returns the draft count.
+qx_df2_draft :: proc(m: ^QxModel, n_cur: int, anchor: i32, out: []i32) -> (n_out: int) {
+	q := m.df
+	n_inj := q.stash + n_cur // the stashed rows first, then the last step's accepted rows (still in the trunk's tap region)
 	df := &q.df
 	c := m.ctx
 	a := &m.act
 	fs := m.fs
 	B := df.block_size
-	V := u32(m.n_vocab)
+	V := q.dvocab // the drafter's head covers the first dvocab (most frequent) token ids: drafts only need likely candidates
 	M_lm := B - 1
 	E := df.n_embd
 	if df.ctx_pos + u32(n_inj) != m.pos do fmt.eprintfln("dflash2: drafter context %d + %d pending rows != target position %d", df.ctx_pos, n_inj, m.pos)
@@ -202,11 +261,24 @@ qx_df2_draft :: proc(m: ^QxModel, n_inj: int, anchor: i32, out: []i32) -> (n_out
 	}
 
 	cb := q.cb
+	// GOJO_PROF_DRAFT=N: per-dispatch GPU timestamps of the N-th draft cycle (the shared profiler, reported after the submit)
+	q.prof_calls += 1
+	prof_now := q.prof_at > 0 && q.prof_calls == q.prof_at
+	prof_saved := core.prof.enabled
+	core.prof.enabled = false
+	defer core.prof.enabled = prof_saved
 	core.cmd_begin(c, cb, true)
+	if prof_now {
+		vk.CmdResetQueryPool(cb, c.query_pool, 0, 1024)
+		vk.CmdWriteTimestamp(cb, {.TOP_OF_PIPE}, c.query_pool, 0)
+		core.prof.names[0] = "start"
+		core.prof.n = 1
+		core.prof.enabled = true
+	}
 	vk.CmdBindDescriptorSets(cb, .COMPUTE, c.pipe_layout, 0, 1, &c.desc_set2, 0, nil)
 	eb := vk.BufferCopy{srcOffset = vk.DeviceSize(QX_DF2_EMB_OFF) * 4, dstOffset = vk.DeviceSize(df.a_x) * 4, size = vk.DeviceSize(B * E) * 4}
 	vk.CmdCopyBuffer(cb, df.io.buf, df.acts.buf, 1, &eb)
-	if n_inj > 0 do qx_df2_copy_taps(m, cb, 0, u32(n_inj))
+	if n_cur > 0 do qx_df2_copy_taps(m, cb, 0, u32(n_cur), u32(q.stash))
 	qx_df2_xfer_barrier(cb)
 	if n_inj > 0 {
 		df2_record_inject_body(df, cb, u32(n_inj))
@@ -293,7 +365,9 @@ qx_df2_draft :: proc(m: ^QxModel, n_inj: int, anchor: i32, out: []i32) -> (n_out
 		vk.CmdCopyBuffer(cb, df.acts.buf, m.acts.buf, M_lm, &regs[0])
 		qx_df2_xfer_barrier(cb)
 		vk.CmdBindDescriptorSets(cb, .COMPUTE, c.pipe_layout, 0, 1, &c.desc_set, 0, nil)
-		qx_mv(m, cb, m.output, QX_MV_MODE_DENSE, a.mixed, a.logits, nt = M_lm, in_cs = fs, out_cs = fs)
+		Wd := m.output
+		Wd.N = V
+		qx_mv(m, cb, Wd, QX_MV_MODE_DENSE, a.mixed, a.logits, nt = M_lm, in_cs = fs, out_cs = fs)
 		core.cmd_barrier(cb)
 		for t in 0 ..< M_lm do regs[t] = {srcOffset = vk.DeviceSize(a.logits + t * fs) * 4, dstOffset = vk.DeviceSize(df.a_logits + t * V) * 4, size = vk.DeviceSize(V) * 4}
 		vk.CmdCopyBuffer(cb, m.acts.buf, df.acts.buf, M_lm, &regs[0])
@@ -319,6 +393,11 @@ qx_df2_draft :: proc(m: ^QxModel, n_inj: int, anchor: i32, out: []i32) -> (n_out
 	vk.CmdPipelineBarrier(cb, {.COMPUTE_SHADER}, {.HOST}, {}, 1, &hb, 0, nil, 0, nil)
 	core.cmd_end(cb)
 	core.submit_wait(c, cb)
+	if prof_now {
+		core.prof.enabled = false
+		fmt.eprintln("draft cycle profile:")
+		qx_prof_report(m)
+	}
 	if q.dbg > 0 {
 		// debug: top-1 / top-3 of the first drafter logits rows (the target head over the drafter's block output)
 		core.cmd_begin(c, cb, true)
@@ -365,7 +444,27 @@ qx_df2_cycle :: proc(m: ^QxModel, x: i32, drafts: []i32, accepted: ^[dynamic]i32
 		n += 1
 	}
 	T := n
+	ts0 := time.tick_now()
 	L := qx_step(m, toks[:T])
+	q.t_step += time.duration_seconds(time.tick_since(ts0))
+	if T >= 2 {
+		// routed-expert overlap of the verify tokens (what an expert-grouped kernel could share): unique ids / picks
+		io := ([^]u32)(m.io.mapped)
+		for li in 0 ..< m.n_layer {
+			seen: [64]u32
+			ns := 0
+			for t in 0 ..< T do for k in 0 ..< QX_TOPK {
+				id := io[int(qx_mb_req(m, li)) + t * QX_MB + 2 + k]
+				dup := false
+				for j in 0 ..< ns do if seen[j] == id {dup = true; break}
+				if !dup {seen[ns] = id; ns += 1}
+			}
+			q.uniq_sum += ns
+			q.pick_sum += T * QX_TOPK
+		}
+	}
+	ta0 := time.tick_now()
+	defer q.t_argmax += time.duration_seconds(time.tick_since(ta0))
 	nv := m.n_vocab
 	acc := 0
 	for acc < T - 1 && i32(slice.max_index(L[acc * nv:][:nv])) == toks[acc + 1] do acc += 1
@@ -392,14 +491,13 @@ qx_df2_gen :: proc(m: ^QxModel, logits: []f32, n_gen: int, out: ^[dynamic]i32) {
 	q.steps, q.drafted, q.accepted = 0, 0, 0
 	if v := os.get_env("GOJO_DF2_DBG", context.temp_allocator); v != "" do q.dbg = core.atoi(v)
 	q.acc_pos = {}
-	q.t_draft, q.t_verify = 0, 0
+	q.t_draft, q.t_verify, q.t_step, q.t_argmax = 0, 0, 0, 0
+	q.uniq_sum, q.pick_sum = 0, 0
 	x := i32(slice.max_index(logits))
 	append(out, x)
 	draft_buf: [QX_TMAX]i32
 	for len(out) < n_gen && int(m.pos) + 1 < int(m.n_ctx) {
-		td := time.tick_now()
-		k := qx_df2_draft(m, q.pending, x, draft_buf[:q.draft_limit])
-		q.t_draft += time.duration_seconds(time.tick_since(td))
+		k := qx_df2_next_drafts(m, x, draft_buf[:q.draft_limit])
 		k = min(k, n_gen - len(out)) // never verify more than the tokens still wanted
 		tv := time.tick_now()
 		x = qx_df2_cycle(m, x, draft_buf[:k], out)
@@ -407,9 +505,20 @@ qx_df2_gen :: proc(m: ^QxModel, logits: []f32, n_gen: int, out: ^[dynamic]i32) {
 		append(out, x)
 	}
 	resize(out, min(len(out), n_gen))
+	if core.prof.enabled && m.prof_t >= 2 && int(m.pos) + int(m.prof_t) < int(m.n_ctx) {
+		// GOJO_PROF + GOJO_PROF_T=T: GPU timestamps of one T-token verify step (T drafts of the last x)
+		pt: [QX_TMAX]i32
+		for i in 0 ..< int(m.prof_t) do pt[i] = x
+		qx_record_step(m, m.step_cb[m.prof_t], m.prof_t) // re-record with the profiler on
+		qx_step(m, pt[:m.prof_t])
+		fmt.eprintfln("verify T=%d profile:", m.prof_t)
+		qx_prof_report(m)
+	}
 	st := f64(max(q.steps, 1))
 	fmt.eprintfln("spec: %d steps, %d/%d drafts accepted (%.1f%%), %.2f tokens/step", q.steps, q.accepted, q.drafted, 100 * f64(q.accepted) / f64(max(q.drafted, 1)), f64(q.accepted + q.steps) / st)
 	fmt.eprintfln("spec: accepted by draft position %v", q.acc_pos[:q.draft_limit])
+	fmt.eprintfln("spec: routed experts a verify step reads: %d unique of %d picks (%.0f%%)", q.uniq_sum, q.pick_sum, 100 * f64(q.uniq_sum) / f64(max(q.pick_sum, 1)))
+	fmt.eprintfln("spec: trunk step %.2f ms, argmax+commit %.2f ms", 1e3 * q.t_step / st, 1e3 * q.t_argmax / st)
 	fmt.eprintfln("spec: verify %.2f ms/step, drafting %.2f ms/step", 1e3 * q.t_verify / st, 1e3 * q.t_draft / st)
 }
 
@@ -424,6 +533,7 @@ qx_df2_unwind :: proc(m: ^QxModel) {
 	m.pos -= u32(n)
 	m.pend -= u32(n)
 	resize(&m.hist, len(m.hist) - n)
+	if n > q.pending do q.stash = max(q.stash - (n - q.pending), 0)
 	q.pending = max(q.pending - n, 0)
 	q.q_head, q.q_len = 0, 0
 }
@@ -441,9 +551,7 @@ qx_df2_decode :: proc(m: ^QxModel, id: i32) -> i32 {
 	qx_df2_unwind(m)
 	if int(m.pos) + 2 >= int(m.n_ctx) do return i32(slice.max_index(qx_decode(m, id)))
 	draft_buf: [QX_TMAX]i32
-	td := time.tick_now()
-	k := qx_df2_draft(m, q.pending, id, draft_buf[:q.draft_limit])
-	q.t_draft += time.duration_seconds(time.tick_since(td))
+	k := qx_df2_next_drafts(m, id, draft_buf[:q.draft_limit])
 	acc := make([dynamic]i32, context.temp_allocator)
 	tv := time.tick_now()
 	bonus := qx_df2_cycle(m, id, draft_buf[:k], &acc)
@@ -467,6 +575,7 @@ qx_df2_snap_restore :: proc(m: ^QxModel) {
 	if m.df == nil do return
 	m.df.df.ctx_pos = m.df.snap_pos
 	m.df.pending = 0
+	m.df.stash, m.df.miss, m.df.skip_left = 0, 0, 0
 	m.df.q_head, m.df.q_len = 0, 0
 }
 
@@ -477,6 +586,21 @@ qx_df2_serve_pre :: proc(m: ^QxModel) {
 	q := m.df
 	if q == nil do return
 	qx_df2_unwind(m)
+	if q.stash > 0 {
+		// taps of skipped cycles already sit in the drafter's tap buffer
+		df := &q.df
+		pw := ([^]u32)(df.params.mapped)
+		pw[0], pw[1], pw[2], pw[3] = df.ctx_pos, u32(q.stash), df.ctx_pos + u32(q.stash), 0
+		cb := q.cb
+		core.cmd_begin(m.ctx, cb, true)
+		vk.CmdBindDescriptorSets(cb, .COMPUTE, m.ctx.pipe_layout, 0, 1, &m.ctx.desc_set2, 0, nil)
+		df2_record_inject_body(df, cb, u32(q.stash))
+		core.cmd_end(cb)
+		core.submit_wait(m.ctx, cb)
+		df.ctx_pos += u32(q.stash)
+		q.stash = 0
+	}
+	q.miss, q.skip_left = 0, 0
 	if q.pending > 0 {
 		qx_df2_inject(m, m.pos - u32(q.pending), u32(q.pending), m.pos)
 		q.pending = 0

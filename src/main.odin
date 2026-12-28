@@ -145,7 +145,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "-md", "--draft-model": a.draft_model = v; i += 1
 		case "--draft-vocab": a.draft_vocab = v; i += 1
 		case "--draft-p-min":
-			if f, fok := strconv.parse_f32(v); fok do a.draft_p_min = f
+			if f, fok := strconv.parse_f32(v); fok {a.draft_p_min = f; a.draft_p_min_set = true}
 			i += 1
 		case "--max-kld":
 			if f, fok := strconv.parse_f64(v); fok do a.max_kld = f

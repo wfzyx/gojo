@@ -1001,6 +1001,8 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	m.draft_vocab = u32(min(65536, m.n_vocab))
 	if v := os.get_env("GOJO_DRAFT_VOCAB", context.temp_allocator); v != "" do m.draft_vocab = u32(clamp(core.atoi(v), 256, m.n_vocab)) &~ 63
 	if v := os.get_env("GOJO_MV_GRID", context.temp_allocator); v != "" do QX_MV_GRID = u32(core.atoi(v))
+	if v := os.get_env("GOJO_GU_NT", context.temp_allocator); v != "" do QX_GU_NT = u32(clamp(core.atoi(v), 1, 8))
+	if v := os.get_env("GOJO_DN_NT", context.temp_allocator); v != "" do QX_DN_NT = u32(clamp(core.atoi(v), 1, 8))
 	qx_pipelines(m)
 	core.freeweights_pipeline(&m.fw, ctx)
 	qx_batch_init(m)
@@ -1574,6 +1576,8 @@ QX_LPR40: u32 = 0
 QX_LPR10: u32 = 4 // GOJO_LPR10: lanes a row for K = 640 (expert down): 4 lanes x 3 chunks wastes 17%, 8 x 2 wastes 37%; max 4 (red[8][8] rows)
 
 QX_MV_GRID: u32 = 1024
+QX_GU_NT: u32 = 1 // GOJO_GU_NT / GOJO_DN_NT: verify tokens one expert-matvec workgroup computes per weight pass (the tokens that select an expert form groups of this size)
+QX_DN_NT: u32 = 1
 QX_MV_XS_MAX: u32 = 12288 // GOJO_MV_XS: most x values (all columns) kept in shared memory
 
 // Dense matvec over nt token columns (column n: input in_off + n * in_cs, output out_off + n * out_cs, gate
@@ -1641,11 +1645,11 @@ qx_emv :: proc(m: ^QxModel, cb: vk.CommandBuffer, L: ^QxLayer, gu: bool, in_off_
 	t := gu ? ex.gu_t : ex.dn_t
 	lpr := qx_lpr(K / 64)
 	li := u32(slice_index(m, L))
-	push := [24]u32{0, 0, K, N, in_off, in_ks, out_off, out_ks, f0.qs, f0.qh, f0.meta, f0.d2, f1.qs, f1.qh, f1.meta, f1.d2, L.sel_off, QX_TBL_BYTE / 8 + li * u32(QX_NE), 0, 0xFFFFFFFF, core.f32w(1), 0, m.fs, 1 | lpr << 8}
+	push := [24]u32{0, 0, K, N, in_off, in_ks, out_off, out_ks, f0.qs, f0.qh, f0.meta, f0.d2, f1.qs, f1.qh, f1.meta, f1.d2, L.sel_off, QX_TBL_BYTE / 8 + li * u32(QX_NE), nt, 0xFFFFFFFF, core.f32w(1), 0, m.fs, 1 | lpr << 8} // word 18: the step's token count
 	rows_wg := (32 / lpr) * 8
 	tiles := (N + rows_wg - 1) / rows_wg
 	// Dedupe MODE 3 (down, K=512, small smem) across verify tokens; keep MODE 2 (gate/up, K=2048) at NT=1 for occupancy.
-	core.cmd_dispatch(cb, m.ctx, qx_mv_pipe(m, t, gu ? QX_MV_MODE_EXP_GU : QX_MV_MODE_EXP_DN, K, gu ? 1 : nt, 256, gu ? ex.up_t : 0, rot), tiles, u32(QX_TOPK), nt, push[:])
+	core.cmd_dispatch(cb, m.ctx, qx_mv_pipe(m, t, gu ? QX_MV_MODE_EXP_GU : QX_MV_MODE_EXP_DN, K, min(nt, gu ? QX_GU_NT : QX_DN_NT), 256, gu ? ex.up_t : 0, rot), tiles, u32(QX_TOPK), nt, push[:])
 	if bar do core.cmd_barrier(cb)
 }
 
@@ -2231,7 +2235,7 @@ cmd_qx_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	if is_df do m.reserve = df_size + (320 << 20)
 	if !qx_load(&m, ctx, a.model, u32(n_ctx), a.cache_mib, a.threads, qx_ubatch(a), want_mtp, want_mtp ? a.draft_model : "", is_df ? df_taps[:] : nil) do return
 	defer qx_destroy(&m)
-	if is_df && !qx_df2_attach(&m, a.draft_model, a.draft_p_min, a.draft) do return
+	if is_df && !qx_df2_attach(&m, a.draft_model, a.draft_p_min_set ? a.draft_p_min : -1, a.draft) do return
 	prompt := qx_read_tokens(a)
 	use_pf := os.get_env("GOJO_PF_OFF", context.temp_allocator) == "" 
 	if len(prompt) == 0 do prompt = []i32{9707}
@@ -3327,7 +3331,7 @@ cmd_qx_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	df_taps, df_size, is_df := qx_df2_peek(a.draft_model)
 	if is_df do m.reserve = df_size + (320 << 20)
 	if !qx_load(&m, ctx, a.model, n_ctx, a.cache_mib, a.threads, qx_ubatch(a), false, "", is_df ? df_taps[:] : nil) do return
-	if is_df && !qx_df2_attach(&m, a.draft_model, a.draft_p_min, a.draft) do return
+	if is_df && !qx_df2_attach(&m, a.draft_model, a.draft_p_min_set ? a.draft_p_min : -1, a.draft) do return
 	defer qx_destroy(&m)
 	be := core.ServeBackend{
 		userdata = &m,

@@ -34,6 +34,7 @@ Args :: struct {
 	gpu_layers:     int,    // generic dense layer-split (-ngl / --gpu-layers, -1 = auto-fit VRAM)
 	draft_model:    string, // DFlash / DFlash 2 / DSpark draft GGUF (-md / --draft-model)
 	draft_p_min:    f32,    // DSpark confidence truncation threshold (default 0.5)
+	draft_p_min_set: bool,  // --draft-p-min given (qwen4exp DFlash 2 has its own default)
 	draft_vocab:    string, // DFlash 2: file of sorted i32 token ids the drafter proposes from (--draft-vocab)
 	max_kld:        f64,    // verify-arch: max allowed mean KLD vs --generic (default 0.005)
 	min_speedup:    f64,    // verify-arch: min allowed speedup vs --generic (default 1.0)
