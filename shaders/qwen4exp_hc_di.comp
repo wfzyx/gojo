@@ -85,7 +85,7 @@ void main() {
     }
     mb_fence();
     barrier();
-    const uint cnt_off = pc.scr_off + 5u * 4u * QHC_N + tile; // part[] holds up to 5 tokens (QX_TMAX)
+    const uint cnt_off = pc.scr_off + 8u * 4u * QHC_N + tile; // part[] holds up to 8 tokens (QX_TMAX)
     if (tid == 0u) {
         is_last = atomicAdd(act_cu[cnt_off], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, SEM_AR) == QHC - 1u;
     }

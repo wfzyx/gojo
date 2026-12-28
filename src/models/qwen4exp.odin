@@ -101,7 +101,9 @@ QX_TBL_BYTE :: 1 << 18 // params: the expert address tables
 QX_NL_MAX :: 64 // trunk layers + the MTP block
 QX_RESP_BYTE :: QX_TBL_BYTE + QX_NL_MAX * QX_NE_MAX * 8
 QX_T_Q8_0X :: 43 // expert type code for raw GGML Q8_0 blocks (cpu/qwen4exp_kern.h QX_Q8_0X, shaders/qwen4exp_gsq.glsl)
-QX_TMAX :: 5 // tokens per decode step (spec decode: the sampled token + up to 4 drafts)
+QX_MV_NMAX :: 5 // widest dense matvec specialisation
+QX_HC_NMAX :: 5 // widest hc_di / hc_up_mix specialisation (more tokens: several dispatches; NT 8 breaks RADV's compiler)
+QX_TMAX :: 8 // tokens per decode step (spec decode: the sampled token + up to 7 drafts; DFlash 2 block size)
 
 qx_set_dims :: proc(e, ne, topk, fe, hclr, nh, nkv, nv, nk: int) {
 	QX_E, QX_NE, QX_TOPK, QX_FE, QX_HCLR = e, ne, topk, fe, hclr
@@ -169,6 +171,7 @@ QxAct :: struct {
 	rot, rot_b, xnr, mixedr, attn_outr:                                      u32, // Elastic: RHT256-rotated copies of a matrix input (two slots; the fallback for big inputs) and of xn
 	ple_in, ple_key, ple_val, moe_h, sh_h, ypart, ysh, logits:             u32,
 	mtp_in:                                                                 u32, // [4][4096] eh_proj inputs
+	tap:                                                                    u32, // DFlash 2 hidden-state taps [tap_rows][n_tap * E] (0 when off)
 	hbuf, mtph, hc_scr:                                                     u32, // trunk h rows [QX_TMAX][8192]; MTP h; hc_di scratch + counters
 	total:                                                                  u32,
 }
@@ -209,6 +212,11 @@ QxModel :: struct {
 	fs:           u32, // token frame stride (f32 units): token t's decode activations at offset + t * fs
 	pend:         u32, // tokens of the last step not yet committed to the recurrent state
 	prof_t:       u32, // GOJO_PROF_T: the step size profiled (0: 1)
+	tap_after:    [dynamic]int, // DFlash 2: tap k = the 4-stream mean after layer tap_after[k] (empty: no taps recorded)
+	tap_rows:     u32,          // capacity of the tap rows (prefill ubatch rows, at least QX_TMAX)
+	tap_mode:     u32,          // 0: mean of the streams, 1: stream 0, 2: sum
+	df:           ^QxDF2,       // loaded DFlash 2 drafter (nil: none)
+	reserve:      int,          // VRAM bytes the auto expert-cache budget leaves free (the DFlash 2 drafter)
 	draft_vocab:  u32, // MTP draft head rows (GOJO_DRAFT_VOCAB; default the whole vocabulary)
 	step_cb:      [QX_TMAX + 1]vk.CommandBuffer, // trunk step of T tokens (0: commit only)
 	mtp_cb:       [QX_TMAX + 1]vk.CommandBuffer, // MTP block over T trunk rows (catch-up + first draft)
@@ -233,7 +241,7 @@ QxModel :: struct {
 	snap_hist: [dynamic]i32, // m.hist at the checkpoint (feeds the PLE n-gram hash)
 	act:          QxAct,
 	pipes:        map[u64]core.Pipeline,
-	sh:           struct {hc_pre, hc_mix, hc_post, embed, gdn_conv, gdn, attn, attn_comb, router, moe_comb, ple, mtp_in, rht: core.Pipeline, hc_di, hc_up_mix: [QX_TMAX + 1]core.Pipeline},
+	sh:           struct {hc_pre, hc_mix, hc_post, embed, gdn_conv, gdn, attn, attn_comb, router, moe_comb, ple, mtp_in, rht: core.Pipeline, hc_di, hc_up_mix: [QX_TMAX + 1]core.Pipeline, tap: core.Pipeline},
 	fw:           core.FreeWeights,
 	// experts
 	store:        []core.Buffer,
@@ -668,7 +676,7 @@ qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
 
 // mtp: also load the MTP block (speculative decoding drafts; its experts share the cache, prefill fills its KV)
 // mtp_path: a standalone MTP sidecar GGUF (-md) holding blk.<n_layer>.* when the main GGUF has no MTP block
-qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_mib: int, cpu_threads: int, ub: u32 = 512, mtp := false, mtp_path := "") -> bool {
+qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_mib: int, cpu_threads: int, ub: u32 = 512, mtp := false, mtp_path := "", taps: []int = nil) -> bool {
 	m.ctx = ctx
 	qx_loading = rawptr(m)
 	ok: bool
@@ -941,6 +949,14 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		}
 	}
 	qx_batch_layout(m, &o, ub)
+	if len(taps) > 0 {
+		off := -1 // the drafter reads the layer INPUT (llama.cpp hc_stream_mean at the top of layer il) = output of layer il - 1
+		if v := os.get_env("GOJO_DF2_TAP_OFF", context.temp_allocator); v != "" do off = core.atoi(v)
+		if v := os.get_env("GOJO_DF2_TAP_MODE", context.temp_allocator); v != "" do m.tap_mode = u32(core.atoi(v))
+		for tl in taps do append(&m.tap_after, tl + off)
+		m.tap_rows = max(m.pf.rows, QX_TMAX)
+		a.tap = AL(&o, m.tap_rows * u32(len(taps)) * E)
+	}
 	a.total = o
 	m.acts = core.buffer_create(ctx, int(o) * 4, .Device)
 	fmt.eprintfln("activations: %.1f MiB (prefill ubatch %d)", f64(o) * 4 / (1 << 20), ub)
@@ -1009,7 +1025,8 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		pe := core.prof.enabled
 		core.prof.enabled = false
 		for &cb in m.step_cb do cb = core.cmd_alloc(ctx)
-		for t in ([]u32{0, 2, 3, 4, 5}) do qx_record_step(m, m.step_cb[t], t)
+		for t in 2 ..= QX_TMAX do qx_record_step(m, m.step_cb[t], u32(t))
+		for t in ([]u32{0}) do qx_record_step(m, m.step_cb[t], t)
 		if m.n_moe > m.n_layer {
 			for t in 1 ..= QX_TMAX {m.mtp_cb[t] = core.cmd_alloc(ctx); qx_record_mtp(m, m.mtp_cb[t], u32(t), false)}
 			m.chain_cb = core.cmd_alloc(ctx)
@@ -1062,6 +1079,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 }
 
 qx_destroy :: proc(m: ^QxModel) {
+	qx_df2_destroy(m)
 	core.snap_destroy(m.ctx, &m.snap)
 	delete(m.snap_hist)
 	qx_cpu_stop()
@@ -1080,7 +1098,7 @@ qx_cache_init :: proc(m: ^QxModel, cache_mib: int) -> bool {
 			h := ctx.mem_props.memoryHeaps[i]
 			if .DEVICE_LOCAL in h.flags do heap = max(heap, u64(h.size))
 		}
-		budget = int(heap) - ctx.allocated - (900 << 20)
+		budget = int(heap) - ctx.allocated - (900 << 20) - m.reserve
 	}
 	m.la_k, m.la_sets = 4, 4
 	if v := os.get_env("GOJO_LOOKAHEAD_K", context.temp_allocator); v != "" do m.la_k = clamp(core.atoi(v), 1, QX_LA_MAXK)
@@ -1465,6 +1483,7 @@ SPV_QX_HC_MIX :: #load("../../build/shaders/qwen4exp_hc_mix.spv")
 SPV_QX_HC_DI :: #load("../../build/shaders/qwen4exp_hc_di.spv")
 SPV_QX_HC_UP_MIX :: #load("../../build/shaders/qwen4exp_hc_up_mix.spv")
 SPV_QX_HC_POST :: #load("../../build/shaders/qwen4exp_hc_post.spv")
+SPV_QX_TAP :: #load("../../build/shaders/qwen4exp_tap.spv")
 SPV_QX_EMBED :: #load("../../build/shaders/qwen4exp_embed.spv")
 SPV_QX_GDN_CONV :: #load("../../build/shaders/qwen4exp_gdn_conv.spv")
 SPV_QX_GDN :: #load("../../build/shaders/qwen4exp_gdn.spv")
@@ -1504,11 +1523,12 @@ qx_pipelines :: proc(m: ^QxModel) {
 	s := &m.sh
 	s.hc_pre = qx_pipe(c, "hc_pre", SPV_QX_HC_PRE, nil, 32)
 	s.hc_mix = qx_pipe(c, "hc_mix", SPV_QX_HC_MIX, nil, 32)
-	for t in 1 ..= QX_TMAX {
+	for t in 1 ..= QX_HC_NMAX {
 		s.hc_di[t] = qx_pipe(c, fmt.aprintf("hc_di_n%d", t), SPV_QX_HC_DI, {u32(t)}, 32)
 		s.hc_up_mix[t] = qx_pipe(c, fmt.aprintf("hc_up_mix_n%d", t), SPV_QX_HC_UP_MIX, {u32(t)}, 32)
 	}
 	s.hc_post = qx_pipe(c, "hc_post", SPV_QX_HC_POST, nil, 32)
+	s.tap = qx_pipe(c, "tap", SPV_QX_TAP, nil, 32)
 	s.embed = qx_pipe(c, "embed", SPV_QX_EMBED, nil, 32)
 	s.gdn_conv = qx_pipe(c, "gdn_conv", SPV_QX_GDN_CONV, nil, 32)
 	s.gdn = qx_pipe(c, "gdn", SPV_QX_GDN, nil, 32)
@@ -1559,6 +1579,13 @@ QX_MV_XS_MAX: u32 = 12288 // GOJO_MV_XS: most x values (all columns) kept in sha
 // Dense matvec over nt token columns (column n: input in_off + n * in_cs, output out_off + n * out_cs, gate
 // mul_off + n * mul_cs): out[r] = epi(scale * W[r] x) (MODE 0) or silu(W[r] x) * W[r + N] x (MODE 1, N = rows / 2).
 qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off: u32, scale: f32 = 1, n_silu: u32 = 0, mul_off: u32 = 0xFFFFFFFF, nt: u32 = 1, in_cs: u32 = 0, out_cs: u32 = 0, mul_cs: u32 = 0, bar := true, rotated := false) {
+	if nt > QX_MV_NMAX && mode == QX_MV_MODE_DENSE {
+		// RADV's compiler divides by zero on the NT 6 .. 8 specialisations (register demand): two column groups
+		h := (nt + 1) / 2
+		qx_mv(m, cb, W, mode, in_off, out_off, scale, n_silu, mul_off, h, in_cs, out_cs, mul_cs, bar, rotated)
+		qx_mv(m, cb, W, mode, in_off + h * in_cs, out_off + h * out_cs, scale, n_silu, mul_off == 0xFFFFFFFF ? mul_off : mul_off + h * mul_cs, nt - h, in_cs, out_cs, mul_cs, bar, rotated)
+		return
+	}
 	if nt > 1 && nt * W.K > QX_MV_XS_MAX && mode == QX_MV_MODE_DENSE && 2 * W.K <= QX_MV_XS_MAX {
 		// x of all columns would not fit in shared memory (reading it from the activation buffer is slow): two column
 		// groups, each with x in shared memory (every column keeps its own sums, so the result is unchanged)
@@ -1645,17 +1672,25 @@ qx_hc_mix :: proc(m: ^QxModel, cb: vk.CommandBuffer, norm: u32, di, up: QMat, nt
 	core.cmd_dispatch(cb, c, m.sh.hc_pre, QX_HC, 1, nt, pp[:])
 	core.cmd_barrier(cb)
 	if di.type == 8 && di.K == u32(QX_HC * QX_E) && di.N <= u32(QX_HCLR + QX_HC) && nt >= 1 && nt <= QX_TMAX {
-		pd := [8]u32{u32(di.addr), u32(di.addr >> 32), di.c, di.N, a.xn + f0, a.lo + f0, a.hc_scr, fs}
-		core.cmd_dispatch(cb, c, m.sh.hc_di[nt], (di.N + 3) / 4, QX_HC, 1, pd[:])
-		core.cmd_barrier(cb)
+		for c0: u32 = 0; c0 < nt; {
+			cn := min(nt - c0, nt > QX_HC_NMAX ? (nt + 1) / 2 : nt)
+			pd := [8]u32{u32(di.addr), u32(di.addr >> 32), di.c, di.N, a.xn + f0 + c0 * fs, a.lo + f0 + c0 * fs, a.hc_scr, fs}
+			core.cmd_dispatch(cb, c, m.sh.hc_di[cn], (di.N + 3) / 4, QX_HC, 1, pd[:])
+			core.cmd_barrier(cb)
+			c0 += cn
+		}
 	} else {
 		qx_mv(m, cb, di, QX_MV_MODE_DENSE, (eq_di ? a.xnr : a.xn) + f0, a.lo + f0, 1.0 / QX_HC, u32(QX_HCLR), nt = nt, in_cs = fs, out_cs = fs, rotated = eq_di)
 	}
 	if up.type == 8 && up.K == u32(QX_HCLR) && up.N == u32(QX_HC * QX_E) && nt >= 1 && nt <= QX_TMAX {
-		pu := [8]u32{u32(up.addr), u32(up.addr >> 32), up.c, a.lo + f0, a.xn + f0, a.mixed + f0, fs, 0}
 		epw := QX_HCLR / 32 <= 8 ? 16 : 8 // elements per workgroup (see shaders/qwen4exp_hc_up_mix.comp)
-		core.cmd_dispatch(cb, c, m.sh.hc_up_mix[nt], u32(QX_E / epw), 1, 1, pu[:])
-		core.cmd_barrier(cb)
+		for c0: u32 = 0; c0 < nt; {
+			cn := min(nt - c0, nt > QX_HC_NMAX ? (nt + 1) / 2 : nt)
+			pu := [8]u32{u32(up.addr), u32(up.addr >> 32), up.c, a.lo + f0 + c0 * fs, a.xn + f0 + c0 * fs, a.mixed + f0 + c0 * fs, fs, 0}
+			core.cmd_dispatch(cb, c, m.sh.hc_up_mix[cn], u32(QX_E / epw), 1, 1, pu[:])
+			core.cmd_barrier(cb)
+			c0 += cn
+		}
 	} else {
 		qx_mv(m, cb, up, QX_MV_MODE_DENSE, a.lo + f0, a.gate + f0, nt = nt, in_cs = fs, out_cs = fs)
 		pm := [5]u32{a.xn + f0, a.gate + f0, a.mixed + f0, fs, m.eq ? a.mixedr + f0 : 0xFFFFFFFF}
@@ -1756,6 +1791,16 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 	}
 }
 
+// DFlash 2 taps: after layer il, collapse the streams of nt rows (src, row stride rs) into the tap rows.
+qx_record_tap :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, src, rs, nt: u32) {
+	for tl, k in m.tap_after {
+		if tl != il do continue
+		pt := [6]u32{src, rs, m.act.tap, u32(len(m.tap_after) * QX_E), u32(k * QX_E), m.tap_mode}
+		core.cmd_dispatch(cb, m.ctx, m.sh.tap, u32(QX_E / 256), nt, 1, pt[:])
+		core.cmd_barrier(cb)
+	}
+}
+
 // Trunk step over nt tokens (frames 0 .. nt - 1): logits of every token -> io rows, the trunk h rows -> hbuf.
 // nt = 0: commit only.
 qx_record_step :: proc(m: ^QxModel, cb: vk.CommandBuffer, nt: u32) {
@@ -1775,6 +1820,7 @@ qx_record_step :: proc(m: ^QxModel, cb: vk.CommandBuffer, nt: u32) {
 	}
 	for il in 0 ..< m.n_layer {
 		qx_record_layer(m, cb, il, nt)
+		if nt > 0 && len(m.tap_after) > 0 do qx_record_tap(m, cb, il, a.r, m.fs, nt)
 		if m.dbg_on && nt == 1 {
 			region := vk.BufferCopy{srcOffset = vk.DeviceSize(a.r * 4), dstOffset = vk.DeviceSize(il * QX_HC * QX_E * 4), size = vk.DeviceSize(QX_HC * QX_E * 4)}
 			vk.CmdCopyBuffer(cb, m.acts.buf, m.dbg.buf, 1, &region)
@@ -1849,6 +1895,7 @@ qx_reset :: proc(m: ^QxModel) {
 	m.pend = 0
 	clear(&m.hist)
 	core.snap_invalidate(&m.snap)
+	qx_df2_reset(m)
 }
 
 // Serve prefix checkpoint: flush the pending recurrent commit (pend = 0), then copy the committed conv / GDN / PLE-history
@@ -2178,14 +2225,18 @@ cmd_qx_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	if os.get_env("GOJO_PROF", context.temp_allocator) != "" do core.prof.enabled = true
 	n_ctx := a.n_ctx > 0 ? a.n_ctx : 4096
 	eff_draft := a.draft > 0 ? a.draft : (a.draft_model != "" ? 3 : 0)
-	want_mtp := eff_draft > 0 || os.get_env("GOJO_MTP_LOAD", context.temp_allocator) != ""
-	if !qx_load(&m, ctx, a.model, u32(n_ctx), a.cache_mib, a.threads, qx_ubatch(a), want_mtp, want_mtp ? a.draft_model : "") do return
+	// -md: a DFlash 2 drafter (general.architecture dflash) or the MTP sidecar (qwen4exp)
+	df_taps, df_size, is_df := qx_df2_peek(a.draft_model)
+	want_mtp := !is_df && (eff_draft > 0 || os.get_env("GOJO_MTP_LOAD", context.temp_allocator) != "")
+	if is_df do m.reserve = df_size + (320 << 20)
+	if !qx_load(&m, ctx, a.model, u32(n_ctx), a.cache_mib, a.threads, qx_ubatch(a), want_mtp, want_mtp ? a.draft_model : "", is_df ? df_taps[:] : nil) do return
 	defer qx_destroy(&m)
+	if is_df && !qx_df2_attach(&m, a.draft_model, a.draft_p_min, a.draft) do return
 	prompt := qx_read_tokens(a)
 	use_pf := os.get_env("GOJO_PF_OFF", context.temp_allocator) == "" 
 	if len(prompt) == 0 do prompt = []i32{9707}
 	reps := max(a.reps, 1)
-	draft := min(eff_draft, QX_TMAX - 1)
+	draft := is_df ? 0 : min(eff_draft, QX_TMAX - 1)
 	if draft > 0 && m.n_moe == m.n_layer {fmt.eprintln("the model has no MTP block: plain decode"); draft = 0}
 	if os.get_env("GOJO_SPEC_CHECK", context.temp_allocator) != "" {
 		// teacher-forced: the same tokens as single steps vs QX_TMAX-token steps keeping 1..T of each (rollback)
@@ -2257,7 +2308,9 @@ cmd_qx_gen :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		out: [dynamic]i32
 		defer delete(out)
 		t1 := time.tick_now()
-		if draft == 0 {
+		if m.df != nil {
+			qx_df2_gen(&m, logits, a.n_gen, &out)
+		} else if draft == 0 {
 			margins := os.get_env("GOJO_MARGINS", context.temp_allocator) != ""
 			for _ in 0 ..< a.n_gen {
 				best := i32(slice.max_index(logits))
@@ -2981,6 +3034,7 @@ qx_record_batch :: proc(m: ^QxModel, n: u32, all_logits: bool, segs: ^[dynamic]Q
 		if m.fw.loaded && il < m.n_layer {
 			core.freeweights_apply(&m.fw, cb, c, il, b.r, u32(QX_E), n * QX_HC)
 		}
+		if il < m.n_layer && len(m.tap_after) > 0 do qx_record_tap(m, cb, il, b.r, u32(QX_HC * QX_E), n)
 	}
 	if b.nl == m.n_layer do qx_record_batch_head(m, cb, n, all_logits)
 	region := vk.BufferCopy{srcOffset = vk.DeviceSize(b.cnt) * 4, dstOffset = vk.DeviceSize(b.io_cnt) * 4, size = vk.DeviceSize(m.n_moe * 2 * QX_NE * 4)}
@@ -3030,6 +3084,7 @@ qx_prefill :: proc(m: ^QxModel, toks: []i32, all_logits := false) -> []f32 {
 	ctx := m.ctx
 	assert(int(m.pos) + len(toks) <= int(m.n_ctx), "prompt exceeds the context")
 	nv := m.n_vocab
+	pos_end := m.pos + u32(len(toks))
 	if all_logits && b.all_out.buf == 0 do b.all_out = core.buffer_create(ctx, int(b.ub) * nv * 4, .Host)
 	qx_flush(m)
 	// background cache swaps must not write into lent slots: publish any in flight, start none until the end
@@ -3040,6 +3095,21 @@ qx_prefill :: proc(m: ^QxModel, toks: []i32, all_logits := false) -> []f32 {
 	b.nl = m.n_moe > m.n_layer && !all_logits ? m.n_moe : m.n_layer
 	qx_pf_plan(m)
 	if !all_logits && !qx_pf_worth(m, len(toks)) {
+		if m.df != nil {
+			// DFlash 2: QX_TMAX-token steps, each step's taps feed the drafter
+			logits: []f32
+			end := m.pos + u32(len(toks))
+			for i := 0; i < len(toks); {
+				T := min(QX_TMAX, len(toks) - i)
+				p0 := m.pos
+				L := qx_step(m, toks[i:][:T])
+				qx_accept(m, T, T)
+				qx_df2_inject(m, p0, u32(T), end)
+				logits = L[(T - 1) * nv:][:nv]
+				i += T
+			}
+			return logits
+		}
 		if m.n_moe == m.n_layer {
 			logits: []f32
 			for t in toks do logits = qx_decode(m, t)
@@ -3088,6 +3158,7 @@ qx_prefill :: proc(m: ^QxModel, toks: []i32, all_logits := false) -> []f32 {
 		segs := make([dynamic]QxSeg, context.temp_allocator)
 		qx_record_batch(m, n, all_logits, &segs)
 		qx_pf_submit(m, segs[:])
+		if m.df != nil do qx_df2_inject(m, m.pos, n, pos_end)
 		m.pos += n
 		if os.get_env("GOJO_PF_STATS", context.temp_allocator) != "" {
 			nonres, used, ub_bytes, used_bytes := 0, 0, 0, 0
@@ -3252,16 +3323,42 @@ cmd_qx_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 	if !core.tokenizer_load(&tok, a.model) do return
 	m: QxModel
 	n_ctx := u32(a.n_ctx > 0 ? a.n_ctx : 4096)
-	if !qx_load(&m, ctx, a.model, n_ctx, a.cache_mib, a.threads, qx_ubatch(a), false) do return
+	// -md: a DFlash 2 drafter (greedy speculative decoding; the MTP sidecar is not wired into serve)
+	df_taps, df_size, is_df := qx_df2_peek(a.draft_model)
+	if is_df do m.reserve = df_size + (320 << 20)
+	if !qx_load(&m, ctx, a.model, n_ctx, a.cache_mib, a.threads, qx_ubatch(a), false, "", is_df ? df_taps[:] : nil) do return
+	if is_df && !qx_df2_attach(&m, a.draft_model, a.draft_p_min, a.draft) do return
+	defer qx_destroy(&m)
 	be := core.ServeBackend{
 		userdata = &m,
 		reset    = proc(ud: rawptr) {qx_reset((^QxModel)(ud))},
-		prefill  = proc(ud: rawptr, toks: []i32) -> i32 {return i32(slice.max_index(qx_prefill((^QxModel)(ud), toks, false)))},
-		decode   = proc(ud: rawptr, id: i32) -> i32 {return i32(slice.max_index(qx_decode((^QxModel)(ud), id)))},
-		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {return qx_prefill((^QxModel)(ud), toks, false)},
+		prefill  = proc(ud: rawptr, toks: []i32) -> i32 {
+			m := (^QxModel)(ud)
+			qx_df2_serve_pre(m)
+			return i32(slice.max_index(qx_prefill(m, toks, false)))
+		},
+		decode   = proc(ud: rawptr, id: i32) -> i32 {
+			m := (^QxModel)(ud)
+			if m.df != nil do return qx_df2_decode(m, id)
+			return i32(slice.max_index(qx_decode(m, id)))
+		},
+		prefill_logits = proc(ud: rawptr, toks: []i32) -> []f32 {
+			m := (^QxModel)(ud)
+			qx_df2_serve_pre(m)
+			return qx_prefill(m, toks, false)
+		},
 		decode_logits  = proc(ud: rawptr, id: i32) -> []f32 {return qx_decode((^QxModel)(ud), id)},
-		snap_save      = proc(ud: rawptr) -> bool {return qx_snap_save((^QxModel)(ud))},
-		snap_restore   = proc(ud: rawptr) -> bool {return qx_snap_restore((^QxModel)(ud))},
+		snap_save      = proc(ud: rawptr) -> bool {qx_df2_snap_save((^QxModel)(ud)); return qx_snap_save((^QxModel)(ud))},
+		snap_restore   = proc(ud: rawptr) -> bool {
+			ok := qx_snap_restore((^QxModel)(ud))
+			if ok do qx_df2_snap_restore((^QxModel)(ud))
+			return ok
+		},
+	}
+	// DFlash 2 verifies drafts against the greedy argmax: no host-logit sampling hooks (serve falls back to greedy)
+	if m.df != nil {
+		be.prefill_logits = nil
+		be.decode_logits = nil
 	}
 	core.serve_run(&tok, be, a.model, a.host, a.port, int(n_ctx), a.alias)
 }

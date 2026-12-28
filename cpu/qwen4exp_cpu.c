@@ -88,7 +88,7 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 
-#define MAXTOK 5
+#define MAXTOK 8
 #define MAXP (MAXE * MAXTOK)
 
 static int cpu_null;

@@ -76,14 +76,18 @@ void main() {
             }
         }
 
-        // 2. Non-causal block KV [0 .. B - 1]
+        // 2. Block KV [0 .. B - 1] (-DCAUSAL: query b sees keys 0 .. b)
         for (uint s = 0u; s < B; s++) {
             uint kidx = bk4 + s * kv_row4 + kvh * 32u + tid;
             uint vidx = bv4 + s * kv_row4 + kvh * 32u + tid;
             vec4 kv_k = act4[kidx];
             vec4 kv_v = act4[vidx];
             [[unroll]] for (uint r = 0u; r < 4u; r++) {
+#ifdef CAUSAL
+                if (r < nb && s <= b0 + r) {
+#else
                 if (r < nb) {
+#endif
                     float score = subgroupAdd(dot(q[r], kv_k));
                     float m_new = max(m[r], score);
                     float alpha = exp(m[r] - m_new);
@@ -140,7 +144,11 @@ void main() {
             }
         }
 
+#ifdef CAUSAL
+        for (uint s = 0u; s <= b; s++) {
+#else
         for (uint s = 0u; s < B; s++) {
+#endif
             uint kbase = bk_off + s * kv_row_stride + kvh * hd;
             float d = 0.0;
             for (uint j = 0u; j < 8u; j++) {

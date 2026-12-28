@@ -46,6 +46,7 @@ compile_variant generic_mv_mb8        shaders/generic_mv.comp  -DMB=8
 compile_variant generic_mv_mb8_fast   shaders/generic_mv.comp  -DMB=8  -DNO_IQ
 compile_variant generic_attn_prefix_tail shaders/generic_attn_prefix.comp -DPASS_TAIL
 compile_variant matvec_q4h      shaders/matvec_q4.comp    -DHALF
+compile_variant dflash_attn_causal shaders/dflash_attn.comp -DCAUSAL
 
 # 3. Compile all C CPU worker pools (auto-discovered from cpu/*.c)
 # PORTABLE=1: generic x86-64-v3 (AVX2/FMA/F16C) for other machines -> build/gojo-port

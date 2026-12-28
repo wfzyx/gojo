@@ -1,0 +1,21 @@
+#version 450
+// DFlash 2 hidden-state tap: collapse the four hyper-connection streams of nt token rows into one E-wide row
+// (mode 0: mean of the streams; 1: stream 0; 2: sum of the streams) and store it at column tap_col of the tap rows.
+// Dispatch (QE / 256, nt, 1).
+#include "common.glsl"
+#include "moe_common.glsl"
+#include "qwen4exp_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint src_off, src_rs, dst_off, dst_rs, tap_col, mode; } pc;
+void main() {
+    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    const uint b = pc.src_off + t * pc.src_rs;
+    float v;
+    if (pc.mode == 1u) v = act[b + i];
+    else {
+        v = 0.0;
+        [[unroll]] for (uint s = 0; s < QHC; s++) v += act[b + s * QE + i];
+        if (pc.mode == 0u) v *= 1.0 / float(QHC);
+    }
+    act[pc.dst_off + t * pc.dst_rs + pc.tap_col + i] = v;
+}

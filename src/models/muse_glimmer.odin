@@ -1272,6 +1272,7 @@ MuseDFlash2 :: struct {
 	a_tap, a_ctx, a_x, a_xn, a_dyn, a_op, a_q, a_bk, a_bv, a_mid: u32,
 	a_fg, a_fu, a_fh, a_gate, a_logits, a_sel_cand: u32,
 	a_xq, a_xd, a_xs: u32,
+	inj_rows:        u32, // rows of the inject buffers (>= block_size)
 }
 
 SPV_MUSE_ATTN :: #load("../../build/shaders/muse_attn.spv")
@@ -1404,7 +1405,7 @@ df2_upload_raw :: proc(df: ^MuseDFlash2, up: ^core.Uploader) {
 	df.raw_items = nil
 }
 
-muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ctx: u32, n_vocab: u32, p_min: f32) -> bool {
+muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ctx: u32, n_vocab: u32, p_min: f32, inj_rows: u32 = 0) -> bool {
 	df.ctx = ctx
 	ok: bool
 	df.gguf, ok = core.gguf_open(path)
@@ -1498,15 +1499,17 @@ muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ct
 	n_groups := df.n_embd / df.conv_group_size
 	o: u32 = 0
 	A :: proc(o: ^u32, n: u32) -> u32 {r := o^; o^ += (n + 63) &~ 63; return r}
-	df.a_tap = A(&o, B * n_taps * df.n_embd)
-	df.a_ctx = A(&o, B * df.n_embd)
+	RM := max(B, inj_rows) // rows one inject submit holds (the block itself is B rows)
+	df.inj_rows = RM
+	df.a_tap = A(&o, RM * n_taps * df.n_embd)
+	df.a_ctx = A(&o, RM * df.n_embd)
 	df.a_x = A(&o, B * df.n_embd)
 	df.a_xn = A(&o, B * df.n_embd)
 	df.a_dyn = A(&o, B * 4 * n_groups)
 	df.a_op = A(&o, B * df.n_embd)
 	df.a_q = A(&o, B * df.n_head * df.hd)
-	df.a_bk = A(&o, B * df.n_kv * df.hd)
-	df.a_bv = A(&o, B * df.n_kv * df.hd)
+	df.a_bk = A(&o, RM * df.n_kv * df.hd)
+	df.a_bv = A(&o, RM * df.n_kv * df.hd)
 	df.a_mid = A(&o, B * df.n_head * df.hd)
 	df.a_fg = A(&o, B * df.n_ff)
 	df.a_fu = A(&o, B * df.n_ff)
@@ -1517,13 +1520,13 @@ muse_dflash2_load :: proc(df: ^MuseDFlash2, ctx: ^core.VkCtx, path: string, n_ct
 		df.a_sel_cand = A(&o, (B - 1) * df.sel_slices * df.selector_top_k * 2)
 	}
 	max_k := max(n_taps * df.n_embd, max(df.n_ff, df.n_embd))
-	df.a_xq = A(&o, B * (max_k / 4))
-	df.a_xd = A(&o, B * (max_k / 32))
-	df.a_xs = A(&o, B * (max_k / 32))
+	df.a_xq = A(&o, RM * (max_k / 4))
+	df.a_xd = A(&o, RM * (max_k / 32))
+	df.a_xs = A(&o, RM * (max_k / 32))
 
 	df.acts = core.buffer_create(ctx, int(o) * 4, .Device)
 	df.params = core.buffer_create(ctx, 16 + int(B) * 4 + 256, .Device_Host)
-	io_floats := max(int(B - 1) * int(n_vocab) + int(B) * int(df.selector_rank), int(B) * int(n_taps * df.n_embd))
+	io_floats := max(int(B - 1) * int(n_vocab) + int(B) * int(df.selector_rank), int(RM) * int(n_taps * df.n_embd))
 	df.io = core.buffer_create(ctx, io_floats * 4, .Host)
 
 	df.p_gops = core.pipeline_create(ctx, "df2_gops", core.SPV_GEN_OPS)
@@ -1552,7 +1555,7 @@ muse_dflash2_destroy :: proc(df: ^MuseDFlash2) {
 
 // Pre-quantize X[M, K] -> Q8_1 once for every distinct kernel kind among `mats` (repacked Q8_0 / raw Q4_K).
 // Other raw types (BF16, ...) read FP32 X directly; a barrier is still emitted so the producer of X is visible.
-@(private = "file")
+/* shared with qwen4exp_df2.odin */
 df2_mat_prep :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, x_off, K, M: u32, mats: ..DF2_Mat) {
 	did_q8, did_q4k := false, false
 	for W in mats {
@@ -1568,7 +1571,7 @@ df2_mat_prep :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, x_off, K, M: u32, m
 }
 
 // Y[M, N] = X @ W^T for either matrix flavour (needs a prior df2_mat_prep over the same X).
-@(private = "file")
+/* shared with qwen4exp_df2.odin */
 df2_mat :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, W: DF2_Mat, x_off, y_off, M: u32) {
 	if W.raw {
 		core.gemm_mat(&df.gemm, cb, W.gen, x_off, df.a_xq, df.a_xd, df.a_xs, y_off, M)
@@ -1577,14 +1580,14 @@ df2_mat :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, W: DF2_Mat, x_off, y_off
 	}
 }
 
-@(private = "file")
+/* shared with qwen4exp_df2.odin */
 df2_rmsnorm :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, x_off, y_off, w_off, D, M: u32) {
 	pc := [12]u32{0, x_off, 0, y_off, w_off, 0xFFFFFFFF, D, 0, 0, 0, core.f32w(df.eps), 0}
 	core.cmd_dispatch(cb, df.ctx, df.p_gops, 1, M, 1, pc[:])
 	core.cmd_barrier(cb)
 }
 
-@(private = "file")
+/* shared with qwen4exp_df2.odin */
 df2_dyn_conv :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, x_off, y_off, base_off, dyn_off, B, side: u32) {
 	aux := (df.conv_group_size << 1) | (side & 1)
 	pc := [9]u32{7, x_off, y_off, base_off, dyn_off, df.n_embd, B, aux, core.f32w(1.0)}
@@ -1610,7 +1613,12 @@ df2_record_inject :: proc(df: ^MuseDFlash2, m: ^MuseModel, cb: vk.CommandBuffer,
 	}
 	ub := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.SHADER_READ}}
 	vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &ub, 0, nil, 0, nil)
+	df2_record_inject_body(df, cb, M)
+}
 
+// Target taps already in df.acts[a_tap ..] (M rows): fc + norm, then every layer's context K / V into its cache.
+df2_record_inject_body :: proc(df: ^MuseDFlash2, cb: vk.CommandBuffer, M: u32) {
+	c := df.ctx
 	df2_mat_prep(df, cb, df.a_tap, df.fc.K, M, df.fc)
 	df2_mat(df, cb, df.fc, df.a_tap, df.a_ctx, M)
 	core.cmd_barrier(cb)
