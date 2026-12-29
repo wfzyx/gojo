@@ -21,6 +21,8 @@
 <tr><td><code>--pulsar</code>, <code>--disable-pulsar</code></td><td>all</td><td>Pulsar <code>MT12</code> lossless compression (default ON for <code>Q4_0</code>; <code>--pulsar</code> adds <code>Q4_K</code>)</td></tr>
 <tr><td><code>--disable-freehands</code> (<code>--disable-freeweights</code>)</td><td>all</td><td>turn off orthogonal subspace projection (or <code>GOJO_DISABLE_FREEHANDS=1</code>)</td></tr>
 <tr><td><code>doctor</code> / <code>--doctor</code>, <code>--url URL</code></td><td>doctor</td><td>end-to-end soft-gateway smoke test</td></tr>
+<tr><td><code>--lora FILE[:SCALE]</code></td><td>gen / serve (<code>qwen4exp</code>, generic)</td><td>apply a GGUF LoRA adapter at run time on any base quant (repeatable, scale default <code>1.0</code>); convert PEFT adapters with <code>tools/convert_lora_gguf.py</code>. No flag, no overhead</td></tr>
+<tr><td><code>lora-test</code>, <code>lora-verify</code></td><td>test</td><td><code>lora-test</code>: GPU LoRA kernel vs CPU f64 reference; <code>lora-verify -m base.gguf --lora a.gguf [--merged m.gguf]</code>: scale-0 bit-exact and LoRA vs CPU-merged weights</td></tr>
 <tr><td><code>--horizon-kv</code></td><td>generic</td><td><strong>opt-in</strong> constant-VRAM tiered KV cache (approximate attention)</td></tr>
 <tr><td><code>--horizon-kv-budget N</code></td><td>generic</td><td>active GPU KV tokens per full-attention layer (default <code>1024</code>)</td></tr>
 <tr><td><code>--horizon-kv-refresh N</code></td><td>generic</td><td>decode steps between cold-block recall refreshes (default <code>16</code>)</td></tr>

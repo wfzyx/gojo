@@ -1,0 +1,138 @@
+#version 460
+// Runtime LoRA: y[t, y_off + n] += scale * sum_j (x[t, :] . A[j, :]) * B[n, j]        (A [r, K], B [N, r] row-major, F16 or F32)
+// in two dispatches that run over a table of jobs (one job = one adapter tensor pair applied to one projection):
+//   op 0  stage 1   tmp[t, j] = x[t, :] . A[j, :]                       grid (max r, ceil(M / 8), n_jobs)
+//   op 1  stage 2   y[t, y_off + n] += scale * tmp[t, :] . B[n, :]      grid (ceil(max N / 64), ceil(M / 8), n_jobs)
+//   op 2  swiglu    dst[t, i] = silu(src[t, i]) * src[t, n + i]         grid (ceil(n / 64), M, 1)   unfused shared-expert gate | up
+//   op 3  silu      act[y + t * stride + i] = silu(.) for i < n         grid (ceil(n / 64), M, 1)   after a delta landed in a pre-activation
+//   op 4  sigmoid   act[dst + t * stride] = sigmoid(act[src + t * stride])  grid (1, M, 1)         refresh a gate stored as sigmoid(logit) after a delta landed in the logit
+// A job may carry a per-token multiplier (word 14 = act index of token 0's factor, 0xFFFFFFFF = none; word 15 = its stride): the
+// delta is scaled by it, for projections whose base kernel multiplies its output by a gate (the qwen4exp shared expert's down).
+// The jobs of one dispatch write disjoint y ranges (the host splits jobs that share a destination into rounds).  The x
+// operand is f32 (decode) or f16 (qwen4exp prefill); y and tmp are always f32 in act[].  y_off may point into a slice of a
+// fused output buffer (qkvz, ssm beta|alpha, hc down|inject).  Accumulation is fp32.
+#include "common.glsl"
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer JRef { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer HRef { float16_t h[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FRef { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VRef { uvec4 v[]; };
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint tbl_lo, tbl_hi; // address of the first job of this dispatch
+    uint n_jobs;
+    uint M;
+    uint op;
+    uint a0, a1, a2, a3, a4, a5; // op 2 / 3 operands
+};
+
+const uint TT = 8u;     // tokens per workgroup
+const uint RMAX = 256u; // widest rank stage 2 stages in shared memory
+shared float s_red[TT][16];
+shared float s_tmp[TT * RMAX];
+
+uint64_t addr64(uint lo, uint hi) { return uint64_t(lo) | (uint64_t(hi) << 32ul); }
+
+float xval(uint fl, uint idx) { return (fl & 4u) != 0u ? float(act_h[idx]) : act[idx]; }
+
+void stage1() {
+    const uint tid = gl_LocalInvocationID.x;
+    JRef J = JRef(addr64(tbl_lo, tbl_hi) + uint64_t(gl_WorkGroupID.z) * 64ul);
+    const uint r = J.u[4];
+    const uint j = gl_WorkGroupID.x;
+    if (j >= r) return;
+    const uint K = J.u[5], xo = J.u[7], xs = J.u[8], to = J.u[11], fl = J.u[12];
+    const uint t0 = gl_WorkGroupID.y * TT;
+    const uint nt = min(TT, M - t0);
+    const uint64_t ab = addr64(J.u[0], J.u[1]);
+    float acc[TT];
+    [[unroll]] for (uint i = 0u; i < TT; i++) acc[i] = 0.0;
+    HRef Ah = HRef(ab);
+    FRef Af = FRef(ab);
+    const bool a16 = (fl & 1u) != 0u;
+    for (uint k = tid; k < K; k += 64u) {
+        const float a = a16 ? float(Ah.h[j * K + k]) : Af.f[j * K + k];
+        [[unroll]] for (uint i = 0u; i < TT; i++) {
+            if (i < nt) acc[i] += a * xval(fl, xo + (t0 + i) * xs + k);
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < TT; i++) acc[i] = subgroupAdd(acc[i]);
+    if (subgroupElect()) {
+        [[unroll]] for (uint i = 0u; i < TT; i++) s_red[i][gl_SubgroupID] = acc[i];
+    }
+    barrier();
+    if (tid < nt) {
+        float s = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; g++) s += s_red[tid][g];
+        act[to + (t0 + tid) * r + j] = s;
+    }
+}
+
+void stage2() {
+    const uint tid = gl_LocalInvocationID.x;
+    JRef J = JRef(addr64(tbl_lo, tbl_hi) + uint64_t(gl_WorkGroupID.z) * 64ul);
+    const uint r = J.u[4], N = J.u[6], yo = J.u[9], ys = J.u[10], to = J.u[11], fl = J.u[12];
+    const float scale = uintBitsToFloat(J.u[13]);
+    const uint t0 = gl_WorkGroupID.y * TT;
+    const uint nt = min(TT, M - t0);
+    if (gl_WorkGroupID.x * 64u >= N) return;
+    for (uint i = tid; i < nt * r; i += 64u) s_tmp[i] = act[to + t0 * r + i];
+    barrier();
+    const uint n = gl_WorkGroupID.x * 64u + tid;
+    if (n >= N) return;
+    const uint64_t bb = addr64(J.u[2], J.u[3]);
+    float acc[TT];
+    [[unroll]] for (uint i = 0u; i < TT; i++) acc[i] = 0.0;
+    if ((fl & 8u) != 0u) {
+        // F16, r % 8 == 0, 16-byte aligned rows
+        VRef Bv = VRef(bb);
+        const uint nc = r / 8u;
+        for (uint c = 0u; c < nc; c++) {
+            const uvec4 v = Bv.v[n * nc + c];
+            [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                const vec2 h = unpackHalf2x16(v[q]);
+                const uint j = c * 8u + q * 2u;
+                [[unroll]] for (uint i = 0u; i < TT; i++) acc[i] += s_tmp[i * r + j] * h.x + s_tmp[i * r + j + 1u] * h.y;
+            }
+        }
+    } else {
+        HRef Bh = HRef(bb);
+        FRef Bf = FRef(bb);
+        const bool b16 = (fl & 2u) != 0u;
+        for (uint j = 0u; j < r; j++) {
+            const float b = b16 ? float(Bh.h[n * r + j]) : Bf.f[n * r + j];
+            [[unroll]] for (uint i = 0u; i < TT; i++) acc[i] += s_tmp[i * r + j] * b;
+        }
+    }
+    const uint mo = J.u[14], ms = J.u[15];
+    [[unroll]] for (uint i = 0u; i < TT; i++) {
+        if (i < nt) act[yo + (t0 + i) * ys + n] += scale * (mo != 0xFFFFFFFFu ? act[mo + (t0 + i) * ms] : 1.0) * acc[i];
+    }
+}
+
+void main() {
+    if (op == 0u) stage1();
+    else if (op == 1u) stage2();
+    else if (op == 4u) {
+        // a0 src (logit), a1 dst, a2 stride
+        if (gl_LocalInvocationID.x == 0u) act[a1 + gl_WorkGroupID.y * a2] = sigmoid_f(act[a0 + gl_WorkGroupID.y * a2]);
+    } else {
+        const uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+        const uint t = gl_WorkGroupID.y;
+        if (op == 2u) {
+            // a0 src, a1 src stride, a2 n, a3 dst, a4 dst stride, a5 dst is f16
+            if (i >= a2) return;
+            const float g = act[a0 + t * a1 + i], u = act[a0 + t * a1 + a2 + i];
+            const float v = silu(g) * u;
+            if (a5 != 0u) act_h[a3 + t * a4 + i] = float16_t(v);
+            else act[a3 + t * a4 + i] = v;
+        } else {
+            // a0 y, a1 stride, a2 n
+            if (i >= a2) return;
+            act[a0 + t * a1 + i] = silu(act[a0 + t * a1 + i]);
+        }
+    }
+}

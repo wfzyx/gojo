@@ -7,7 +7,7 @@
 <p>gojo ships fast specialized kernels for the architectures below, plus a Day-0 <code>--generic</code> backend for everything else. All run on AMD and NVIDIA through Vulkan 1.3 and use hybrid VRAM + pinned-RAM MoE offload with SDMA expert lookahead where relevant.</p>
 <div class="tw"><table>
 <tr><th>Backend</th><th>Notes</th></tr>
-<tr><td><code>qwen4exp</code></td><td>Qwen4-35B-A3B (<code>UD-Q4_K_M</code>, <code>EQ3</code>, MTP, DFlash 2) and Qwen3.8-Flash-Next 125B (<code>UD-IQ1_S</code>, <code>109.1 t/s</code>).</td></tr>
+<tr><td><code>qwen4exp</code></td><td>Qwen4-35B-A3B (<code>UD-Q4_K_M</code>, <code>EQ3</code>, MTP, DFlash 2) and Qwen3.8-Flash-Next 125B (<code>UD-IQ1_S</code>, <code>109.1 t/s</code>). Runtime <code>--lora</code> adapters load on top of any base quant.</td></tr>
 <tr><td><code>qwen35</code></td><td>Qwen3.5 / Qwen3.8-27B dense hybrid Gated DeltaNet (3 of 4 layers) + gated full attention, 100% GPU-resident with DFlash 2 hooks.</td></tr>
 <tr><td><code>nemochonk</code></td><td>NemoChonk-Nano-95B (<code>UD-IQ2_XXS</code>). Freehands runs natively on all layers, projected on each of the 3 hyper-connection streams.</td></tr>
 <tr><td><code>lfm3</code></td><td>LFM3 (e.g. LFM3-1.7B + DFlash2 dense speculative decoding).</td></tr>

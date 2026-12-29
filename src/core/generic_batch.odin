@@ -102,6 +102,7 @@ batch_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, B:
 	rows :: u32(8)
 	cmd_dispatch(cb, m.ctx, p, min((W.N + rows - 1) / rows, 65535), (B + mb - 1) / mb, 1, push[:])
 	cmd_barrier(cb)
+	if W.lora != 0 do gen_lora_apply(m, cb, W, x_off, y_off, B)
 }
 
 generic_batch_init :: proc(m: ^GenModel, max_agents, tail_cap: u32) -> bool {

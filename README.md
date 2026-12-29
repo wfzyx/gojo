@@ -16,6 +16,7 @@ Every flag, API endpoint, quant format and benchmark lives in the docs.
 - **Specialized + Day-0 backends:** fast kernels for `qwen4exp`, `qwen35`, `nemochonk`, `lfm3`, `lfm2moe`, `muse_glimmer`, `hy_v4_flash`, `inkling2`, `dory2`; `--generic` runs any other GGUF.
 - **Exact `MXFP4 → INT8` DP4A**, plus Magnitude `EQ1–EQ8`, GPTQ INT4, NanoQuant and every standard GGUF quant. Stock GGUFs, verified `llama.cpp` KLD parity.
 - **Multi-GPU layer-split** (`--devices`), GPU routed MoE and GPU MLA in `--generic`.
+- **Runtime LoRA** (`--lora FILE[:SCALE]`, `gen`/`serve`, `qwen4exp` and `--generic`): applies a GGUF adapter on top of any base quant, no merge, no cost without the flag. Convert HF PEFT adapters with `tools/convert_lora_gguf.py`; check with `gojo lora-test` and `gojo lora-verify`.
 - **Speculative decoding:** DFlash 2, MTP, N-gram lookahead.
 - **Long context and agents:** opt-in HorizonKV (`--horizon-kv`), shared-prefix `--parallel N`, disk `--kv-cache-dir`.
 - **OpenAI-compatible server** with `/v1/decision` and Platonic-Context `/v1/embeddings`.

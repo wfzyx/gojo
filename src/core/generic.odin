@@ -14,6 +14,7 @@ import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 import vk "vendor:vulkan"
@@ -42,6 +43,7 @@ GenMat :: struct {
 	host_b:   []f32,  // optional host-side f32 bias
 	rank:     u32,    // NANOQUANT only: factorisation rank r (from the blob header)
 	mt12:     u32,    // != 0: weight lives ONLY as a Pulsar MT12 packed tensor (index mt12-1 in GemmCtx.mt12); byte_off unused
+	lora:     i32,    // != 0: runtime LoRA pairs of this projection (index - 1 into GenModel.lora_mats; lora.odin)
 }
 
 GenQuirks :: struct {
@@ -225,6 +227,9 @@ GenModel :: struct {
 	pp_tail:      bool,     // stage runs output norm + lm_head (last stage)
 	pp_in:        []f32,    // hidden state [M, n_embd] handed over by the previous stage (non-first stages)
 	pp:           ^GenPP,   // head model only: all stages (pp.st[0] == this model)
+	lora:         ^LoraSet,  // --lora adapters (nil: none; every LoRA branch below is skipped)
+	lora_mats:    [dynamic][]^LoraPair,
+	lora_tmp:     u32,      // f32 offset in acts of the LoRA stage-1 scratch
 }
 
 GenPP :: struct {
@@ -590,7 +595,14 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	arch_v, has_arch := g.kv["general.architecture"]
 	if !has_arch {fmt.eprintln("generic: missing general.architecture"); return false}
 	m.arch = strings.clone(arch_v.(string))
-	if m.arch == "dory2" do return dory2_load(m, n_ctx, ubatch, threads)
+	if m.arch == "dory2" {
+		if len(lora_req) > 0 {fmt.eprintln("error: --lora does not support architecture dory2"); return false}
+		return dory2_load(m, n_ctx, ubatch, threads)
+	}
+	if len(lora_req) > 0 {
+		m.lora = lora_open(lora_req[:], m.arch)
+		if m.lora == nil do return false
+	}
 	ak :: proc(arch, k: string) -> string {return fmt.tprintf("%s.%s", arch, k)}
 
 	m.n_embd = u32(gguf_u(g, ak(m.arch, "embedding_length")))
@@ -733,6 +745,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	uploader_init(ctx, &p.up, 64 << 20)
 	gen_load_weights(m, &p, false)
 	uploader_destroy(ctx, &p.up)
+	if m.lora != nil do gen_lora_attach_all(m)
 	if m.n_gpu == m.n_layer && m.n_expert == 0 && !m.has_mla && !m.has_gdn do gguf_close(&m.gguf)
 	gemm_mt12_report(&m.gemm.mt12)
 	fmt.eprintfln("generic [%s]: %dL (%d GPU + %d CPU%s) d=%d h=%d/%d hd=%d ff=%d V=%d | %.1f MiB VRAM in %.2fs",
@@ -815,6 +828,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	a.fh = A(&o, M * m.n_ff)
 	a.logits = A(&o, (!m.pp_stage || m.pp_tail) ? M * m.n_vocab : 0)
 	if m.qx_rank > 0 do m.qx_t = A(&o, M * m.qx_rank * QX_KSPLIT_MAX)
+	if m.lora != nil do m.lora_tmp = A(&o, M * m.lora.r_max * LORA_MAX_JOBS)
 	if split := gen_tune_prepare(m); split > 0 do m.tune.split_off = A(&o, split)
 	for &L in m.layers {
 		if L.on_gpu && !L.is_attn && m.l_cache > 1 {
@@ -838,6 +852,12 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	io_floats := (!m.pp_stage || m.pp_tail) ? M * m.n_vocab : M * m.n_embd
 	m.io = buffer_create(ctx, max(int(io_floats), int(M * m.n_embd)) * 4, .Host)
 	vk_bind_buffers(ctx, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
+	if m.lora != nil {
+		lora_upload(m.lora, ctx, 1 << 17)
+		m.lora.ring = true // every forward is recorded fresh and finished before the next
+		lora_set_scratch(m.lora, m.lora_tmp, M * m.lora.r_max * LORA_MAX_JOBS)
+		if !m.pp_stage do lora_report_unused(m.lora, " (CPU-evaluated MLA / Gated DeltaNet / MoE layers or tensors this model lacks)")
+	}
 
 	if m.use_gemm do gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true, exact = true)
 	else if m.gemm_mx do gemm_init(&m.gemm, ctx, want_q4k = false, want_q8 = false, want_multi = false, exact = true, want_mxfp4 = true) // .MXFP4 -> dp4a
@@ -886,6 +906,97 @@ generic_reset :: proc(m: ^GenModel) {
 }
 
 gen_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, mode: u32 = 0, scale: f32 = 1.0) {
+	gen_mv_base(m, cb, W, x_off, y_off, M, mode, scale)
+	if W.lora != 0 && mode != 1 do gen_lora_apply(m, cb, W, x_off, y_off, M, scale)
+}
+
+// y[t] += scale * B (A x[t]) for every adapter attached to W (lora.odin); x rows are K apart, y rows N apart.
+gen_lora_apply :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, scale: f32 = 1.0) {
+	pairs := m.lora_mats[W.lora - 1]
+	jobs := make([]LoraJob, len(pairs), context.temp_allocator)
+	for p, i in pairs do jobs[i] = LoraJob{pair = p, x_off = x_off, x_stride = W.K, y_off = y_off, y_stride = W.N, mult = scale}
+	lora_record(m.lora, cb, jobs, M)
+}
+
+// Attach the adapters' pairs for GGUF tensor `name` to W (dims must match the base projection).
+gen_lora_attach :: proc(m: ^GenModel, W: ^GenMat, name: string) {
+	if m.lora == nil || W.N == 0 do return
+	found := lora_find(m.lora, name)
+	if len(found) == 0 do return
+	keep := make([dynamic]^LoraPair)
+	for p in found {
+		if p.K != W.K || p.N != W.N {
+			fmt.eprintfln("lora: %s: adapter has K=%d N=%d, the model has K=%d N=%d; skipped", name, p.K, p.N, W.K, W.N)
+			p.used = false
+			continue
+		}
+		append(&keep, p)
+	}
+	if len(keep) == 0 {delete(keep); return}
+	append(&m.lora_mats, keep[:])
+	W.lora = i32(len(m.lora_mats))
+}
+
+gen_lora_attach_all :: proc(m: ^GenModel) {
+	tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
+	// layers evaluated on the CPU cannot take a GPU LoRA delta
+	if !m.pp_stage && m.n_gpu < m.n_layer {
+		n := 0
+		for pr in m.lora.pairs {
+			var_il := -1
+			if strings.has_prefix(pr.base, "blk.") {
+				rest := pr.base[4:]
+				if d := strings.index_byte(rest, '.'); d > 0 {
+					if v, ok := strconv.parse_int(rest[:d]); ok do var_il = v
+				}
+			}
+			if var_il >= int(m.n_gpu) do n += 1
+		}
+		if n > 0 {
+			fmt.eprintfln("error: --lora has %d tensor pairs for layers that run on the CPU (-ngl %d of %d layers); keep every layer on the GPU", n, m.n_gpu, m.n_layer)
+			os.exit(1)
+		}
+	}
+	for il in int(m.lay_lo) ..< int(m.lay_end) {
+		L := &m.layers[il]
+		if !L.on_gpu do continue
+		if L.is_mla {
+			if L.mla.gpu {
+				mla := &L.mla
+				if m.q_lora_rank > 0 {
+					gen_lora_attach(m, &mla.q_a, tn(il, "attn_q_a.weight"))
+					gen_lora_attach(m, &mla.q_b, tn(il, "attn_q_b.weight"))
+				} else do gen_lora_attach(m, &mla.q_b, tn(il, "attn_q.weight"))
+				gen_lora_attach(m, &mla.kv_a, tn(il, "attn_kv_a_mqa.weight"))
+				gen_lora_attach(m, &mla.kv_b, tn(il, "attn_kv_b.weight"))
+				gen_lora_attach(m, &mla.wo, tn(il, "attn_output.weight"))
+			}
+		} else if L.is_gdn {
+			// Gated DeltaNet projections run on the host
+		} else if !L.is_attn {
+			gen_lora_attach(m, &L.in_proj, tn(il, "shortconv.in_proj.weight"))
+			gen_lora_attach(m, &L.out_proj, tn(il, "shortconv.out_proj.weight"))
+		} else {
+			gen_lora_attach(m, &L.wq, tn(il, "attn_q.weight"))
+			gen_lora_attach(m, &L.wk, tn(il, "attn_k.weight"))
+			gen_lora_attach(m, &L.wv, tn(il, "attn_v.weight"))
+			gen_lora_attach(m, &L.wo, tn(il, "attn_output.weight"))
+			gen_lora_attach(m, &L.wgate, tn(il, "attn_gate.weight"))
+		}
+		if !L.is_moe {
+			gen_lora_attach(m, &L.ffn_gate, tn(il, "ffn_gate.weight"))
+			gen_lora_attach(m, &L.ffn_up, tn(il, "ffn_up.weight"))
+			gen_lora_attach(m, &L.ffn_down, tn(il, "ffn_down.weight"))
+		} else if L.moe_gpu {
+			gen_lora_attach(m, &L.g_sh_gate, tn(il, "ffn_gate_shexp.weight"))
+			gen_lora_attach(m, &L.g_sh_up, tn(il, "ffn_up_shexp.weight"))
+			gen_lora_attach(m, &L.g_sh_down, tn(il, "ffn_down_shexp.weight"))
+			gen_lora_attach(m, &L.g_sh_inp, tn(il, "ffn_gate_inp_shexp.weight"))
+		}
+	}
+}
+
+gen_mv_base :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, mode: u32 = 0, scale: f32 = 1.0) {
 	addr := m.w_bda + W.byte_off
 	if W.type == .GPTQ_4 || W.type == .NANOQUANT {
 		qx_record(m, cb, W, addr, x_off, y_off, M, mode, scale)
@@ -1663,6 +1774,7 @@ generic_destroy :: proc(m: ^GenModel) {
 	engram_destroy(&m.engram)
 	gen_tune_destroy(m)
 	gen_gpu_destroy(m)
+	if m.lora != nil {lora_destroy(m.lora); m.lora = nil}
 	gemm_mt12_destroy(&m.gemm.mt12)
 	buffer_destroy(m.ctx, &m.weights)
 	buffer_destroy(m.ctx, &m.acts)

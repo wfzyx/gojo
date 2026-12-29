@@ -26,6 +26,8 @@ usage:
   gojo fw-test      (verify freeweights orthogonal subspace projection kernel on GPU)
   gojo draft-test   (verify N-gram lookup + DFlash / DFlash 2 / DSpark kernels on GPU)
   gojo generic-gpu-test [--device N] [--devices A,B]  (GPU MoE / GPU MLA / MXFP4 DP4A parity vs the CPU reference on synthetic GGUFs)
+  gojo lora-test    [--device N]  (runtime LoRA kernel lora_apply.comp vs a CPU f64 reference: M = 1 / 5 / 64, r = 16 / 64, F16 / F32, fused slices)
+  gojo lora-verify  -m base.gguf --lora adapter.gguf [--merged merged.gguf]  (--generic: scale-0 bit-exact vs base, LoRA vs CPU-merged weights; tools/lora_test_tool.py)
   gojo generic-test (verify bidirectional/diffusion attn, MLA, and Gated DeltaNet primitives)
   gojo quant-test   (GPTQ INT4 + NanoQuant kernels: GPU vs CPU exactness and GB/s microbenchmarks)
   gojo tune-test    (Seismic-lite: generic_mv tuned-config parity + speedup benchmark; fills the per-GPU tune cache)
@@ -43,6 +45,8 @@ Options:
   --devices LIST       --generic gen/serve/kld: multi-GPU layer-split (pipeline parallel) over physical devices "0,1,.." or "all"
                        (discrete GPUs). Duplicates ("0,0") make independent logical devices on one GPU (handoff / parity test)
   --tensor-split W     --generic layer-split weights "w0,w1,.." per device (default: proportional to each device's VRAM)
+  --lora FILE[:SCALE]  gen / serve (qwen4exp and --generic): apply a GGUF LoRA adapter at run time on top of any base quantisation
+                       (repeatable, default scale 1.0; convert HF PEFT adapters with tools/convert_lora_gguf.py). No flag, no overhead
   --kv-cache-dir DIR   serve: disk-backed prompt KV cache (alias --slot-save-path): snapshots of prompts >= 64 tokens are saved
                        and the longest matching prefix is reloaded so only the suffix is prefilled (generic backend)
   --logit-bias SPEC    serve: server-default token biases, ID:VAL,ID:VAL (llama.cpp ID-VAL / ID+VAL also accepted); a request
@@ -138,6 +142,8 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--no-tree": a.no_tree = true
 		case "--device": a.device = core.atoi(v); i += 1
 		case "--devices": a.devices = v; i += 1
+		case "--lora": append(&a.lora, v); i += 1
+		case "--merged": a.merged = v; i += 1
 		case "--tensor-split", "-ts": a.tensor_split = v; i += 1
 		case "--decode-prefill": a.decode_prefill = true
 		case "--chunk": a.chunk = core.atoi(v); i += 1
@@ -179,7 +185,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case: fmt.eprintln("unknown arg", k); return
 		}
 	}
-	ok = a.model != "" || (a.cmd == "doctor" && a.doctor_url != "") || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "generic-gpu-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "batch-test" || a.cmd == "hkv-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
+	ok = a.model != "" || (a.cmd == "doctor" && a.doctor_url != "") || a.cmd == "fw-test" || a.cmd == "draft-test" || a.cmd == "generic-test" || a.cmd == "generic-gpu-test" || a.cmd == "lora-test" || a.cmd == "pulsar-test" || a.cmd == "quant-test" || a.cmd == "tune-test" || a.cmd == "batch-test" || a.cmd == "hkv-test" || a.cmd == "pcieprobe" || a.cmd == "cmprobe"
 	return
 }
 
@@ -308,6 +314,7 @@ main :: proc() {
 	}
 	if a.no_overthink && !a.think_bias_set do core.serve_opts.think_bias = -4.0
 	core.hkv_req = {enabled = a.horizon_kv, budget = a.horizon_kv_budget, refresh = a.horizon_kv_refresh, dir = a.horizon_kv_dir}
+	for l in a.lora do append(&core.lora_req, core.lora_parse_spec(l))
 	core.gen_tune_req = {tune = a.tune, no_tune = a.no_tune, refresh = a.tune_refresh}
 	if a.cmd == "doctor" do os.exit(core.cmd_doctor(a)) // before vk_init: the parent never touches Vulkan
 	ctx: core.VkCtx
@@ -423,6 +430,8 @@ main :: proc() {
 	case "draft-test":   core.cmd_draft_test(&ctx)
 	case "generic-test": core.cmd_generic_test(&ctx)
 	case "generic-gpu-test": core.cmd_generic_gpu_test(&ctx)
+	case "lora-test":    core.cmd_lora_test(&ctx)
+	case "lora-verify":  core.cmd_lora_verify(&ctx, a)
 	case "pulsar-test":  core.cmd_pulsar_test(&ctx)
 	case "quant-test":   core.cmd_quant_test(&ctx)
 	case "tune-test":    core.cmd_tune_test(&ctx)

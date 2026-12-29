@@ -2376,13 +2376,13 @@ props_json :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, model_path: string, mm: Ser
 	return fmt.tprintf(
 		`{{"default_generation_settings":{{"id":0,"id_task":-1,"n_ctx":%d,"speculative":false,"is_processing":false,"params":{{"n_predict":-1,"temperature":%g,"top_k":%d,"top_p":%g,"min_p":%g,"presence_penalty":%g,"frequency_penalty":%g,"repeat_penalty":%g,"repeat_last_n":%d,"seed":%d,"stream":true,"sampling_source":"%s","arch":"%s"}}}},` +
 		`"total_slots":1,"model_path":"%s","model_alias":"%s","chat_template":"%s","chat_template_caps":{{"supports_preserve_reasoning":%v,"supports_reasoning_effort":%v}},` +
-		`"modalities":{{"vision":%v,"audio":%v}},"bos_token":"%s","eos_token":"%s","build_info":"gojo"}}`,
+		`"modalities":{{"vision":%v,"audio":%v}},"bos_token":"%s","eos_token":"%s","lora":%s,"build_info":"gojo"}}`,
 		cfg.n_ctx > 0 ? cfg.n_ctx : 4096,
 		sp.temperature, sp.top_k, sp.top_p, sp.min_p, sp.presence_penalty,
 		sp.frequency_penalty, sp.repeat_penalty, sp.repeat_last_n, sp.seed, source, json_escape(cfg.arch),
 		json_escape(model_path), json_escape(cfg.model_name), json_escape(cfg.template),
 		cfg.lfm3, strings.contains(cfg.template, "reasoning_effort"), mm.has_vision, mm.has_audio,
-		json_escape(tok_text(tok, tok.bos_id)), json_escape(tok_text(tok, tok.eos_id)))
+		json_escape(tok_text(tok, tok.bos_id)), json_escape(tok_text(tok, tok.eos_id)), lora_json())
 }
 
 @(private = "file")
@@ -2833,6 +2833,8 @@ serve_run :: proc(tok: ^Tokenizer, be: ServeBackend, model_path, host: string, p
 			http_send(client, "200 OK", "application/json", `{"status":"ok"}`)
 		case method == "GET" && (path == "/props" || path == "/v1/props"):
 			http_send(client, "200 OK", "application/json", props_json(tok, &cfg, model_path, be.mm))
+		case method == "GET" && path == "/lora-adapters":
+			http_send(client, "200 OK", "application/json", lora_json())
 		case method == "GET" && path == "/slots":
 			http_send(client, "200 OK", "application/json", `[]`)
 		case method == "GET" && (path == "/v1/models" || path == "/models"):

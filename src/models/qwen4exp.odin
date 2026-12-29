@@ -134,6 +134,18 @@ QMat :: struct {
 	type:       u32,
 	K, N:       u32,
 	a, b, c, d: u32,
+	lora:       i32, // != 0: runtime LoRA slices of this projection (index - 1 into QxModel.lora_mats)
+}
+
+// One adapter tensor pair applied to rows [n_off, n_off + pair.N) of a (possibly fused) projection.
+QxLoraSlot :: struct {
+	pair:  ^core.LoraPair,
+	n_off: u32,
+}
+QxLoraPart :: struct {
+	name:  string, // GGUF base tensor name below blk.<il>.
+	n_off: u32,
+	n:     u32,
 }
 
 QxLayer :: struct {
@@ -171,6 +183,7 @@ QxAct :: struct {
 	rot, rot_b, xnr, mixedr, attn_outr:                                      u32, // Elastic: RHT256-rotated copies of a matrix input (two slots; the fallback for big inputs) and of xn
 	ple_in, ple_key, ple_val, moe_h, sh_h, ypart, ysh, logits:             u32,
 	mtp_in:                                                                 u32, // [4][4096] eh_proj inputs
+	lora_tmp, lora_pre:                                                     u32, // --lora: stage-1 scratch; unfused shared gate | up pre-activations (0 without --lora)
 	tap:                                                                    u32, // DFlash 2 hidden-state taps [tap_rows][n_tap * E] (0 when off)
 	hbuf, mtph, hc_scr:                                                     u32, // trunk h rows [QX_TMAX][8192]; MTP h; hc_di scratch + counters
 	total:                                                                  u32,
@@ -216,6 +229,8 @@ QxModel :: struct {
 	tap_rows:     u32,          // capacity of the tap rows (prefill ubatch rows, at least QX_TMAX)
 	tap_mode:     u32,          // 0: mean of the streams, 1: stream 0, 2: sum
 	df:           ^QxDF2,       // loaded DFlash 2 drafter (nil: none)
+	lora:         ^core.LoraSet, // --lora adapters (nil: none; every LoRA branch is skipped)
+	lora_mats:    [dynamic][]QxLoraSlot,
 	reserve:      int,          // VRAM bytes the auto expert-cache budget leaves free (the DFlash 2 drafter)
 	draft_vocab:  u32, // MTP draft head rows (GOJO_DRAFT_VOCAB; default the whole vocabulary)
 	step_cb:      [QX_TMAX + 1]vk.CommandBuffer, // trunk step of T tokens (0: commit only)
@@ -710,6 +725,10 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		qx_set_dims(e, ne, topk, fe, hclr, nh, nkv, nv, nk)
 		fmt.eprintfln("qwen4exp: E %d, %d experts (top %d, FFN %d), HC rank %d, attention %d/%d heads, GDN %d/%d heads", e, ne, topk, fe, hclr, nh, nkv, nv, nk)
 	}
+	if len(core.lora_req) > 0 {
+		m.lora = core.lora_open(core.lora_req[:], "qwen4exp")
+		if m.lora == nil do return false
+	}
 	n_all := int(core.gguf_u(g, A + "block_count"))
 	n_nextn := (A + "nextn_predict_layers") in g.kv ? int(core.gguf_u(g, A + "nextn_predict_layers")) : 0
 	m.n_layer = n_all - n_nextn
@@ -773,6 +792,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 	qx_load_dense(m, &p, wbase, false)
 	core.uploader_destroy(ctx, &p.up)
 	fmt.eprintfln("dense weights: %.1f MiB in VRAM (%.1fs)", f64(wsize) / (1 << 20), time.duration_seconds(time.since(t0)))
+	if m.lora != nil do qx_lora_attach_all(m)
 	m.eq = qx_is_eq_code(m.output.type)
 	if m.eq && QX_E != 2048 do return qfail("Elastic weights are only supported for E = 2048 (got %d)", QX_E)
 	if m.eq do fmt.eprintln("Magnitude Elastic weights (RHT256 basis)")
@@ -958,6 +978,14 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 		m.tap_rows = max(m.pf.rows, QX_TMAX)
 		a.tap = AL(&o, m.tap_rows * u32(len(taps)) * E)
 	}
+	if m.lora != nil {
+		rows := max(m.pf.rows, QX_TMAX)
+		a.lora_tmp = AL(&o, rows * m.lora.r_max * core.LORA_MAX_JOBS)
+		a.lora_pre = AL(&o, rows * 2 * u32(QX_FE))
+		core.lora_upload(m.lora, ctx, 1 << 15, 1 << 14) // step / MTP command buffers are recorded once; prefill rewinds its own region
+		core.lora_set_scratch(m.lora, a.lora_tmp, rows * m.lora.r_max * core.LORA_MAX_JOBS)
+		core.lora_report_unused(m.lora, " (hc_*_up, the shared-expert gate, the indexer and routed experts are not applied)")
+	}
 	a.total = o
 	m.acts = core.buffer_create(ctx, int(o) * 4, .Device)
 	fmt.eprintfln("activations: %.1f MiB (prefill ubatch %d)", f64(o) * 4 / (1 << 20), ub)
@@ -1088,6 +1116,7 @@ qx_load :: proc(m: ^QxModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, cache_m
 }
 
 qx_destroy :: proc(m: ^QxModel) {
+	if m.lora != nil {core.lora_destroy(m.lora); m.lora = nil}
 	qx_df2_destroy(m)
 	core.snap_destroy(m.ctx, &m.snap)
 	delete(m.snap_hist)
@@ -1677,6 +1706,71 @@ qx_mv :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, mode, in_off, out_off:
 	if bar do core.cmd_barrier(cb) // bar = false: the next dispatch is independent and may overlap this one
 }
 
+// ---------------------------------------------------------------- runtime LoRA (--lora; src/core/lora.odin)
+// The base projection runs untouched (any quantisation); y[slice] += scale * B (A x) is added after it from the plain
+// (unrotated) input.  No --lora: no W.lora is set and no branch below records a command.
+
+qx_lora_attach :: proc(m: ^QxModel, W: ^QMat, il: int, parts: ..QxLoraPart) {
+	if m.lora == nil || W.K == 0 do return
+	slots := make([dynamic]QxLoraSlot)
+	for part in parts {
+		for p in core.lora_find(m.lora, qn(il, part.name)) {
+			if p.K != W.K || p.N != part.n || part.n_off + part.n > W.N {
+				fmt.eprintfln("lora: %s: adapter K=%d N=%d, the model slice is K=%d N=%d at row %d of %d; skipped", p.base, p.K, p.N, W.K, part.n, part.n_off, W.N)
+				p.used = false
+				continue
+			}
+			append(&slots, QxLoraSlot{p, part.n_off})
+		}
+	}
+	if len(slots) == 0 {delete(slots); return}
+	append(&m.lora_mats, slots[:])
+	W.lora = i32(len(m.lora_mats))
+}
+
+qx_lora_attach_all :: proc(m: ^QxModel) {
+	E, FE := u32(QX_E), u32(QX_FE)
+	gdn_v := u32(QX_NV * 128)
+	gdn_ch := u32(2 * QX_NK * 128) + gdn_v
+	nq, nk := u32(QX_NH * 512), u32(QX_NKV * 256)
+	P :: QxLoraPart
+	for il in 0 ..< m.n_moe {
+		L := &m.layers[il]
+		qx_lora_attach(m, &L.hc_attn_di, il, P{"hc_attn_down.weight", 0, u32(QX_HCLR)}, P{"hc_attn_inject.weight", u32(QX_HCLR), u32(QX_HC)})
+		qx_lora_attach(m, &L.hc_ffn_di, il, P{"hc_ffn_down.weight", 0, u32(QX_HCLR)}, P{"hc_ffn_inject.weight", u32(QX_HCLR), u32(QX_HC)})
+		if L.is_attn {
+			qx_lora_attach(m, &L.qkv, il, P{"attn_q.weight", 0, nq}, P{"attn_k.weight", nq, nk}, P{"attn_v.weight", nq + nk, nk})
+			qx_lora_attach(m, &L.wo, il, P{"attn_output.weight", 0, E})
+		} else {
+			qx_lora_attach(m, &L.qkvz, il, P{"attn_qkv.weight", 0, gdn_ch}, P{"attn_gate.weight", gdn_ch, gdn_v})
+			qx_lora_attach(m, &L.ba, il, P{"ssm_beta.weight", 0, u32(QX_NV)}, P{"ssm_alpha.weight", u32(QX_NV), u32(QX_NV)})
+			qx_lora_attach(m, &L.ssm_out, il, P{"ssm_out.weight", 0, E})
+		}
+		if L.is_ple {
+			qx_lora_attach(m, &L.ple_key, il, P{"ple_key.weight", 0, u32(QX_HC * QX_E)})
+			qx_lora_attach(m, &L.ple_value, il, P{"ple_value.weight", 0, E})
+		}
+		qx_lora_attach(m, &L.sh_gu, il, P{"ffn_gate_shexp.weight", 0, FE}, P{"ffn_up_shexp.weight", FE, FE})
+		qx_lora_attach(m, &L.sh_down, il, P{"ffn_down_shexp.weight", 0, E})
+	}
+}
+
+// Add the adapters' deltas of W for nt token columns (x: x_cs apart, y: y_cs apart); f32 x unless x_f16 (prefill).
+// `mult`: the base op's output scale; mul_off / mul_cs: a per-token gate the base kernel multiplies its output by.
+qx_lora :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, x_off, x_cs, y_off, y_cs, nt: u32, x_f16 := false, mult: f32 = 1, mul_off: u32 = 0xFFFFFFFF, mul_cs: u32 = 0) {
+	slots := m.lora_mats[W.lora - 1]
+	jobs := make([]core.LoraJob, len(slots), context.temp_allocator)
+	for sl, i in slots do jobs[i] = core.LoraJob{pair = sl.pair, x_off = x_off, x_stride = x_cs, y_off = y_off + sl.n_off, y_stride = y_cs, x_f16 = x_f16, mult = mult, has_mul = mul_off != 0xFFFFFFFF, mul_off = mul_off, mul_cs = mul_cs}
+	core.lora_record(m.lora, cb, jobs, nt)
+}
+
+// qx_mv + the LoRA delta of W (plain input x_plain), the base op's barrier forced on.
+qx_mv_l :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, x_plain, in_off, out_off, nt: u32, rotated := false, mul_off: u32 = 0xFFFFFFFF, mul_cs: u32 = 0) {
+	fs := m.fs
+	qx_mv(m, cb, W, QX_MV_MODE_DENSE, in_off, out_off, mul_off = mul_off, nt = nt, in_cs = fs, out_cs = fs, mul_cs = mul_cs, rotated = rotated)
+	if W.lora != 0 do qx_lora(m, cb, W, x_plain, fs, out_off, fs, nt, mul_off = mul_off, mul_cs = mul_cs)
+}
+
 // Routed experts of nt tokens (token z in frame z).
 qx_emv :: proc(m: ^QxModel, cb: vk.CommandBuffer, L: ^QxLayer, gu: bool, in_off_, in_ks_, out_off, out_ks: u32, nt: u32 = 1, bar := true, rotated := false) {
 	ex := &L.ex
@@ -1719,7 +1813,7 @@ qx_hc_mix :: proc(m: ^QxModel, cb: vk.CommandBuffer, norm: u32, di, up: QMat, nt
 	pp := [6]u32{a.r + f0, norm, a.xn + f0, fs, core.f32w(m.eps), eq_di ? a.xnr + f0 : 0xFFFFFFFF}
 	core.cmd_dispatch(cb, c, m.sh.hc_pre, QX_HC, 1, nt, pp[:])
 	core.cmd_barrier(cb)
-	if di.type == 8 && di.K == u32(QX_HC * QX_E) && di.N <= u32(QX_HCLR + QX_HC) && nt >= 1 && nt <= QX_TMAX {
+	if di.type == 8 && di.K == u32(QX_HC * QX_E) && di.N <= u32(QX_HCLR + QX_HC) && nt >= 1 && nt <= QX_TMAX && di.lora == 0 {
 		for c0: u32 = 0; c0 < nt; {
 			cn := min(nt - c0, nt > QX_HC_NMAX ? (nt + 1) / 2 : nt)
 			pd := [8]u32{u32(di.addr), u32(di.addr >> 32), di.c, di.N, a.xn + f0 + c0 * fs, a.lo + f0 + c0 * fs, a.hc_scr, fs}
@@ -1727,6 +1821,11 @@ qx_hc_mix :: proc(m: ^QxModel, cb: vk.CommandBuffer, norm: u32, di, up: QMat, nt
 			core.cmd_barrier(cb)
 			c0 += cn
 		}
+	} else if di.lora != 0 {
+		// pre-silu rows, deltas (x = the plain normalised streams, scaled like the base op), then the silu on the down rows
+		qx_mv(m, cb, di, QX_MV_MODE_DENSE, (eq_di ? a.xnr : a.xn) + f0, a.lo + f0, 1.0 / QX_HC, 0, nt = nt, in_cs = fs, out_cs = fs, rotated = eq_di)
+		qx_lora(m, cb, di, a.xn + f0, fs, a.lo + f0, fs, nt, mult = 1.0 / QX_HC)
+		core.lora_record_silu(m.lora, cb, a.lo + f0, fs, u32(QX_HCLR), nt)
 	} else {
 		qx_mv(m, cb, di, QX_MV_MODE_DENSE, (eq_di ? a.xnr : a.xn) + f0, a.lo + f0, 1.0 / QX_HC, u32(QX_HCLR), nt = nt, in_cs = fs, out_cs = fs, rotated = eq_di)
 	}
@@ -1772,8 +1871,13 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 		return
 	}
 	if L.is_ple {
-		qx_mv(m, cb, L.ple_key, QX_MV_MODE_DENSE, a.ple_in, a.ple_key, nt = nt, in_cs = fs, out_cs = fs, bar = false)
-		qx_mv(m, cb, L.ple_value, QX_MV_MODE_DENSE, a.ple_in, a.ple_val, nt = nt, in_cs = fs, out_cs = fs)
+		if L.ple_key.lora != 0 || L.ple_value.lora != 0 {
+			qx_mv_l(m, cb, L.ple_key, a.ple_in, a.ple_in, a.ple_key, nt)
+			qx_mv_l(m, cb, L.ple_value, a.ple_in, a.ple_in, a.ple_val, nt)
+		} else {
+			qx_mv(m, cb, L.ple_key, QX_MV_MODE_DENSE, a.ple_in, a.ple_key, nt = nt, in_cs = fs, out_cs = fs, bar = false)
+			qx_mv(m, cb, L.ple_value, QX_MV_MODE_DENSE, a.ple_in, a.ple_val, nt = nt, in_cs = fs, out_cs = fs)
+		}
 		pp := [12]u32{a.ple_key, a.ple_val, a.r, L.ple_nk, L.ple_nq, L.ple_nc, L.ple_conv, L.ple_hist, core.f32w(m.eps), fs, nt, L.pend_ple}
 		core.cmd_dispatch(cb, c, m.sh.ple, QX_HC, 1, 1, pp[:])
 		core.cmd_barrier(cb)
@@ -1781,7 +1885,7 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 	// token mixer
 	qx_hc_mix(m, cb, L.hc_attn_norm, L.hc_attn_di, L.hc_attn_up, nt)
 	if L.is_attn {
-		qx_mv(m, cb, L.qkv, QX_MV_MODE_DENSE, qx_in(L.qkv, a.mixed, a.mixedr), a.qkvz, nt = nt, in_cs = fs, out_cs = fs, rotated = qx_is_eq_code(L.qkv.type))
+		qx_mv_l(m, cb, L.qkv, a.mixed, qx_in(L.qkv, a.mixed, a.mixedr), a.qkvz, nt, qx_is_eq_code(L.qkv.type))
 		if nt == 1 {
 			pa := [16]u32{a.qkvz, L.q_norm, L.k_norm, L.k_off, L.v_off, m.n_ctx, a.part, QX_ATT_SPLITS, core.f32w(m.rope_base), core.f32w(m.eps), core.f32w(1.0 / 16.0), 2, fs, 0, 0, 0}
 			core.cmd_dispatch(cb, c, m.sh.attn, u32(QX_NKV), QX_ATT_SPLITS, 1, pa[:])
@@ -1798,10 +1902,15 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 		pc := [8]u32{a.part, QX_ATT_SPLITS, a.qkvz, a.attn_out, fs, qx_is_eq_code(L.wo.type) ? a.attn_outr : 0xFFFFFFFF, 0, 0}
 		core.cmd_dispatch(cb, c, m.sh.attn_comb, u32(QX_NH), 1, nt, pc[:])
 		core.cmd_barrier(cb)
-		qx_mv(m, cb, L.wo, QX_MV_MODE_DENSE, qx_in(L.wo, a.attn_out, a.attn_outr), a.blk_out, nt = nt, in_cs = fs, out_cs = fs, rotated = qx_is_eq_code(L.wo.type))
+		qx_mv_l(m, cb, L.wo, a.attn_out, qx_in(L.wo, a.attn_out, a.attn_outr), a.blk_out, nt, qx_is_eq_code(L.wo.type))
 	} else {
-		qx_mv(m, cb, L.qkvz, QX_MV_MODE_DENSE, qx_in(L.qkvz, a.mixed, a.mixedr), a.qkvz, nt = nt, in_cs = fs, out_cs = fs, bar = false, rotated = qx_is_eq_code(L.qkvz.type))
-		qx_mv(m, cb, L.ba, QX_MV_MODE_DENSE, a.mixed, a.ba, nt = nt, in_cs = fs, out_cs = fs)
+		if L.qkvz.lora != 0 || L.ba.lora != 0 {
+			qx_mv_l(m, cb, L.qkvz, a.mixed, qx_in(L.qkvz, a.mixed, a.mixedr), a.qkvz, nt, qx_is_eq_code(L.qkvz.type))
+			qx_mv_l(m, cb, L.ba, a.mixed, a.mixed, a.ba, nt)
+		} else {
+			qx_mv(m, cb, L.qkvz, QX_MV_MODE_DENSE, qx_in(L.qkvz, a.mixed, a.mixedr), a.qkvz, nt = nt, in_cs = fs, out_cs = fs, bar = false, rotated = qx_is_eq_code(L.qkvz.type))
+			qx_mv(m, cb, L.ba, QX_MV_MODE_DENSE, a.mixed, a.ba, nt = nt, in_cs = fs, out_cs = fs)
+		}
 		pv := [8]u32{a.qkvz, L.conv_w, L.conv_state, a.cv, fs, nt, L.pend_conv, 0}
 		core.cmd_dispatch(cb, c, m.sh.gdn_conv, u32((2 * QX_NK * 128 + QX_NV * 128) / 256), 1, 1, pv[:])
 		core.cmd_barrier(cb)
@@ -1813,7 +1922,8 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 			qx_rht(m, cb, a.gdn_out, fs, 0, a.rot, fs, 0, u32(QX_NV * 128 / 256), 1, nt)
 			core.cmd_barrier(cb)
 			qx_mv(m, cb, L.ssm_out, QX_MV_MODE_DENSE, a.rot, a.blk_out, nt = nt, in_cs = fs, out_cs = fs, rotated = true)
-		} else do qx_mv(m, cb, L.ssm_out, QX_MV_MODE_DENSE, a.gdn_out, a.blk_out, nt = nt, in_cs = fs, out_cs = fs)
+			if L.ssm_out.lora != 0 do qx_lora(m, cb, L.ssm_out, a.gdn_out, fs, a.blk_out, fs, nt)
+		} else do qx_mv_l(m, cb, L.ssm_out, a.gdn_out, a.gdn_out, a.blk_out, nt)
 	}
 	ph := [4]u32{a.r, a.blk_out, a.lo + u32(QX_HCLR), fs}
 	core.cmd_dispatch(cb, c, m.sh.hc_post, u32(QX_E / 256), 1, nt, ph[:])
@@ -1823,12 +1933,19 @@ qx_record_layer :: proc(m: ^QxModel, cb: vk.CommandBuffer, il: int, nt: u32) {
 	tb := u32(QX_TBL_BYTE / 8 + il * QX_NE)
 	pr := [8]u32{a.mixed, L.router, L.shexp_g, L.sel_off, tb, qx_mb_req(m, il), fs, 0}
 	// independent pairs share a barrier: router | shared gate/up, routed down | shared down
-	qx_mv(m, cb, L.sh_gu, QX_MV_MODE_SWIGLU, qx_in(L.sh_gu, a.mixed, a.mixedr), a.sh_h, nt = nt, in_cs = fs, out_cs = fs, bar = false, rotated = qx_is_eq_code(L.sh_gu.type))
+	if L.sh_gu.lora != 0 {
+		// gate | up pre-activations, the deltas, then silu(gate) * up (the fused SwiGLU epilogue cannot take a delta)
+		pre_cs := 2 * u32(QX_FE)
+		qx_mv(m, cb, L.sh_gu, QX_MV_MODE_DENSE, qx_in(L.sh_gu, a.mixed, a.mixedr), a.lora_pre, nt = nt, in_cs = fs, out_cs = pre_cs, rotated = qx_is_eq_code(L.sh_gu.type))
+		qx_lora(m, cb, L.sh_gu, a.mixed, fs, a.lora_pre, pre_cs, nt)
+		core.lora_record_swiglu(m.lora, cb, a.lora_pre, pre_cs, u32(QX_FE), a.sh_h, fs, false, nt)
+	} else do qx_mv(m, cb, L.sh_gu, QX_MV_MODE_SWIGLU, qx_in(L.sh_gu, a.mixed, a.mixedr), a.sh_h, nt = nt, in_cs = fs, out_cs = fs, bar = false, rotated = qx_is_eq_code(L.sh_gu.type))
 	core.cmd_dispatch(cb, c, m.sh.router, u32((QX_NE + 1 + 1) / 2), 1, nt, pr[:]) // 2 rows a workgroup (4 subgroups each)
 	core.cmd_barrier(cb)
 	qx_emv(m, cb, L, true, qx_in_t(L.ex.gu_t, a.mixed, a.mixedr), 0, a.moe_h, u32(QX_FE), nt, rotated = qx_is_eq_code(L.ex.gu_t))
 	qx_emv(m, cb, L, false, a.moe_h, u32(QX_FE), a.ypart, u32(QX_E), nt, bar = false)
 	qx_mv(m, cb, L.sh_down, QX_MV_MODE_DENSE, a.sh_h, a.ysh, mul_off = L.sel_off + u32(2 * QX_TOPK + 1), nt = nt, in_cs = fs, out_cs = fs, mul_cs = fs)
+	if L.sh_down.lora != 0 do qx_lora(m, cb, L.sh_down, a.sh_h, fs, a.ysh, fs, nt, mul_off = L.sel_off + u32(2 * QX_TOPK + 1), mul_cs = fs)
 	pm := [8]u32{a.ypart, a.ysh, L.sel_off, tb, qx_mb_resp(m, il), a.r, a.lo + u32(QX_HCLR), fs}
 	core.cmd_dispatch(cb, c, m.sh.moe_comb, u32(QX_E / 256), 1, nt, pm[:])
 	core.cmd_barrier(cb)
@@ -2912,8 +3029,19 @@ pf_gemm :: proc(m: ^QxModel, cb: vk.CommandBuffer, W: QMat, epi, M, a_h, lda, c_
 	}
 	push := [24]u32{u32(W.addr), u32(W.addr >> 32), M, N, W.K, a_h, lda, c_off, ldc, 0, 0, n_silu, W.a, W.b, W.c, W.d, s1[0], s1[1], s1[2], s1[3], core.f32w(scale), 0, 0, 0}
 	cols := epi == 2 ? 2 * N : N
+	if W.lora != 0 && epi == 2 {
+		// gate | up pre-activations (f32), the deltas, then silu(gate) * up -> f16 hidden
+		pre := m.act.lora_pre
+		push[3], push[7], push[8] = W.N, pre, W.N
+		core.cmd_dispatch(cb, m.ctx, mm_pipe(m, W.type, 0, 0, QX_MM_DENSE_FM), (W.N + 127) / 128, (M + 127) / 128, 1, push[:])
+		core.cmd_barrier(cb)
+		qx_lora(m, cb, W, a_h, lda, pre, W.N, M, x_f16 = true)
+		core.lora_record_swiglu(m.lora, cb, pre, W.N, N, c_off, ldc, true, M)
+		return
+	}
 	core.cmd_dispatch(cb, m.ctx, mm_pipe(m, W.type, epi, 0, QX_MM_DENSE_FM), (cols + 127) / 128, (M + 127) / 128, 1, push[:])
 	core.cmd_barrier(cb)
+	if W.lora != 0 && epi == 0 do qx_lora(m, cb, W, a_h, lda, c_off, ldc, M, x_f16 = true, mult = scale)
 }
 
 // Expert GEMMs over the gathered rows: gate/up (SwiGLU -> f16 hidden) or down (f32).
@@ -3204,7 +3332,9 @@ qx_prefill :: proc(m: ^QxModel, toks: []i32, all_logits := false) -> []f32 {
 		(cast(^u32)&p[4])^ = n
 		(cast(^u32)&p[8])^ = m.pos + n
 		segs := make([dynamic]QxSeg, context.temp_allocator)
+		core.lora_pf_begin(m.lora)
 		qx_record_batch(m, n, all_logits, &segs)
+		core.lora_pf_end(m.lora)
 		qx_pf_submit(m, segs[:])
 		if m.df != nil do qx_df2_inject(m, m.pos, n, pos_end)
 		m.pos += n
