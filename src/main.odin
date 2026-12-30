@@ -67,6 +67,10 @@ Options:
                        a cached config set for this GPU is used automatically unless --no-tune
   --disable-freehands  disable orthogonal subspace projection on all backends
                        (alias --disable-freeweights; env GOJO_DISABLE_FREEHANDS=1 / GOJO_DISABLE_FREEWEIGHTS=1)
+  --eq-max-bits N      Magnitude Elastic (EQ1..EQ8) GGUFs: load every tensor with at most N bitplanes (1..8) by dropping the
+                       trailing planes at load (exact, nested trellis); an EQ4 file runs as EQ3 / EQ2 / EQ1 with --eq-max-bits 3 / 2 / 1
+  --eq-vram-fit        Elastic GGUFs: when weights + KV + activations exceed free VRAM, step the tensors with the most planes
+                       down one bitplane at a time (largest first) until the model fits, instead of spilling layers to RAM
   --disable-pulsar     disable Pulsar MT12 lossless weight compression (default ON for Q4_0 projections on the
                        core.gemm path; env GOJO_DISABLE_PULSAR=1).  --pulsar additionally packs Q4_K projections.`)
 }
@@ -179,6 +183,11 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--layer-min": a.fw_layer_min = core.atoi(v); i += 1
 		case "--layer-max": a.fw_layer_max = core.atoi(v); i += 1
 		case "--max-pairs": a.fw_max_pairs = core.atoi(v); i += 1
+		case "--eq-max-bits":
+			a.eq_max_bits = core.atoi(v)
+			if a.eq_max_bits < 1 || a.eq_max_bits > 8 {fmt.eprintln("error: --eq-max-bits takes 1..8"); return}
+			i += 1
+		case "--eq-vram-fit": a.eq_vram_fit = true
 		case "--tune": a.tune = true
 		case "--no-tune": a.no_tune = true
 		case "--tune-refresh": a.tune_refresh = true
@@ -315,6 +324,7 @@ main :: proc() {
 	if a.no_overthink && !a.think_bias_set do core.serve_opts.think_bias = -4.0
 	core.hkv_req = {enabled = a.horizon_kv, budget = a.horizon_kv_budget, refresh = a.horizon_kv_refresh, dir = a.horizon_kv_dir}
 	for l in a.lora do append(&core.lora_req, core.lora_parse_spec(l))
+	core.eq_policy = {max_bits = a.eq_max_bits, vram_fit = a.eq_vram_fit}
 	core.gen_tune_req = {tune = a.tune, no_tune = a.no_tune, refresh = a.tune_refresh}
 	if a.cmd == "doctor" do os.exit(core.cmd_doctor(a)) // before vk_init: the parent never touches Vulkan
 	ctx: core.VkCtx

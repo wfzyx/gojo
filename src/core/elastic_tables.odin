@@ -1,10 +1,10 @@
-package gojo_models
+package gojo_core
 
 // Magnitude Elastic (EQ1..EQ8) SignSwap trellis lookup table (ggml/src/tables.rs ELASTIC_OFF8_GRID, `LUT1024_OFF8`):
 // byte j of entry `low` is `base_1_81.clamp(-8, 8)[idx, j ^ perm] + 8` in 0..=16 (h = (low * 0x9E3779B1) >> 21,
 // perm = (h >> 9) & 3, idx = h & 511). Generated from the reference tables; do not edit.
 
-QX_ELASTIC_OFF8 := [1024]u32 {
+ELASTIC_OFF8 := [1024]u32 {
 	0x0c071009, 0x08090a08, 0x0a0c040c, 0x09040700, 0x04040a07, 0x05090b0c, 0x0a050502, 0x0b0b0708,
 	0x0509060c, 0x0a0b070c, 0x10050704, 0x0e080602, 0x06080809, 0x08080a07, 0x0a050e0a, 0x08050807,
 	0x0406050a, 0x0c0a020b, 0x0b020c0e, 0x00040c0c, 0x09050409, 0x05050504, 0x07000707, 0x0b090b09,

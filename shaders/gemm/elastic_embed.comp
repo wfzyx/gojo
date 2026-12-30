@@ -1,0 +1,78 @@
+#version 460
+// Token-embedding gather from an Elastic (RHT256-basis) matrix: out[t][0..K) = scale * fac[tok] * R^T w'[tok], tok = p_tokens[t].
+// W = W' R, so a row of W is R^T w' = (1/16) D H w' per 256-block (H = Walsh-Hadamard, D the RHT256 sign mask). Decoding is
+// elastic_mv.comp's (one weight per invocation here). Dispatch (1, M, 1), local_size_x = 256.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint P0 = 2;
+layout(constant_id = 1) const uint P1 = 0;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer UR { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FR { float f[]; };
+layout(push_constant) uniform PC {
+    uvec2 w; uvec2 fac; uvec2 lut;
+    uint N, K, y_off, y_stride;
+    float scale;
+} pc;
+const uint BB = 8u + 32u * P0 + (P1 > 0u ? 8u + 32u * P1 : 0u);
+const uint RHT_NEG[8] = uint[8](0x20BC34D8u, 0xF2B42B43u, 0x7C172A2Eu, 0x06F6B8B3u, 0x927E0481u, 0xA67BA805u, 0x2A8A92A0u, 0x363BB1DBu);
+shared uint eq_lut[1024];
+shared float sh[256];
+
+float eq_ue4m3(uint raw) {
+    raw &= 0x7fu;
+    const uint e = raw >> 3u, m = raw & 7u;
+    return raw == 0x7fu ? uintBitsToFloat(0x7fc00000u) : (e == 0u ? float(m) * 0.001953125 : uintBitsToFloat(((e + 120u) << 23u) | (m << 20u)));
+}
+uint eq_pk(uint cin, uint w, uint s) {
+    const uint raw = ((cin << min(14u, 4u + 4u * s)) | (w >> (28u - 4u * s))) & 0x3fffu;
+    const uint b = eq_lut[raw & 0x3ffu];
+    const uint sg = ((raw >> 10u) * 0x00204081u) & 0x01010101u;
+    const uint m = (sg << 8u) - sg;
+    return (b & ~m) | ((0x10101010u - b) & m);
+}
+// the (unscaled) code of weight i of a block: bank `bank` has P planes whose words start at u-index wo, init states st[]
+int eq_code(UR w, uint wo, uint P, uint st[4], uint i) {
+    const uint g = i >> 5u, s = (i >> 2u) & 7u, l = i & 3u;
+    uint q = 0u;
+    for (uint k = 0u; k < P; k++) {
+        const uint cin = g == 0u ? st[k] : (w.u[wo + (g - 1u) * P + k] & 0x3ffu);
+        q = (q << 1u) + eq_pk(cin, w.u[wo + g * P + k], s);
+    }
+    return int((q >> (8u * l)) & 255u) - int(8u * ((1u << P) - 1u));
+}
+
+void main() {
+    const float REL_F = 1.0 / float(64u << P1); // bank-1 step: UE4M3(rel) / (64 2^P1); unused (rel = 0) without a bank 1
+    const uint i = gl_LocalInvocationID.x;
+    UR lutr = UR(uint64_t(pc.lut.x) | (uint64_t(pc.lut.y) << 32));
+    [[unroll]] for (uint j = 0u; j < 4u; j++) eq_lut[j * 256u + i] = lutr.u[j * 256u + i];
+    barrier();
+    const uint tok = min(uint(p_tokens[gl_WorkGroupID.y]), pc.N - 1u);
+    FR fr = FR(uint64_t(pc.fac.x) | (uint64_t(pc.fac.y) << 32));
+    const float fac = fr.f[tok] * pc.scale;
+    const bool neg = ((RHT_NEG[i >> 5u] >> (i & 31u)) & 1u) != 0u;
+    for (uint b = 0u; b < pc.K / 256u; b++) {
+        UR w = UR((uint64_t(pc.w.x) | (uint64_t(pc.w.y) << 32)) + uint64_t(tok * (pc.K / 256u) + b) * uint64_t(BB));
+        const uvec2 hd = uvec2(w.u[0], w.u[1]);
+        const uint st[4] = uint[4](hd.x & 0x3ffu, (hd.x >> 10u) & 0x3ffu, (hd.x >> 20u) & 0x3ffu, (hd.y >> 16u) & 0x3ffu);
+        float v = eq_ue4m3(hd.y & 0xffu) * float(eq_code(w, 2u, P0, st, i));
+        if (P1 > 0u) {
+            const uint b1 = 2u + 8u * P0;
+            const uint st1[4] = uint[4](w.u[b1] & 0x3ffu, (w.u[b1] >> 10u) & 0x3ffu, (w.u[b1] >> 20u) & 0x3ffu, w.u[b1 + 1u] & 0x3ffu);
+            v += eq_ue4m3(hd.y & 0xffu) * eq_ue4m3((hd.y >> 8u) & 0xffu) * REL_F * float(eq_code(w, b1 + 2u, P1, st1, i));
+        }
+        sh[i] = v;
+        barrier();
+        for (uint h = 1u; h < 256u; h <<= 1u) {
+            const float o = sh[i ^ h];
+            barrier();
+            sh[i] = (i & h) == 0u ? v + o : o - v;
+            barrier();
+            v = sh[i];
+        }
+        act[pc.y_off + gl_WorkGroupID.y * pc.y_stride + b * 256u + i] = (neg ? -v : v) * 0.0625 * fac;
+        barrier();
+    }
+}

@@ -44,6 +44,8 @@ GenMat :: struct {
 	rank:     u32,    // NANOQUANT only: factorisation rank r (from the blob header)
 	mt12:     u32,    // != 0: weight lives ONLY as a Pulsar MT12 packed tensor (index mt12-1 in GemmCtx.mt12); byte_off unused
 	lora:     i32,    // != 0: runtime LoRA pairs of this projection (index - 1 into GenModel.lora_mats; lora.odin)
+	eq:       u32,    // != 0: Magnitude Elastic EQ1..EQ8 (elastic.odin): 0x100 | bank-0 planes | bank-1 planes << 4; byte_off = repacked blocks
+	eq_fac:   u32,    // Elastic: byte distance from byte_off to the F32 row factors (tensor scale * row scale * slice exponent)
 }
 
 GenQuirks :: struct {
@@ -192,6 +194,7 @@ GenModel :: struct {
 	p_mv, p_ops, p_attn: Pipeline,
 	gpu_moe:      bool,     // at least one layer runs its routed MoE on the GPU (generic_gpu.odin)
 	gpu_mla:      bool,     // at least one layer runs MLA on the GPU
+	gemm_eq:      bool,     // Elastic (EQ1..EQ8) tensors present: m.gemm carries the RHT256 + trellis kernels, Elastic matmuls bypass use_gemm
 	gemm_mx:      bool,     // .MXFP4 tensors present: m.gemm initialised for the DP4A path (use_gemm unset)
 	p_moe_ops, p_moe_mx, p_mla: Pipeline,
 	p_moe_mv:     map[u32]Pipeline, // generic_mv_moe per expert weight type
@@ -288,6 +291,10 @@ gguf_f_opt :: proc(g: ^GGUF_File, key: string, def: f64) -> f64 {
 @(private = "file")
 gen_mt12_cur: ^GemmMT12
 
+// GGUF of the model being loaded (Elastic tensors find their .scale / .row_scale companions in it)
+@(private = "file")
+gen_eq_gguf: ^GGUF_File
+
 // Layer projection: MT12-packed (no raw VRAM copy at all) when Pulsar applies, else the raw GGUF bytes.
 @(private = "file")
 gen_pk_proj :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool, has_bias := false) -> GenMat {
@@ -301,6 +308,10 @@ gen_pk_proj :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool, has_bias := false) -
 }
 
 gen_pk_raw :: proc(p: ^Packer, t: ^GGUF_Tensor, dry: bool, bias: ^GGUF_Tensor = nil) -> GenMat {
+	if elastic_is(t) { // Magnitude Elastic EQ1..EQ8: repacked blocks + row factors, matmuls go through core.gemm
+		if bias != nil do fmt.panicf("generic: Elastic tensor %s with a fused bias is not supported", t.name)
+		return elastic_pack(p, gen_eq_gguf, t, dry)
+	}
 	gm := GenMat{type = t.type, K = u32(t.dims[0]), N = u32(t.dims[1]), bias_off = 0xFFFFFFFF}
 	if t.type == .NANOQUANT do gm.rank = (cast(^u32)&t.data[20])^
 	off := pk_alloc(p, len(t.data))
@@ -434,7 +445,7 @@ gen_layer_bytes :: proc(g: ^GGUF_File, il: int, is_attn: bool, is_moe: bool) -> 
 		names = is_moe ? {"shortconv.in_proj.weight", "shortconv.out_proj.weight"} : {"shortconv.in_proj.weight", "shortconv.out_proj.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}
 	}
 	for s in names {
-		if t := gen_opt_t(g, tn(il, s)); t != nil do tot += len(t.data)
+		if t := gen_opt_t(g, tn(il, s)); t != nil do tot += tensor_gpu_bytes(t)
 	}
 	return tot + (1 << 20) // small margin for norms & alignment
 }
@@ -692,6 +703,24 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 		m.qx_gptq, m.qx_nq, m.qx_rank = u32(ng), u32(nn), u32(mr)
 	}
 
+	gen_eq_gguf = g
+	defer gen_eq_gguf = nil
+	m.gemm_eq = gen_has_elastic(g)
+	if m.gemm_eq && eq_policy.vram_fit && !m.pp_stage {
+		// --eq-vram-fit: step Elastic tensors down by bitplanes until weights + KV + activations fit this GPU (no CPU spill)
+		if ts := elastic_tensors(g); len(ts) > 0 {
+			defer delete(ts)
+			ep := 0 // everything that is not an Elastic projection (norms, embeddings of other types, ...) plus the KV cache
+			for _, &t in g.tensors do if !elastic_is(&t) do ep += len(t.data)
+			kv := 2 * int(n_ctx) * int(m.n_kv) * int(m.hd) * 2 * int(m.n_layer)
+			acts := int(m.ubatch) * (int(m.n_vocab) + 4 * int(m.n_ff) + 6 * int(m.n_embd) + 4 * int(m.n_head * m.hd)) * 4 + EQ_ROT_BYTES + (64 << 20)
+			if !elastic_fit(ts[:], ep + kv + acts, max(elastic_vram_bytes(vk_vram_bytes(ctx)) - (768 << 20), 0)) {
+				fmt.eprintln("generic: --eq-vram-fit: the model does not fit this GPU even at 1 plane a tensor (EQ1)")
+			}
+		}
+	}
+	if m.gemm_eq && m.pp_stage && eq_policy.vram_fit do fmt.eprintln("generic: --eq-vram-fit is ignored with --devices / --tensor-split (use --eq-max-bits)")
+
 	// Decide GPU vs CPU dense layer-split (-ngl: -1 = auto-fit in VRAM minus 1.5 GiB reserve)
 	if m.pp_stage {
 		m.n_gpu = m.n_layer // every layer of the stage lives in this device's VRAM; other stages' layers are simply absent
@@ -701,8 +730,8 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 		vram := vk_vram_bytes(ctx)
 		reserve := 1536 << 20 // 1.5 GiB for OS, activations, KV cache, and drafter
 		budget := max(vram - reserve, 0)
-		used := len(gguf_tensor(g, "token_embd.weight").data)
-		if ot := gen_opt_t(g, "output.weight"); ot != nil do used += len(ot.data)
+		used := tensor_gpu_bytes(gguf_tensor(g, "token_embd.weight"))
+		if ot := gen_opt_t(g, "output.weight"); ot != nil do used += tensor_gpu_bytes(ot)
 		ng: u32 = 0
 		for il in 0 ..< int(m.n_layer) {
 			lb := gen_layer_bytes(g, il, m.layers[il].is_attn, m.layers[il].is_moe)
@@ -859,8 +888,9 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 		if !m.pp_stage do lora_report_unused(m.lora, " (CPU-evaluated MLA / Gated DeltaNet / MoE layers or tensors this model lacks)")
 	}
 
-	if m.use_gemm do gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true, exact = true)
-	else if m.gemm_mx do gemm_init(&m.gemm, ctx, want_q4k = false, want_q8 = false, want_multi = false, exact = true, want_mxfp4 = true) // .MXFP4 -> dp4a
+	if m.use_gemm do gemm_init(&m.gemm, ctx, want_q4k = true, want_q8 = false, want_multi = true, exact = true, want_elastic = m.gemm_eq)
+	else if m.gemm_mx do gemm_init(&m.gemm, ctx, want_q4k = false, want_q8 = false, want_multi = false, exact = true, want_mxfp4 = true, want_elastic = m.gemm_eq) // .MXFP4 -> dp4a
+	else if m.gemm_eq do gemm_init(&m.gemm, ctx, want_q4k = false, want_q8 = false, want_multi = false, exact = true, want_elastic = true)
 	has_iq := false
 	for _, t in g.tensors do if gen_tune_is_iq(u32(t.type)) { has_iq = true; break }
 	m.p_mv = pipeline_create(ctx, "generic_mv", has_iq ? SPV_GEN_MV_REF : SPV_GEN_MV_REF_FAST)
@@ -998,6 +1028,18 @@ gen_lora_attach_all :: proc(m: ^GenModel) {
 
 gen_mv_base :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off, M: u32, mode: u32 = 0, scale: f32 = 1.0) {
 	addr := m.w_bda + W.byte_off
+	if W.eq != 0 { // Magnitude Elastic: embedding gather (mode 1) or the fused RHT256 + trellis matmul (RHT256 shared by consecutive matmuls on one input)
+		Wa := W
+		Wa.byte_off = addr
+		if mode == 1 {
+			gemm_elastic_embed(&m.gemm, cb, Wa, y_off, M, 0, scale)
+		} else {
+			if mode != 0 || scale != 1.0 do fmt.panicf("generic: Elastic matmul with mode %d / scale %v is not supported", mode, scale)
+			gemm_elastic(&m.gemm, cb, Wa, x_off, y_off, M)
+		}
+		cmd_barrier(cb)
+		return
+	}
 	if W.type == .GPTQ_4 || W.type == .NANOQUANT {
 		qx_record(m, cb, W, addr, x_off, y_off, M, mode, scale)
 		return
@@ -1094,6 +1136,7 @@ cpu_rope :: proc(buf: []f32, norm_w, rope_freqs: []f32, n_heads, hd, M, pos0: in
 }
 
 cpu_mm :: proc(m: ^GenModel, W: GenMat, X, Y: []f32, M: u32) {
+	if W.type >= .Elastic1 && W.type <= .Elastic8 do fmt.panicf("generic: Elastic (EQ1..EQ8) weights run on the GPU only; pass --eq-vram-fit / --eq-max-bits N or -ngl %d", m.n_layer)
 	if qx_is_ext(W.type) do fmt.panicf("generic: %v weights run on the GPU only; pass -ngl %d (all layers) or omit -ngl for auto-fit", W.type, m.n_layer)
 	bptr: [^]f32 = len(W.host_b) > 0 ? raw_data(W.host_b) : nil
 	gen_cpu_matmul(u32(W.type), M, W.N, W.K, W.host_w, raw_data(X), bptr, raw_data(Y), m.cpu_threads)

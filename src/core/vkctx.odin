@@ -50,6 +50,7 @@ GpuCaps :: bit_set[GpuCap]
 VENDOR_CAPS :: GpuCaps{.AMD_RDNA3, .AMD_RDNA4, .NV_CoopMat2}
 
 VkCtx :: struct {
+	n_dispatch:     u64, // cmd_dispatch calls so far (gemm_elastic tells whether anything wrote the activations since its RHT256 pass)
 	lib:            dynlib.Library,
 	instance:       vk.Instance,
 	phys:           vk.PhysicalDevice,
@@ -518,6 +519,7 @@ cmd_alloc :: proc(ctx: ^VkCtx) -> vk.CommandBuffer {
 }
 
 cmd_begin :: proc(ctx: ^VkCtx, cb: vk.CommandBuffer, one_time: bool) {
+	ctx.n_dispatch += 1 // a new recording never shares an RHT256 pass with the previous one (gemm_elastic)
 	vk.ResetCommandBuffer(cb, {})
 	bi := vk.CommandBufferBeginInfo {
 		sType = .COMMAND_BUFFER_BEGIN_INFO,
@@ -582,6 +584,7 @@ prof: Prof
 
 cmd_dispatch :: proc(cb: vk.CommandBuffer, ctx: ^VkCtx, p: Pipeline, gx, gy, gz: u32, push: []u32) {
 	assert(len(push) * 4 <= PUSH_SIZE)
+	ctx.n_dispatch += 1
 	defer if prof.enabled && prof.n < 1023 {
 		vk.CmdWriteTimestamp(cb, {.COMPUTE_SHADER}, ctx.query_pool, prof.n)
 		prof.names[prof.n] = p.name

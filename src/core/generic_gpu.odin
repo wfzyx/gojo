@@ -43,6 +43,11 @@ gen_env_on :: proc(name: string) -> bool {
 }
 
 // MXFP4 anywhere in the GGUF (dense, MLA or expert tensors).
+gen_has_elastic :: proc(g: ^GGUF_File) -> bool {
+	for _, &t in g.tensors do if elastic_is(&t) do return true
+	return false
+}
+
 gen_has_mxfp4 :: proc(g: ^GGUF_File) -> bool {
 	for _, t in g.tensors do if t.type == .MXFP4 do return true
 	return false

@@ -537,6 +537,7 @@ cmd_quant_test :: proc(ctx: ^VkCtx) {
 		}
 	}
 	mxfp4_section(&t, &r)
+	t.fails += elastic_quant_test(ctx)
 	if t.fails > 0 {
 		fmt.printfln("quant-test: %d case(s) FAILED", t.fails)
 		os.exit(1)

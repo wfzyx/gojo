@@ -49,8 +49,10 @@ GGML_Type :: enum u32 {
 	Elastic2 = 10102,
 	Elastic3 = 10103,
 	Elastic4 = 10104,
-	Elastic6 = 10106,
-	Elastic8 = 10108,
+	Elastic5 = 10105, // Dual-Bank [EQ4 | 1 plane bank]: always 169 B / block
+	Elastic6 = 10106, // 202 B Dual-Bank (GGUF_Tensor.dual) or the legacy V3 197 B residual layout (qwen4exp only)
+	Elastic7 = 10107, // Dual-Bank [EQ4 | 3 plane bank]: 235 B
+	Elastic8 = 10108, // 268 B Dual-Bank (GGUF_Tensor.dual) or the legacy V3 263 B residual layout (qwen4exp only)
 	// Private 10200 + id space (src/core/quant_ext.odin): one self-describing blob per matrix, no fixed block size.
 	GPTQ_4   = 10200, // AutoGPTQ / ExLlamaV2 INT4 group-wise (qweight / qzeros / scales / optional g_idx)
 	NANOQUANT = 10201, // SamsungLabs NanoQuant: sign(U) sign(V) low-rank binary factors + f32 scales
@@ -107,8 +109,10 @@ ggml_block_size :: proc(t: GGML_Type) -> (elems: int, bytes: int) {
 	case .Elastic2: return 256, 68
 	case .Elastic3: return 256, 101
 	case .Elastic4: return 256, 134
-	case .Elastic6: return 256, 197
-	case .Elastic8: return 256, 263
+	case .Elastic5: return 256, 169
+	case .Elastic6: return 256, 197 // legacy V3; a Dual-Bank tensor (GGUF_Tensor.dual) is 202 B (see elastic_block_bytes)
+	case .Elastic7: return 256, 235
+	case .Elastic8: return 256, 263 // legacy V3; a Dual-Bank tensor is 268 B
 	case .GPTQ_4, .NANOQUANT: return 1, 1 // gguf_open sizes these from the blob header (qx_blob_bytes)
 	}
 	fmt.panicf("unsupported ggml type %v", t)
@@ -135,6 +139,7 @@ GGUF_Tensor :: struct {
 	type:   GGML_Type,
 	offset: u64, // relative to data section
 	data:   []u8,
+	dual:   bool, // Elastic only: canonical Dual-Bank wire layout (EQ5 / EQ7 always; EQ6 / EQ8 unless the span says legacy V3)
 }
 
 GGUF_File :: struct {
@@ -238,8 +243,18 @@ gguf_open :: proc(path: string) -> (g: GGUF_File, ok: bool) {
 	for &ti in infos {
 		n := ti.dims[0] * ti.dims[1] * ti.dims[2] * ti.dims[3]
 		be, bb := ggml_block_size(ti.type)
-		nbytes := n / u64(be) * u64(bb)
 		start := data_start + ti.offset
+		if ti.type == .Elastic5 || ti.type == .Elastic7 {
+			ti.dual = true
+		} else if ti.type == .Elastic6 || ti.type == .Elastic8 {
+			// 10106 / 10108 carry two layouts: the tensor's span in the file tells the legacy V3 (197 / 263 B) from Dual-Bank (202 / 268 B)
+			end := u64(len(g.mapping))
+			for &o in infos do if data_start + o.offset > start && data_start + o.offset < end do end = data_start + o.offset
+			canon := u64(ti.type == .Elastic6 ? 202 : 268)
+			ti.dual = end - start >= n / u64(be) * canon
+		}
+		if ti.dual do bb = ti.type == .Elastic5 ? 169 : (ti.type == .Elastic6 ? 202 : (ti.type == .Elastic7 ? 235 : 268))
+		nbytes := n / u64(be) * u64(bb)
 		if qx_is_ext(ti.type) do nbytes = u64(qx_blob_bytes(g.mapping[start:]))
 		ti.data = g.mapping[start:start + nbytes]
 		g.tensors[ti.name] = ti

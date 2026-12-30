@@ -1,0 +1,148 @@
+#version 460
+// Magnitude Elastic EQ1..EQ8 matvec / small-M GEMM:  Y[n][r] = fac[r] * sum_k W'[r][k] * Xr[n][k]
+// W' = repacked Elastic blocks (src/core/elastic.odin), Xr = the input already rotated by RHT256 (elastic_rht.comp), so a
+// rotation computed once serves every matrix that reads the same input (Q / K / V / gate, gate / up).
+//
+// Block (256 weights, 8 + 32 P0 bytes, + 8 + 32 P1 for Dual-Bank EQ5..EQ8):
+//   u32 h0 = s0 | s1 << 10 | s2 << 20; u32 h1 = scale | rel << 8 | s3 << 16 (UE4M3 scale, UE4M3 bank-1 scale, 10-bit init states)
+//   u32 words[g][k] (g 0..7, k 0..P0-1) at 2 + g P0 + k; EQ5..EQ8: u32 b1h0 / b1h1 (bank-1 init states, as h0 / h1) at 2 + 8 P0,
+//   then u32 b1words[g][k] (k 0..P1-1) at 4 + 8 P0 + g P1 + k.
+// Weight 4 s + l of packet g (32 weights) = S (code0 + rel / (64 2^P1) code1),  code = sum_k 2^(p-1-k) (u_k - 8),
+//   u_k = LUT[low 10 bits of the 14-bit window] byte l, sign-swapped (u -> 16 - u) by window bit 10 + l,
+//   window = ((carry_k << 32 | word(g, k)) >> (28 - 4 s)) & 0x3fff, carry_k = init state k (g = 0) or word(g-1, k) & 0x3ff.
+//
+// Dispatch: 2-D grid of ceil(N / 4) workgroups (x fastest), local_size_x = 128: 4 rows x 32 lanes, a lane takes the 64-weight chunks
+// c = lane, lane + 32, ... of its row; NT tokens share every weight decode (spec constant).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint P0 = 2;
+layout(constant_id = 1) const uint P1 = 0;
+layout(constant_id = 2) const uint NT = 1;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer UR { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4R { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FR { float f[]; };
+
+layout(push_constant) uniform PC {
+    uvec2 w;      // address of the repacked blocks
+    uvec2 fac;    // address of the F32 row factors
+    uvec2 x;      // address of the rotated activations [tokens][K]
+    uvec2 lut;    // address of the 1024-word trellis LUT
+    uint N, K;
+    uint y_off;   // f32 offset of Y in act[]
+    uint y_stride;
+    uint x_tok0;  // first token of this dispatch in the rotated activations
+} pc;
+
+const uint BB = 8u + 32u * P0 + (P1 > 0u ? 8u + 32u * P1 : 0u);
+
+shared uint eq_lut[1024];
+shared float red[128 * NT];
+
+float eq_ue4m3(uint raw) {
+    raw &= 0x7fu;
+    const uint e = raw >> 3u, m = raw & 7u;
+    return raw == 0x7fu ? uintBitsToFloat(0x7fc00000u) : (e == 0u ? float(m) * 0.001953125 : uintBitsToFloat(((e + 120u) << 23u) | (m << 20u)));
+}
+// 4 offset-8 bytes of step s (0..7) of one plane: the 14-bit window of carry-in state cin and word w
+uint eq_pk(uint cin, uint w, uint s) {
+    const uint raw = ((cin << min(14u, 4u + 4u * s)) | (w >> (28u - 4u * s))) & 0x3fffu;
+    const uint b = eq_lut[raw & 0x3ffu];
+    const uint sg = ((raw >> 10u) * 0x00204081u) & 0x01010101u;
+    const uint m = (sg << 8u) - sg;
+    return (b & ~m) | ((0x10101010u - b) & m);
+}
+
+void main() {
+    const float REL_F = 1.0 / float(64u << P1); // bank-1 step: UE4M3(rel) / (64 2^P1); unused (rel = 0) without a bank 1
+    const uint tid = gl_LocalInvocationID.x;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) eq_lut[j * 128u + tid] = UR(uint64_t(pc.lut.x) | (uint64_t(pc.lut.y) << 32)).u[j * 128u + tid];
+    barrier();
+
+    const uint lane = tid & 31u, rl = tid >> 5u;
+    const uint grp = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    const uint r = grp * 4u + rl;
+    const bool valid = r < pc.N;
+    const uint64_t wbase = uint64_t(pc.w.x) | (uint64_t(pc.w.y) << 32);
+    const uint64_t xbase = uint64_t(pc.x.x) | (uint64_t(pc.x.y) << 32);
+    const uint nchunk = pc.K / 64u;
+    const float offs0 = float(8u * ((1u << P0) - 1u));
+    const float offs1 = P1 > 0u ? float(8u * ((1u << P1) - 1u)) : 0.0;
+
+    float acc[NT];
+    [[unroll]] for (uint n = 0u; n < NT; n++) acc[n] = 0.0;
+    V4R xv = V4R(xbase + uint64_t(pc.x_tok0) * uint64_t(pc.K) * 4ul);
+
+    if (valid) {
+        for (uint c = lane; c < nchunk; c += 32u) {
+            const uint blk = r * (pc.K / 256u) + (c >> 2u);
+            const uint g0 = (c & 3u) * 2u;
+            UR w = UR(wbase + uint64_t(blk) * uint64_t(BB));
+            const uvec2 hd = uvec2(w.u[0], w.u[1]);
+            const float S = eq_ue4m3(hd.y & 0xffu);
+            const float rel = P1 > 0u ? eq_ue4m3((hd.y >> 8u) & 0xffu) * REL_F : 0.0;
+            const uint st[4] = uint[4](hd.x & 0x3ffu, (hd.x >> 10u) & 0x3ffu, (hd.x >> 20u) & 0x3ffu, (hd.y >> 16u) & 0x3ffu);
+            uint ww[2][4], cn[2][4];
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                ww[0][k] = 0u; ww[1][k] = 0u; cn[0][k] = 0u; cn[1][k] = 0u;
+                if (k < P0) {
+                    ww[0][k] = w.u[2u + g0 * P0 + k];
+                    ww[1][k] = w.u[2u + (g0 + 1u) * P0 + k];
+                    cn[0][k] = g0 == 0u ? st[k] : (w.u[2u + max(g0, 1u) * P0 - P0 + k] & 0x3ffu);
+                    cn[1][k] = ww[0][k] & 0x3ffu;
+                }
+            }
+            uint ww1[2][4], cn1[2][4];
+            [[unroll]] for (uint k = 0u; k < 4u; k++) { ww1[0][k] = 0u; ww1[1][k] = 0u; cn1[0][k] = 0u; cn1[1][k] = 0u; }
+            if (P1 > 0u) {
+                const uint b1 = 2u + 8u * P0;
+                const uvec2 h1d = uvec2(w.u[b1], w.u[b1 + 1u]);
+                const uint st1[4] = uint[4](h1d.x & 0x3ffu, (h1d.x >> 10u) & 0x3ffu, (h1d.x >> 20u) & 0x3ffu, h1d.y & 0x3ffu);
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    if (k < P1) {
+                        ww1[0][k] = w.u[b1 + 2u + g0 * P1 + k];
+                        ww1[1][k] = w.u[b1 + 2u + (g0 + 1u) * P1 + k];
+                        cn1[0][k] = g0 == 0u ? st1[k] : (w.u[b1 + 2u + max(g0, 1u) * P1 - P1 + k] & 0x3ffu);
+                        cn1[1][k] = ww1[0][k] & 0x3ffu;
+                    }
+                }
+            }
+            float t[NT], tr[NT];
+            [[unroll]] for (uint n = 0u; n < NT; n++) { t[n] = 0.0; tr[n] = 0.0; }
+            [[unroll]] for (uint pk = 0u; pk < 2u; pk++) {
+                [[unroll]] for (uint s = 0u; s < 8u; s++) {
+                    uint q = eq_pk(cn[pk][0], ww[pk][0], s);
+                    if (P0 >= 2u) q = (q << 1u) + eq_pk(cn[pk][1], ww[pk][1], s);
+                    if (P0 >= 3u) q = (q << 1u) + eq_pk(cn[pk][2], ww[pk][2], s);
+                    if (P0 >= 4u) q = (q << 1u) + eq_pk(cn[pk][3], ww[pk][3], s);
+                    const vec4 cv = vec4(uvec4(q, q >> 8u, q >> 16u, q >> 24u) & 255u) - offs0;
+                    [[unroll]] for (uint n = 0u; n < NT; n++) t[n] += dot(cv, xv.v[n * (pc.K / 4u) + c * 16u + pk * 8u + s]);
+                    if (P1 > 0u) {
+                        uint q1 = eq_pk(cn1[pk][0], ww1[pk][0], s);
+                        if (P1 >= 2u) q1 = (q1 << 1u) + eq_pk(cn1[pk][1], ww1[pk][1], s);
+                        if (P1 >= 3u) q1 = (q1 << 1u) + eq_pk(cn1[pk][2], ww1[pk][2], s);
+                        if (P1 >= 4u) q1 = (q1 << 1u) + eq_pk(cn1[pk][3], ww1[pk][3], s);
+                        const vec4 cv1 = vec4(uvec4(q1, q1 >> 8u, q1 >> 16u, q1 >> 24u) & 255u) - offs1;
+                        [[unroll]] for (uint n = 0u; n < NT; n++) tr[n] += dot(cv1, xv.v[n * (pc.K / 4u) + c * 16u + pk * 8u + s]);
+                    }
+                }
+            }
+            [[unroll]] for (uint n = 0u; n < NT; n++) acc[n] += S * (t[n] + rel * tr[n]);
+        }
+    }
+    [[unroll]] for (uint n = 0u; n < NT; n++) red[tid * NT + n] = acc[n];
+    barrier();
+    if (tid < 4u * NT) {
+        const uint o = tid / NT, n = tid % NT;
+        const uint ro = grp * 4u + o;
+        float sum = 0.0;
+        for (uint l = 0u; l < 32u; l++) sum += red[(o * 32u + l) * NT + n];
+        if (ro < pc.N) {
+            FR fr = FR(uint64_t(pc.fac.x) | (uint64_t(pc.fac.y) << 32));
+            act[pc.y_off + n * pc.y_stride + ro] = sum * fr.f[ro];
+        }
+    }
+}

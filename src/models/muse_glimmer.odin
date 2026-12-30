@@ -231,7 +231,7 @@ muse_pack_q4k_chunks :: proc(m: ^MuseModel, up: ^core.Uploader) -> int {
 		j := i
 		sz := 0
 		for j < len(items) {
-			n := core.align_up(len(items[j].t.data), 256)
+			n := core.align_up(core.tensor_gpu_bytes(items[j].t), 256)
 			if j > i && sz + n > MAX_CHUNK do break
 			items[j].off = sz
 			sz += n
@@ -243,6 +243,12 @@ muse_pack_q4k_chunks :: proc(m: ^MuseModel, up: ^core.Uploader) -> int {
 		chunk_ptr := &m.w_chunks[len(m.w_chunks) - 1]
 		for k in i ..< j {
 			t := items[k].t
+			if core.elastic_is(t) { // Magnitude Elastic EQ1..EQ8: repacked blocks + row factors (core/elastic.odin), sliced to the planes the policy allows
+				pl := core.elastic_plan(t)
+				items[k].dst^ = core.elastic_genmat(t, pl, bda + u64(items[k].off))
+				core.elastic_upload(m.ctx, up, chunk_ptr, items[k].off, g, t, pl)
+				continue
+			}
 			items[k].dst^ = core.GenMat{
 				type = t.type,
 				K = u32(t.dims[0]),
@@ -302,37 +308,47 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 		}
 	}
 
+	// Estimated GPU KV cache (f16 K + V) if every layer is resident
+	swa_sz := u32(core.gguf_u_opt(g, "muse-glimmer.attention.sliding_window", 2048))
+	kv_row := m.n_kv * m.hd
+	layer_kv :: proc(m: ^MuseModel, il: int, swa_sz, n_ctx, kv_row: u32) -> int {
+		cap := (m.layers[il].is_swa && swa_sz > 0) ? min(swa_sz + m.ubatch, n_ctx) : n_ctx
+		return int(cap) * int(kv_row) * 2 * 2 // K + V, f16
+	}
+	vram := 0
+	for i in 0 ..< int(ctx.mem_props.memoryHeapCount) {
+		h := ctx.mem_props.memoryHeaps[i]
+		if .DEVICE_LOCAL in h.flags do vram = max(vram, int(h.size))
+	}
+	kvo_est := 0 // kv elements
+	for il in 0 ..< int(m.n_layer) do kvo_est += layer_kv(m, il, swa_sz, n_ctx, kv_row) / 2
+	if core.eq_policy.vram_fit {
+		// --eq-vram-fit: Elastic planes step down (bitplane slicing) until weights + KV + activations fit the device, so no layer spills to RAM
+		if ts := core.elastic_tensors(g); len(ts) > 0 {
+			defer delete(ts)
+			max_k := int(max(m.n_ff, max(m.n_embd, m.n_head * m.hd)))
+			acts := int(m.ubatch) * (int(m.n_vocab) + 3 * int(m.n_ff) + 4 * int(m.n_head * m.hd) + 4 * int(m.n_embd) + 2 * int(m.n_kv * m.hd) + max_k / 2) * 4 + (core.EQ_ROT_BYTES + (64 << 20))
+			if !core.elastic_fit(ts[:], kvo_est * 2 + acts + (1 << 20) * int(m.n_layer), max(core.elastic_vram_bytes(vram) - (768 << 20) - extra_vram_reserve, 0)) {
+				fmt.eprintln("muse-glimmer: --eq-vram-fit: the model does not fit this GPU even at 1 plane a tensor (EQ1)")
+			}
+		}
+	}
+
 	// Auto GPU/CPU dense layer split if gpu_layers < 0
 	if gpu_layers >= 0 {
 		m.n_gpu = u32(min(gpu_layers, int(m.n_layer)))
 	} else {
-		vram := 0
-		for i in 0 ..< int(ctx.mem_props.memoryHeapCount) {
-			h := ctx.mem_props.memoryHeaps[i]
-			if .DEVICE_LOCAL in h.flags do vram = max(vram, int(h.size))
-		}
 		budget := max(vram - (1536 << 20) - extra_vram_reserve, 0)
-		used := len(core.gguf_tensor(g, "token_embd.weight").data) + len(core.gguf_tensor(g, "output.weight").data)
-		// Estimated GPU KV cache (f16 K + V) if every layer is resident: kvo_est elements * 2 bytes.
-		swa_sz := u32(core.gguf_u_opt(g, "muse-glimmer.attention.sliding_window", 2048))
-		kv_row := m.n_kv * m.hd
-		layer_kv :: proc(m: ^MuseModel, il: int, swa_sz, n_ctx, kv_row: u32) -> int {
-			cap := (m.layers[il].is_swa && swa_sz > 0) ? min(swa_sz + m.ubatch, n_ctx) : n_ctx
-			return int(cap) * int(kv_row) * 2 * 2 // K + V, f16
-		}
 		layer_w := proc(g: ^core.GGUF_File, il: int) -> int {
 			lb := 0
 			for s in ([8]string{"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_gate.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) {
-				if t := core.gen_opt_t(g, fmt.tprintf("blk.%d.%s", il, s)); t != nil do lb += len(t.data)
+				if t := core.gen_opt_t(g, fmt.tprintf("blk.%d.%s", il, s)); t != nil do lb += core.tensor_gpu_bytes(t)
 			}
 			return lb + (1 << 20)
 		}
+		used := core.tensor_gpu_bytes(core.gguf_tensor(g, "token_embd.weight")) + core.tensor_gpu_bytes(core.gguf_tensor(g, "output.weight"))
 		all_w := used
-		kvo_est := 0
-		for il in 0 ..< int(m.n_layer) {
-			all_w += layer_w(g, il)
-			kvo_est += layer_kv(m, il, swa_sz, n_ctx, kv_row) / 2
-		}
+		for il in 0 ..< int(m.n_layer) do all_w += layer_w(g, il)
 		ng: u32 = 0
 		if all_w + kvo_est * 2 + extra_vram_reserve <= max(vram - (512 << 20), 0) {
 			ng = m.n_layer
@@ -345,6 +361,15 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 		m.n_gpu = ng
 	}
 	for il in 0 ..< int(m.n_layer) do m.layers[il].on_gpu = u32(il) < m.n_gpu
+	if m.n_gpu < m.n_layer {
+		for il in int(m.n_gpu) ..< int(m.n_layer) {
+			if t := core.gen_opt_t(g, fmt.tprintf("blk.%d.attn_q.weight", il)); t != nil && core.elastic_is(t) {
+				fmt.eprintfln("muse-glimmer: Elastic (EQ1..EQ8) layers run on the GPU only, but %d of %d layers do not fit VRAM: pass --eq-vram-fit (or --eq-max-bits N) to slice them down, or a smaller tier",
+					m.n_layer - m.n_gpu, m.n_layer)
+				return false
+			}
+		}
+	}
 
 	core.freeweights_init(&m.fw, path, g, "muse-glimmer", m.n_embd, m.n_layer)
 
@@ -427,15 +452,17 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 
 	m.has_q4k = (m.output.type == .Q4_K) || (m.tok_embd.type == .Q4_K)
 	has_non_q4k := m.output.type != .Q4_K
+	has_eq := m.tok_embd.eq != 0 || m.output.eq != 0 // Magnitude Elastic EQ1..EQ8 anywhere: core.gemm's RHT256 + trellis kernels
 	for &L in m.layers {
 		if !L.on_gpu do continue
 		for W in ([8]core.GenMat{L.wq, L.wk, L.wv, L.wo, L.wgate, L.ffn_gate, L.ffn_up, L.ffn_down}) {
+			if W.eq != 0 do has_eq = true
 			if W.type == .Q4_K do m.has_q4k = true
 			else do has_non_q4k = true
 		}
 	}
 	// Avoid compiling/dispatching generic_mv.comp when tok_embd and all GPU mats are Q4_K (eliminates 4.1 GiB RADV scratch BO!).
-	if m.tok_embd.type != .Q4_K || (m.tok_embd.K % 256) != 0 {
+	if m.tok_embd.eq == 0 && (m.tok_embd.type != .Q4_K || (m.tok_embd.K % 256) != 0) {
 		m.p_mv = core.pipeline_create(ctx, "muse_mv", core.SPV_GEN_MV)
 	}
 	m.p_ops = core.pipeline_create(ctx, "muse_ops", core.SPV_GEN_OPS)
@@ -446,7 +473,7 @@ muse_load :: proc(m: ^MuseModel, ctx: ^core.VkCtx, path: string, n_ctx: u32, uba
 		m.p_attn = core.pipeline_create(ctx, "muse_attn", core.SPV_GEN_ATTN)
 	}
 	m.p_dops = core.pipeline_create(ctx, "muse_dops", core.SPV_DFLASH_OPS)
-	core.gemm_init(&m.gemm, ctx, want_q4k = true, want_multi = has_non_q4k)
+	core.gemm_init(&m.gemm, ctx, want_q4k = true, want_multi = has_non_q4k, want_elastic = has_eq)
 	core.freeweights_pipeline(&m.fw, ctx)
 	m.work_cb = core.cmd_alloc(ctx)
 	muse_reset(m)
@@ -647,7 +674,9 @@ muse_forward_impl :: proc(m: ^MuseModel, toks: []i32, all_logits: bool, transfor
 
 	// 1. Token embeddings + weightless embd_norm
 	emb_addr := m.tok_embd.byte_off
-	if m.tok_embd.type == .Q4_K && (m.tok_embd.K % 256) == 0 {
+	if m.tok_embd.eq != 0 {
+		core.gemm_elastic_embed(&m.gemm, cb, m.tok_embd, a.x, M)
+	} else if m.tok_embd.type == .Q4_K && (m.tok_embd.K % 256) == 0 {
 		pe := [12]u32{u32(emb_addr), u32(emb_addr >> 32), m.tok_embd.N, m.tok_embd.K, M, 0, a.x, 0, 0, 5, 0, 0}
 		core.cmd_dispatch(cb, c, m.gemm.p_q4k_dp4a[1], 1, M, 1, pe[:])
 	} else {
@@ -1374,7 +1403,7 @@ df2_upload_raw :: proc(df: ^MuseDFlash2, up: ^core.Uploader) {
 		j := i
 		sz := 0
 		for j < len(items) {
-			n := core.align_up(len(items[j].t.data), 256)
+			n := core.align_up(core.tensor_gpu_bytes(items[j].t), 256)
 			if j > i && sz + n > MAX_CHUNK do break
 			items[j].off = sz
 			sz += n
@@ -1737,7 +1766,9 @@ muse_dflash2_inject_and_draft :: proc(df: ^MuseDFlash2, m: ^MuseModel, n_inj: in
 
 	// 1. Shared target tok_embd lookup via 64-bit BDA (no embd_norm for DFlash 2)
 	emb_addr := m.tok_embd.byte_off
-	if m.tok_embd.type == .Q4_K && (m.tok_embd.K % 256) == 0 {
+	if m.tok_embd.eq != 0 {
+		core.gemm_elastic_embed(&m.gemm, cb, m.tok_embd, df.a_x, B)
+	} else if m.tok_embd.type == .Q4_K && (m.tok_embd.K % 256) == 0 {
 		pe := [12]u32{u32(emb_addr), u32(emb_addr >> 32), m.tok_embd.N, m.tok_embd.K, B, 0, df.a_x, 0, 0, 5, 0, 0}
 		core.cmd_dispatch(cb, c, m.gemm.p_q4k_dp4a[1], 1, B, 1, pe[:])
 	} else {

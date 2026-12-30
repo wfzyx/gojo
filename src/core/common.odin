@@ -47,6 +47,8 @@ Args :: struct {
 	mmproj:         string, // serve: multimodal projector GGUF (--mmproj)
 	pulsar:         bool,   // --pulsar: also MT12-pack Q4_K projections (Q4_0 is packed by default)
 	disable_pulsar: bool,   // --disable-pulsar / GOJO_DISABLE_PULSAR=1: never use Pulsar MT12
+	eq_max_bits:    int,    // --eq-max-bits N: load every Elastic (EQ1..EQ8) tensor with at most N bitplanes (0 = off)
+	eq_vram_fit:    bool,   // --eq-vram-fit: step Elastic tensors down by bitplanes at load until the model fits free VRAM
 	tune:           bool,   // --generic: benchmark + cache per-GPU matmul configs on load (also GOJO_TUNE=1)
 	no_tune:        bool,   // --no-tune: ignore the tuning cache
 	tune_refresh:   bool,   // --tune-refresh: discard the cache for this GPU and re-tune

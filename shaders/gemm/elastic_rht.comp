@@ -1,0 +1,23 @@
+#version 460
+// RHT256 of whole activation rows for Elastic matmuls: Xr[t][b 256 + i] = R X[t][b 256 + i], R = (1/16) H_256 D (qwen4exp_rht.glsl).
+// Reads act[x_off + t x_stride + ...], writes the rotated rows to a device-address scratch ([tokens][K], stride K).
+// Dispatch (K / 256, tokens, 1), local_size_x = 256.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FW { float f[]; };
+layout(push_constant) uniform PC {
+    uvec2 dst;
+    uint x_off, x_stride, K;
+} pc;
+shared float rht_tmp[256];
+#define RHT_X1
+#include "qwen4exp_rht.glsl"
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const float v = act[pc.x_off + gl_WorkGroupID.y * pc.x_stride + gl_WorkGroupID.x * 256u + i];
+    const float r = rht256_wg(v);
+    FW d = FW(uint64_t(pc.dst.x) | (uint64_t(pc.dst.y) << 32));
+    d.f[gl_WorkGroupID.y * pc.K + gl_WorkGroupID.x * 256u + i] = r;
+}

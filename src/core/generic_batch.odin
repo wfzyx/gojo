@@ -114,7 +114,7 @@ generic_batch_init :: proc(m: ^GenModel, max_agents, tail_cap: u32) -> bool {
 	case m.has_mla:                                        why = "MLA layers"
 	case m.has_gdn:                                        why = "Gated DeltaNet layers (host-side state)"
 	case m.n_expert > 0:                                   why = "MoE (host-side experts)"
-	case m.use_gemm || m.acts_bda || m.mat_hook != nil:    why = "gemm / matmul-hook backend"
+	case m.use_gemm || m.gemm_eq || m.acts_bda || m.mat_hook != nil: why = "gemm / matmul-hook backend (or Elastic weights)"
 	case m.engram.enabled:                                 why = "engram sidecar"
 	case m.quirks.is_bidirectional:                        why = "bidirectional attention"
 	case max_agents < 1 || max_agents > GEN_BATCH_MAX:     why = "max_agents must be 1..16"

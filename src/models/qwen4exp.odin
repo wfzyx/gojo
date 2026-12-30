@@ -598,7 +598,7 @@ qx_load_dense :: proc(m: ^QxModel, p: ^core.Packer, base: u64, dry: bool) {
 	// the IQ2/IQ3 lookup grids go first (byte 0 of the weights): cached VRAM, read by shaders/qwen4exp_gsq.glsl via w_u32
 	grids: [QX_EQ_LUT_WORD + 1024]u32
 	qx_copy_iq_grids_c(raw_data(grids[:]))
-	for i in 0 ..< 1024 do grids[QX_EQ_LUT_WORD + i] = QX_ELASTIC_OFF8[i] // Elastic SignSwap trellis LUT, after the IQ grids
+	for i in 0 ..< 1024 do grids[QX_EQ_LUT_WORD + i] = core.ELASTIC_OFF8[i] // Elastic SignSwap trellis LUT, after the IQ grids
 	g_off := p_raw(p, mem.slice_to_bytes(grids[:]), dry)
 	assert(g_off == 0)
 	for il in 0 ..< m.n_moe {

@@ -416,7 +416,7 @@ gen_tune_collect :: proc(m: ^GenModel) -> map[GenTuneKey][dynamic]u64 {
 // split-K partial region that `acts` must reserve (0 = none).
 gen_tune_prepare :: proc(m: ^GenModel) -> u32 {
 	t := &m.tune
-	if gen_tune_req.no_tune || m.use_gemm || m.mat_hook != nil || m.dory != nil do return 0
+	if gen_tune_req.no_tune || m.use_gemm || m.gemm_eq || m.mat_hook != nil || m.dory != nil do return 0
 	env := os.get_env("GOJO_TUNE", context.temp_allocator)
 	want := gen_tune_req.tune || gen_tune_req.refresh || env == "1"
 	cached := gen_tune_cache_open(m.ctx, t, gen_tune_req.refresh)

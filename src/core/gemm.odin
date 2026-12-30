@@ -122,6 +122,8 @@ GemmCtx :: struct {
 	has_mxfp4:       bool,
 	// Pulsar MT12 packed-weight table (GenMat.mt12 != 0); populated by generic_load unless --disable-pulsar.
 	mt12:            GemmMT12,
+	// Magnitude Elastic EQ1..EQ8 (elastic.odin): RHT256 pass + trellis matmul, created by gemm_init want_elastic
+	eq:              ElasticGpu,
 	// exact: never quantize activations to Q8_1 (portable FP16 coopmat Q4_K kernels for every M, no dp4a / int8 paths).
 	exact:           bool,
 }
@@ -146,9 +148,10 @@ gemm_select :: proc(ctx: ^VkCtx, table: []GemmKernelDesc, fallback_name: string,
 	return best, found
 }
 
-gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, want_multi := false, exact := false, want_mxfp4 := false) {
+gemm_init :: proc(g: ^GemmCtx, ctx: ^VkCtx, want_q4k := true, want_q8 := false, want_multi := false, exact := false, want_mxfp4 := false, want_elastic := false) {
 	g.ctx = ctx
 	g.exact = exact
+	if want_elastic do elastic_gpu_init(g)
 	if (want_mxfp4 || want_multi) && .DP4A in ctx.caps && ctx.gemm_mode != "mxfp4_generic" {
 		for bm in ([4]u32{1, 2, 4, 8}) {
 			sp := [1]u32{bm}
@@ -374,7 +377,7 @@ gemm_mxfp4 :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, xq_off, xd_off,
 // Pre-quantize X[M, K] -> Q8_1 when the weight type's kernel needs it (Q4_K int8 kernels / dp4a fallback).
 // No-op for every other type (they read FP32 X directly). Repacked Q8_0 weights use gemm_q8_prep / gemm_q8 directly.
 gemm_mat_prep :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd_off, xs_off, M: u32) {
-	if W.mt12 != 0 do return
+	if W.mt12 != 0 || W.eq != 0 do return // Elastic: gemm_elastic rotates (and shares) the activations itself
 	#partial switch W.type {
 	case .Q4_K: gemm_q4k_prep(g, cb, x_off, xq_off, xd_off, xs_off, W.K, M)
 	case .MXFP4: if g.has_mxfp4 && W.bias_off == 0xFFFFFFFF && (W.K % 32) == 0 do gemm_mxfp4_prep(g, cb, x_off, xq_off, xd_off, W.K, M)
@@ -385,6 +388,10 @@ gemm_mat_prep :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_of
 //   W.byte_off is the absolute 64-bit GPU address of the raw tensor (same convention as gemm_q4k). Raw-GGUF Q8_0 / Q4_0 / IQ4_NL / Q2_K / Q3_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S use the quant_cm_f16 pipelines (generic_mv fallback otherwise); repacked Q8_0 (DFlash 2) goes through gemm_q8 directly.
 //   Q4_K requires contiguous X / Y (x_stride, y_stride must be 0 or K / N) and a prior gemm_mat_prep.
 gemm_mat :: proc(g: ^GemmCtx, cb: vk.CommandBuffer, W: GenMat, x_off, xq_off, xd_off, xs_off, y_off, M: u32, x_stride: u32 = 0, y_stride: u32 = 0) {
+	if W.eq != 0 { // Magnitude Elastic EQ1..EQ8 (any mix of planes a tensor): fused RHT256 + trellis kernels
+		gemm_elastic(g, cb, W, x_off, y_off, M, x_stride, y_stride)
+		return
+	}
 	if W.mt12 != 0 { // Pulsar MT12: fused decode+matmul straight from the packed buffers (contiguous X / Y)
 		assert((x_stride == 0 || x_stride == W.K) && (y_stride == 0 || y_stride == W.N), "gemm_mat: MT12 needs contiguous X/Y")
 		gemm_mt12_record(&g.mt12, cb, W, x_off, y_off, M)
