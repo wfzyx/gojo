@@ -55,7 +55,7 @@ Args :: struct {
 	gemm:           string, // GEMM backend override: auto (default), portable, or explicit kernel name
 	kv_cache_dir:   string, // serve: directory of disk-backed prompt-KV snapshots (--kv-cache-dir / --slot-save-path)
 	logit_bias:       string, // serve: --logit-bias SPEC (ID:VAL,... or ID-VAL / ID+VAL); opt-in, default off
-	no_overthink:     bool,   // serve: --no-overthink = --think-bias -4 + --think-loop-break
+	no_overthink:     bool,   // serve: ON by default (--think-bias -4 + --think-loop-break); disable with --allow-overthink
 	think_bias:       f32,    // serve: --think-bias VAL (applied only inside the thinking block)
 	think_bias_set:   bool,
 	think_bias_words: string, // serve: --think-bias-words LIST

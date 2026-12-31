@@ -51,11 +51,12 @@ Options:
                        and the longest matching prefix is reloaded so only the suffix is prefilled (generic backend)
   --logit-bias SPEC    serve: server-default token biases, ID:VAL,ID:VAL (llama.cpp ID-VAL / ID+VAL also accepted); a request
                        "logit_bias" (even {}) overrides it. OFF by default (exact llama.cpp parity)
-  --no-overthink       serve: OPT-IN = --think-bias -4.0 (unless set) + --think-loop-break
-  --think-bias VAL     serve: OPT-IN logit bias on hesitation tokens, applied only inside the thinking block
+  --no-overthink       serve: ON by default = --think-bias -4.0 (unless set) + --think-loop-break
+  --allow-overthink    serve: disable default --no-overthink (alias --overthink) for raw unbiased thinking
+  --think-bias VAL     serve: logit bias on hesitation tokens inside the thinking block (default -4.0; 0 to disable)
   --think-bias-words L serve: comma-separated words overriding Actually,Wait,Hmm,Maybe,Perhaps,Alternatively,reconsider,rethink,revisit
   --think-budget N     serve: OPT-IN max thinking tokens per request (0 = unlimited); then the think block is closed cleanly
-  --think-loop-break   serve: OPT-IN detect repeating token loops in thinking and close the think block cleanly
+  --think-loop-break   serve: detect repeating token loops in thinking and close cleanly (ON by default via --no-overthink)
   --parallel N         serve: agent slots 1..16 for shared-prefix batched decode (default 1; alias -np)
   --horizon-kv         OPT-IN (--generic): constant-VRAM tiered KV cache; GPU holds only --horizon-kv-budget tokens per full-attn layer,
                        older B=16 blocks go to int8 cold storage and are recalled by DC-Box (UB + Midpoint) pruning.
@@ -102,6 +103,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 	a.fw_scale = 1.0
 	a.fw_layer_min = -1
 	a.fw_layer_max = -1
+	a.no_overthink = true
 	for i := start; i < len(args); i += 1 {
 		k := args[i]
 		v := i + 1 < len(args) ? args[i + 1] : ""
@@ -120,6 +122,7 @@ parse_args :: proc() -> (a: core.Args, ok: bool) {
 		case "--kv-cache-dir", "--slot-save-path": a.kv_cache_dir = v; i += 1
 		case "--logit-bias": a.logit_bias = v; i += 1
 		case "--no-overthink": a.no_overthink = true
+		case "--allow-overthink", "--overthink": a.no_overthink = false
 		case "--think-bias":
 			if f, fok := strconv.parse_f32(v); fok {a.think_bias = f; a.think_bias_set = true}
 			i += 1
