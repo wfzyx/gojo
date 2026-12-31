@@ -2447,7 +2447,8 @@ detect_cfg :: proc(tok: ^Tokenizer, model_path: string, n_ctx: int, alias: strin
 		cfg.has_think = true
 		cfg.think_in_prompt = false
 	}
-	if !cfg.inkling && !cfg.muse && has(tok, "[INST]") && has(tok, "[/INST]") && (has(tok, "[TOOL_CALLS]") || has(tok, "[THINK]")) {
+	is_mistral_tmpl := t != "" ? (strings.contains(t, "[INST]") && !strings.contains(t, "<|im_start|>")) : !cfg.chatml
+	if !cfg.inkling && !cfg.muse && is_mistral_tmpl && has(tok, "[INST]") && has(tok, "[/INST]") && (has(tok, "[TOOL_CALLS]") || has(tok, "[THINK]")) {
 		cfg.mistral = true
 		cfg.chatml = false
 		cfg.style = .Mistral
