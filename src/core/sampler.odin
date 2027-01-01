@@ -61,6 +61,8 @@ vendor_sampling_defaults :: proc(arch: string, thinking: bool) -> (p: Sampling_P
 		set(&p, 0.7, 0.95, 40, 0.0, 0.0, 1.0)
 	case "nemochonk":
 		set(&p, 0.7, 0.95, 40, 0.0, 0.0, 1.0)
+	case "infix-v1", "infix_v1":
+		set(&p, 0.7, 0.95, 20, 0.0, 0.0, 1.0) // vendor card: same for thinking and non-thinking
 	case "hy_v4_flash":
 		set(&p, 0.7, 0.80, 20, 0.0, 0.0, 1.05)
 	case:

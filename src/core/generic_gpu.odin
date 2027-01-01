@@ -92,7 +92,7 @@ gen_moe_gpu_cost :: proc(m: ^GenModel, il: int) -> (bytes: int, ok: bool) {
 	}
 	if sg := gen_opt_t(g, tn_(il, "ffn_gate_shexp.weight")); sg != nil && qx_is_ext(sg.type) do return 0, false
 	bytes = len(gt.data) + len(ut.data) + len(dt.data) + len(rt.data)
-	for s in ([?]string{"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight", "exp_probs_b.bias"}) do bytes += tbytes(g, il, s)
+	for s in ([?]string{"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight", "exp_probs_b.bias", "ffn_exp_probs_b.bias"}) do bytes += tbytes(g, il, s)
 	return bytes + (1 << 20), true
 }
 
@@ -159,6 +159,7 @@ gen_gpu_plan :: proc(m: ^GenModel) {
 			m.gpu_moe = true
 		}
 	}
+	if !cpu_moe do gen_ecache_plan(m, budget, &used)
 	if m.gpu_moe || m.gpu_mla {
 		n_moe, n_mla, t_moe, t_mla := 0, 0, 0, 0
 		for &L in m.layers {
@@ -194,16 +195,21 @@ gen_gpu_pack_mla_norms :: proc(m: ^GenModel, p: ^Packer, il: int, L: ^GenLayer, 
 }
 
 gen_gpu_pack_moe_norms :: proc(m: ^GenModel, p: ^Packer, il: int, L: ^GenLayer, dry: bool) {
-	if bt := gen_opt_t(&m.gguf, tn_(il, "exp_probs_b.bias")); bt != nil do L.g_exp_bias = gen_pk_f32(p, bt, dry)
+	if bt := gen_exp_bias_t(&m.gguf, il); bt != nil do L.g_exp_bias = gen_pk_f32(p, bt, dry)
 	else do L.g_exp_bias = 0xFFFFFFFF
 }
 
-gen_gpu_pack_moe :: proc(m: ^GenModel, p: ^Packer, il: int, L: ^GenLayer, dry: bool) {
+gen_gpu_pack_moe :: proc(m: ^GenModel, p: ^Packer, il: int, L: ^GenLayer, dry: bool, cached := false) {
 	g := &m.gguf
 	ne := int(m.n_expert)
 	L.g_router = gen_pk_raw(p, gguf_tensor(g, tn_(il, "ffn_gate_inp.weight")), dry)
 	gt, ut, dt := gguf_tensor(g, tn_(il, "ffn_gate_exps.weight")), gguf_tensor(g, tn_(il, "ffn_up_exps.weight")), gguf_tensor(g, tn_(il, "ffn_down_exps.weight"))
-	L.g_e_gate, L.g_e_up, L.g_e_down = gen_pk_raw(p, gt, dry), gen_pk_raw(p, ut, dry), gen_pk_raw(p, dt, dry)
+	if cached { // hot-expert cache: the experts live in the layer's slab (gen_ecache_init); only their geometry is recorded here
+		mk :: proc(t: ^GGUF_Tensor) -> GenMat {return {type = t.type, K = u32(t.dims[0]), N = u32(t.dims[1]), bias_off = 0xFFFFFFFF}}
+		L.g_e_gate, L.g_e_up, L.g_e_down = mk(gt), mk(ut), mk(dt)
+	} else {
+		L.g_e_gate, L.g_e_up, L.g_e_down = gen_pk_raw(p, gt, dry), gen_pk_raw(p, ut, dry), gen_pk_raw(p, dt, dry)
+	}
 	L.g_e_stride = {u32(len(gt.data) / ne), u32(len(ut.data) / ne), u32(len(dt.data) / ne)}
 	L.has_shexp = false
 	if sg := gen_opt_t(g, tn_(il, "ffn_gate_shexp.weight")); sg != nil {
@@ -288,7 +294,7 @@ gen_moe_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, stride: u32, x
 	J := M * nu
 	addr := m.w_bda + W.byte_off
 	nx := nu | (x_per_slot ? u32(0x80000000) : 0)
-	if W.type == .MXFP4 && m.gemm.has_mxfp4 {
+	if W.type == .MXFP4 && m.gemm.has_mxfp4 && !m.mx_exact {
 		gemm_mxfp4_prep(&m.gemm, cb, x_off, m.xq, m.xd, W.K, x_per_slot ? J : M)
 		pc := [15]u32{u32(addr), u32(addr >> 32), W.N, W.K, 1, m.xq, y_off, 0, 0, 0, m.xd, 0, stride, m.moe_act.ids, nx}
 		cmd_dispatch(cb, m.ctx, m.p_moe_mx, (W.N + 3) / 4, J, 1, pc[:])
@@ -301,22 +307,35 @@ gen_moe_mv :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, stride: u32, x
 
 // Routed MoE FFN of layer L for M tokens: reads a.xn, writes a.op_out.
 gen_gpu_moe :: proc(m: ^GenModel, cb: vk.CommandBuffer, L: ^GenLayer, M: u32) {
+	gen_gpu_moe_route(m, cb, L, M)
+	gen_gpu_moe_rest(m, cb, L, M)
+}
+
+// Router + top-K: writes expert ids (mo.ids, u32) and weights (mo.wts).
+gen_gpu_moe_route :: proc(m: ^GenModel, cb: vk.CommandBuffer, L: ^GenLayer, M: u32) {
+	a := &m.act
+	mo := &m.moe_act
+	D, nu, ne := m.n_embd, m.n_expert_used, m.n_expert
+	gen_mv(m, cb, L.g_router, a.xn, mo.logit, M)
+	flags := (m.quirks.moe_sigmoid ? u32(1) : 0) | (m.quirks.moe_norm_w ? u32(2) : 0) | (L.has_shexp ? u32(4) : 0)
+	pr := [14]u32{0, ne, nu, D, mo.logit, mo.ids, mo.wts, L.g_exp_bias, flags, 0, 0, 0, 0, f32w(m.quirks.moe_w_scale)}
+	cmd_dispatch(cb, m.ctx, m.p_moe_ops, 1, M, 1, pr[:])
+	cmd_barrier(cb)
+}
+
+// Routed experts (ids already in mo.ids; slot ids when the layer is cached) + shared expert + weighted combine.
+gen_gpu_moe_rest :: proc(m: ^GenModel, cb: vk.CommandBuffer, L: ^GenLayer, M: u32) {
 	a := &m.act
 	mo := &m.moe_act
 	c := m.ctx
 	D, nu, ne := m.n_embd, m.n_expert_used, m.n_expert
 	J := M * nu
 	nff := L.g_e_gate.N
-
-	gen_mv(m, cb, L.g_router, a.xn, mo.logit, M)
 	flags := (m.quirks.moe_sigmoid ? u32(1) : 0) | (m.quirks.moe_norm_w ? u32(2) : 0) | (L.has_shexp ? u32(4) : 0)
-	pr := [14]u32{0, ne, nu, D, mo.logit, mo.ids, mo.wts, L.g_exp_bias, flags, 0, 0, 0, 0, f32w(m.quirks.moe_w_scale)}
-	cmd_dispatch(cb, c, m.p_moe_ops, 1, M, 1, pr[:])
-	cmd_barrier(cb)
 
 	gen_moe_mv(m, cb, L.g_e_gate, L.g_e_stride[0], a.xn, mo.gate, M, false)
 	gen_moe_mv(m, cb, L.g_e_up, L.g_e_stride[1], a.xn, mo.up, M, false)
-	pact := [12]u32{m.quirks.use_geglu ? 3 : 2, mo.gate, mo.up, mo.h, 0xFFFFFFFF, 0xFFFFFFFF, nff, 0, 0, 0, 0, 0}
+	pact := [12]u32{m.quirks.use_geglu ? 3 : 2, mo.gate, mo.up, mo.h, 0xFFFFFFFF, 0xFFFFFFFF, nff, 0, 0, L.clamp_exp > 0 ? 16 : 0, f32w(L.clamp_exp), 0}
 	cmd_dispatch(cb, c, m.p_ops, (nff + 255) / 256, J, 1, pact[:])
 	cmd_barrier(cb)
 	gen_moe_mv(m, cb, L.g_e_down, L.g_e_stride[2], mo.h, mo.yd, M, true)
@@ -326,7 +345,7 @@ gen_gpu_moe :: proc(m: ^GenModel, cb: vk.CommandBuffer, L: ^GenLayer, M: u32) {
 		nffs := L.g_sh_gate.N
 		gen_mv(m, cb, L.g_sh_gate, a.xn, mo.sh_gate, M)
 		gen_mv(m, cb, L.g_sh_up, a.xn, mo.sh_up, M)
-		ps := [12]u32{m.quirks.use_geglu ? 3 : 2, mo.sh_gate, mo.sh_up, mo.sh_h, 0xFFFFFFFF, 0xFFFFFFFF, nffs, 0, 0, 0, 0, 0}
+		ps := [12]u32{m.quirks.use_geglu ? 3 : 2, mo.sh_gate, mo.sh_up, mo.sh_h, 0xFFFFFFFF, 0xFFFFFFFF, nffs, 0, 0, L.clamp_ffn > 0 ? 16 : 0, f32w(L.clamp_ffn), 0}
 		cmd_dispatch(cb, c, m.p_ops, (nffs + 255) / 256, M, 1, ps[:])
 		cmd_barrier(cb)
 		gen_mv(m, cb, L.g_sh_down, mo.sh_h, mo.sh_out, M)

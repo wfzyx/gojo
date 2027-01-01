@@ -746,6 +746,21 @@ cmd_qwen35_serve :: proc(ctx: ^core.VkCtx, a: core.Args) {
 
 Qwen35DFlash2 :: MuseDFlash2
 
+// What the shared DFlash 2 inject / draft procs need from a target model (qwen35, infix-v1): its VRAM tap buffer (interleaved
+// [t][ti][D] f32), the shared embedding / output head (GenMat.byte_off = absolute device address) and a GEMM context.
+DF2Target :: struct {
+	tap_buf:  vk.Buffer,
+	tok_embd: core.GenMat,
+	output:   core.GenMat,
+	p_mv:     core.Pipeline,
+	gemm:     ^core.GemmCtx,
+	n_vocab:  u32,
+}
+
+q35_df2_target :: proc(m: ^Qwen35Model) -> DF2Target {
+	return {tap_buf = m.tap_gpu_buf.buf, tok_embd = m.tok_embd, output = m.output, p_mv = m.p_mv, gemm = &m.gemm, n_vocab = m.n_vocab}
+}
+
 // generic_ops op 4 flags (p3): bit0 = NeoX pairing (i, i + hd/2) [0 = interleaved (2i, 2i+1)], bit1 = skip RoPE (NoPE).
 // DFlash 2 drafters use NeoX RoPE (rope_neox = 1), same as muse_glimmer.odin.
 Q35_DF2_ROPE_FLAGS :: u32(1)
@@ -791,10 +806,10 @@ q35_df2_conv :: proc(df: ^Qwen35DFlash2, cb: vk.CommandBuffer, x_off, y_off, bas
 
 // Record: taps[off_tok .. off_tok + M) -> fc -> enc norm -> per-layer K/V (NeoX RoPE) appended to the drafter context KV.
 @(private = "file")
-q35_df2_record_inject :: proc(df: ^Qwen35DFlash2, m: ^Qwen35Model, cb: vk.CommandBuffer, off_tok, M: u32) {
+q35_df2_record_inject :: proc(df: ^Qwen35DFlash2, m: ^DF2Target, cb: vk.CommandBuffer, off_tok, M: u32) {
 	tap_w := df.fc.K
 	up := vk.BufferCopy{srcOffset = vk.DeviceSize(off_tok * tap_w * 4), dstOffset = vk.DeviceSize(df.a_tap * 4), size = vk.DeviceSize(M * tap_w * 4)}
-	vk.CmdCopyBuffer(cb, m.tap_gpu_buf.buf, df.acts.buf, 1, &up)
+	vk.CmdCopyBuffer(cb, m.tap_buf, df.acts.buf, 1, &up)
 	ub := vk.MemoryBarrier{sType = .MEMORY_BARRIER, srcAccessMask = {.TRANSFER_WRITE}, dstAccessMask = {.SHADER_READ}}
 	vk.CmdPipelineBarrier(cb, {.TRANSFER}, {.COMPUTE_SHADER}, {}, 1, &ub, 0, nil, 0, nil)
 
@@ -818,7 +833,7 @@ q35_df2_record_inject :: proc(df: ^Qwen35DFlash2, m: ^Qwen35Model, cb: vk.Comman
 }
 
 // Standalone inject of the first n_tok taps of the target's tap buffer (prefill chunks), B tokens per submit.
-qwen35_dflash2_inject :: proc(df: ^Qwen35DFlash2, m: ^Qwen35Model, n_tok: int) {
+qwen35_dflash2_inject :: proc(df: ^Qwen35DFlash2, m: ^DF2Target, n_tok: int) {
 	core.vk_bind_buffers(df.ctx, {&df.weights, &df.acts, &df.kvbuf, &df.params, &df.io})
 	B := int(df.block_size)
 	for off := 0; off < n_tok; off += B {
@@ -848,7 +863,7 @@ q35_dq8_row :: proc(base: [^]u8, row, K: int, dst: []f32) {
 
 // ONE submit: inject n_inj accepted taps, draft a block (anchor + B-1 masks), shared-head logits for rows 1..B-1 and
 // selector gates; then the CPU rank-R selector walk picks out_draft (top-K of the logits + predecessor/successor bias).
-qwen35_dflash2_inject_and_draft :: proc(df: ^Qwen35DFlash2, m: ^Qwen35Model, n_inj: int, anchor_tok: i32, out_draft: []i32) -> (n_out: int) {
+qwen35_dflash2_inject_and_draft :: proc(df: ^Qwen35DFlash2, m: ^DF2Target, n_inj: int, anchor_tok: i32, out_draft: []i32) -> (n_out: int) {
 	c := df.ctx
 	core.vk_bind_buffers(c, {&df.weights, &df.acts, &df.kvbuf, &df.params, &df.io})
 	B := df.block_size
@@ -945,8 +960,8 @@ qwen35_dflash2_inject_and_draft :: proc(df: ^Qwen35DFlash2, m: ^Qwen35Model, n_i
 	q35_df2_mm(df, cb, df.sel_hidden, df.a_gate, B)
 	core.cmd_barrier(cb)
 	M_lm := B - 1
-	core.gemm_mat_prep(&m.gemm, cb, m.output, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, M_lm)
-	core.gemm_mat(&m.gemm, cb, m.output, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, df.a_logits, M_lm)
+	core.gemm_mat_prep(m.gemm, cb, m.output, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, M_lm)
+	core.gemm_mat(m.gemm, cb, m.output, df.a_xn + df.n_embd, df.a_xq, df.a_xd, df.a_xs, df.a_logits, M_lm)
 	core.cmd_barrier(cb)
 
 	gate_bytes := vk.DeviceSize(B * df.selector_rank * 4)
@@ -1021,13 +1036,14 @@ qwen35_dflash2_generate :: proc(m: ^Qwen35Model, a: core.Args, prompt: []i32) {
 	if !qwen35_dflash2_load(&df, m, a.draft_model, a.draft_p_min) do return
 	defer qwen35_dflash2_destroy(&df)
 	qwen35_enable_taps(m, df.target_layers[:])
+	tgt := q35_df2_target(m)
 
 	t0 := time.tick_now()
 	tok: i32 = 0
 	for off := 0; off < len(prompt); off += int(m.ubatch) {
 		end := min(off + int(m.ubatch), len(prompt))
 		tok = qwen35_forward_tokens(m, prompt[off:end])[0]
-		qwen35_dflash2_inject(&df, m, end - off)
+		qwen35_dflash2_inject(&df, &tgt, end - off)
 	}
 	pf_ms := time.duration_milliseconds(time.tick_since(t0))
 
@@ -1046,7 +1062,7 @@ qwen35_dflash2_generate :: proc(m: ^Qwen35Model, a: core.Args, prompt: []i32) {
 	for len(out_toks) < a.n_gen {
 		free_all(context.temp_allocator)
 		td0 := time.tick_now()
-		k := qwen35_dflash2_inject_and_draft(&df, m, pending_inj, tok, draft_buf[:])
+		k := qwen35_dflash2_inject_and_draft(&df, &tgt, pending_inj, tok, draft_buf[:])
 		draft_ms += time.duration_milliseconds(time.tick_since(td0))
 		rem := a.n_gen - len(out_toks)
 		if a.draft > 0 && k > a.draft do k = a.draft

@@ -21,7 +21,17 @@ layout(push_constant) uniform PC {
     uint  swa_win;    // 0 = full causal
     float scale;      // 1 / sqrt(hd)
     float softcap;    // 0.0 = disabled
+#ifdef V2
+    uint  hd_v;       // V / output head width (may differ from hd = key width)
+    uint  sink_off;   // f32 offset in w_f32[] of the per-head learnable attention sinks [n_head] (0xFFFFFFFF = none)
+#endif
 };
+
+#ifdef V2
+#define HDV hd_v
+#else
+#define HDV hd
+#endif
 
 shared float s_red[4];
 shared float s_q[512]; // supports head_dim up to 512
@@ -43,6 +53,7 @@ void main() {
     uint end_pos = bidir ? (p_pos + gl_NumWorkGroups.y - 1u) : cur_pos;
     uint start = (swa != 0u && end_pos >= swa) ? (end_pos - swa + 1u) : 0u;
     uint kv_row_stride = n_kv * hd;
+    uint v_row_stride = n_kv * HDV;
 
     float m = -1e30;
     float l = 0.0;
@@ -74,21 +85,32 @@ void main() {
         l = l * alpha + p;
         m = m_new;
 
-        uint vbase = v_off + slot * kv_row_stride + kvh * hd;
+        uint vbase = v_off + slot * v_row_stride + kvh * HDV;
         for (uint r = 0u; r < 8u; r++) {
             uint i = tid + r * 64u;
-            if (i < hd) acc[r] = acc[r] * alpha + p * float(kv[vbase + i]);
+            if (i < HDV) acc[r] = acc[r] * alpha + p * float(kv[vbase + i]);
         }
     }
 
+#ifdef V2
+    if (sink_off != 0xFFFFFFFFu) {
+        // SoftmaxOne / learnable sink: one extra logit in the softmax denominator, contributes 0 to the value sum
+        float sk = w_f32[sink_off + h];
+        float m_new = max(m, sk);
+        float alpha = exp(m - m_new);
+        l = l * alpha + exp(sk - m_new);
+        for (uint r = 0u; r < 8u; r++) acc[r] *= alpha;
+        m = m_new;
+    }
+#endif
     float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
     float gate = 1.0;
     if (gate_off != 0xFFFFFFFFu) {
         gate = sigmoid_f(act[gate_off + t * gate_stride + h]);
     }
-    uint obase = out_off + t * (n_head * hd) + h * hd;
+    uint obase = out_off + t * (n_head * HDV) + h * HDV;
     for (uint r = 0u; r < 8u; r++) {
         uint i = tid + r * 64u;
-        if (i < hd) act[obase + i] = acc[r] * inv_l * gate;
+        if (i < HDV) act[obase + i] = acc[r] * inv_l * gate;
     }
 }

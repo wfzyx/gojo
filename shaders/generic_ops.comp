@@ -90,6 +90,7 @@ void main() {
         if (idx < p0) {
             float g = act[a_off + t * p0 + idx];
             float u = act[b_off + t * p0 + idx];
+            if ((p3 & 16u) != 0u && f0 > 0.0) { g = min(g, f0); u = clamp(u, -f0, f0); } // SwiGLU clamp (InfiX-V1)
             float y = (op == 2u ? silu(g) : gelu_tanh(g)) * u;
             act[c_off + t * p0 + idx] = y;
             if ((p3 & 4u) != 0u) act_h[p2 + t * p0 + idx] = float16_t(clamp(y, -65504.0, 65504.0)); // fused to_f16 at p2
@@ -112,7 +113,8 @@ void main() {
         uint hd = p2;
         uint st = (p1 != 0u) ? p1 : (n_heads * hd);
         uint base = a_off + t * st + h * hd;
-        uint half_d = hd >> 1u;
+        uint rot = ((p3 & 16u) != 0u) ? c_off : hd; // bit 4: c_off = rotary dims (partial RoPE; the norm still spans hd)
+        uint half_d = rot >> 1u;
 
         // Optional per-head RMSNorm
         if (w_off != 0xFFFFFFFFu) {
@@ -142,7 +144,7 @@ void main() {
             uint pos = (p3 & 8u) != 0u ? uint(p_tokens[p_aux + t]) : (p_pos + t); // bit 3: per-row absolute positions (batched agents)
             bool neox = (p3 & 1u) != 0u;
             for (uint i = tid; i < half_d; i += 256u) {
-                float freq = pow(f0, -float(2u * i) / float(hd));
+                float freq = pow(f0, -float(2u * i) / float(rot));
                 if (w2_off != 0xFFFFFFFFu) freq /= w_f32[w2_off + i];
                 float ang = float(pos) * freq;
                 float cs = cos(ang);
@@ -207,6 +209,18 @@ void main() {
             if (T > 0u) act[st_base + T - 1u] = bx;
             act[c_off + t * D + d] = C * y;
         }
+        return;
+    }
+
+    if (op == 9u) {
+        // K / V store into the F16 KV ring with independent K and V widths (per-layer head_dim_k != head_dim_v).
+        // a_off = K act [M, p0], b_off = V act [M, p1], c_off = k_off in kv[], w_off = v_off in kv[], p0 = n_kv*hd_k, p1 = n_kv*hd_v, p2 = kv_cap
+        // Dispatch ((max(p0, p1) + 255)/256, M, 1)
+        uint t = gl_WorkGroupID.y;
+        uint idx = gl_WorkGroupID.x * 256u + tid;
+        uint slot = (p_pos + t) % p2;
+        if (idx < p0) kv[c_off + slot * p0 + idx] = float16_t(act[a_off + t * p0 + idx]);
+        if (idx < p1) kv[w_off + slot * p1 + idx] = float16_t(act[b_off + t * p1 + idx]);
         return;
     }
 

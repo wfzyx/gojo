@@ -30,6 +30,7 @@ SPV_GPTQ_MV  :: #load("../../build/shaders/gptq_mv.spv")
 SPV_NQ_MV    :: #load("../../build/shaders/nanoquant_mv.spv")
 SPV_GEN_OPS  :: #load("../../build/shaders/generic_ops.spv")
 SPV_GEN_ATTN :: #load("../../build/shaders/generic_attn.spv")
+SPV_GEN_ATTN_V2 :: #load("../../build/shaders/generic_attn_v2.spv")
 SPV_QWEN35_GDN      :: #load("../../build/shaders/qwen35_gdn.spv")
 SPV_QWEN35_GDN_CONV :: #load("../../build/shaders/qwen35_gdn_conv.spv")
 SPV_QWEN35_OPS      :: #load("../../build/shaders/qwen35_ops.spv")
@@ -90,6 +91,15 @@ GenLayer :: struct {
 	// attention
 	wq, wk, wv, wo: GenMat,
 	wgate:          GenMat, // optional attention output gate (N == 0 if none)
+	// Per-layer attention geometry (ext_attn archs such as infix-v1; every other arch: the GenModel-wide values)
+	n_head, n_kv:   u32,
+	hd_k, hd_v:     u32,    // key / value head width (q_norm / k_norm span hd_k)
+	rot_dim:        u32,    // rotary dims (NeoX / GPT-J pairs over the first rot_dim of hd_k; the rest passes through)
+	rope_base:      f32,    // RoPE theta of this layer
+	sinks:          u32,    // f32 offset in weights of the learnable attention sinks [n_head] (0xFFFFFFFF = none)
+	h_sinks:        []f32,  // host copy (CPU-resident layers)
+	clamp_exp:      f32,    // SwiGLU clamp of the routed experts (0 = off)
+	clamp_ffn:      f32,    // SwiGLU clamp of the dense FFN / shared expert (0 = off)
 	q_norm, k_norm: u32,    // 0xFFFFFFFF if none
 	k_off, v_off:   u32,    // f16 offsets in kvbuf
 	kv_cap:         u32,
@@ -118,6 +128,8 @@ GenLayer :: struct {
 	h_shexp_inp:    GenMat, // optional sigmoid gate on shared expert
 	// GPU routed MoE (generic_gpu.odin): router + fused expert tensors live in VRAM (byte_off relative to GenModel.w_bda)
 	moe_gpu:        bool,
+	moe_cache:      bool,   // routed experts in the mmap'd GGUF, hot experts cached in this layer's VRAM slab (generic_ecache.odin)
+	ec:             ^GenECache,
 	g_router:       GenMat,
 	g_exp_bias:     u32,    // f32 offset in weights (0xFFFFFFFF = none)
 	g_e_gate, g_e_up, g_e_down: GenMat, // whole [n_expert, N, K] tensors; N / K are per expert
@@ -174,11 +186,17 @@ GenModel :: struct {
 	has_mla:      bool,
 	has_gdn:      bool,
 	quirks:       GenQuirks,
+	mx_exact:     bool,    // GOJO_MXFP4_EXACT=1: MXFP4 matmuls read f32 activations (generic_mv dequant) instead of Q8_1 dp4a
+	ext_attn:     bool,    // per-layer head geometry / partial RoPE / attention sinks (infix-v1): generic_attn_v2 + per-layer fields
+	p_attn2:      Pipeline,
 	rope_freqs:   u32, // 0xFFFFFFFF if none
 	h_rope_freqs: []f32,
 	n_gpu:        u32, // layers [0 .. n_gpu - 1] on GPU; [n_gpu .. n_layer - 1] on CPU (dense layer-split)
 	cap:          Buffer, // fw-extract: host-visible [n_layer, n_embd] f32 residual of the last token after each layer
 	cap_on:       bool,   // fw-extract: record `cap` during generic_forward (off by default: zero cost)
+	ec_up:        Uploader, // hot-expert cache miss uploads (generic_ecache.odin)
+	tap_layers:   []int,  // DFlash 2 taps: the pre-layer residual of these (GPU-resident) layers is copied into tap_buf
+	tap_buf:      Buffer, // .Device, interleaved [t][ti][n_embd] f32 (t < ubatch); empty unless generic_enable_taps
 	cpu_threads:  i32,
 	tok_embd:     GenMat,
 	output_norm:  u32,
@@ -380,7 +398,7 @@ gen_host_mat :: proc(t: ^GGUF_Tensor, bias: ^GGUF_Tensor = nil) -> GenMat {
 gen_load_moe_experts :: proc(g: ^GGUF_File, il: int, n_exp: u32, L: ^GenLayer) {
 	tn :: proc(il: int, s: string) -> string {return fmt.tprintf("blk.%d.%s", il, s)}
 	L.h_router = gen_host_mat(gguf_tensor(g, tn(il, "ffn_gate_inp.weight")))
-	if bt := gen_opt_t(g, tn(il, "exp_probs_b.bias")); bt != nil do L.h_exp_bias = gen_tensor_to_f32(bt)
+	if bt := gen_exp_bias_t(g, il); bt != nil do L.h_exp_bias = gen_tensor_to_f32(bt)
 	L.h_exp_gate = make([]GenMat, n_exp)
 	L.h_exp_up = make([]GenMat, n_exp)
 	L.h_exp_down = make([]GenMat, n_exp)
@@ -425,7 +443,7 @@ gen_detect_quirks :: proc(g: ^GGUF_File, arch: string, n_embd: u32, rope_base: f
 	q.swa_rope_base = f32(gguf_f_opt(g, ak(arch, "rope.freq_base_swa"), arch == "lfm3" ? 10000.0 : f64(rope_base)))
 	q.rope_neox     = arch != "llama" && arch != "mistral" && arch != "gptj" && arch != "falcon" && !is_muse
 	q.use_geglu     = is_gemma
-	q.moe_sigmoid   = gguf_u_opt(g, ak(arch, "expert_gating_func"), 1) == 2
+	q.moe_sigmoid   = gguf_u_opt(g, ak(arch, "expert_gating_func"), 1) == 2 || gen_is_infix(arch) // infix-v1 GGUFs carry no gating key: sigmoid + selection-only bias
 	q.moe_w_scale   = f32(gguf_f_opt(g, ak(arch, "expert_weights_scale"), 1.0))
 	q.moe_norm_w    = true
 	if v, ok := g.kv[ak(arch, "expert_weights_norm")]; ok {
@@ -490,6 +508,7 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 				else do L.q_norm = 0xFFFFFFFF
 				if t := gen_opt_t(g, tn(il, "attn_k_norm.weight")); t != nil do L.k_norm = gen_pk_f32(p, t, dry)
 				else do L.k_norm = 0xFFFFFFFF
+				if t := gen_opt_t(g, tn(il, "attn_sinks.weight")); t != nil do L.sinks = gen_pk_f32(p, t, dry)
 				if b := gen_opt_t(g, tn(il, "attn_q.bias")); b != nil do L.wq.bias_off = gen_pk_f32(p, b, dry)
 				else do L.wq.bias_off = 0xFFFFFFFF
 				if b := gen_opt_t(g, tn(il, "attn_k.bias")); b != nil do L.wk.bias_off = gen_pk_f32(p, b, dry)
@@ -501,7 +520,7 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 			}
 		}
 		if L.is_mla && L.mla.gpu do gen_gpu_pack_mla_norms(m, p, il, L, dry)
-		if L.is_moe && L.moe_gpu do gen_gpu_pack_moe_norms(m, p, il, L, dry)
+		if L.is_moe && (L.moe_gpu || L.moe_cache) do gen_gpu_pack_moe_norms(m, p, il, L, dry)
 	}
 	freeweights_pack(&m.fw, p, dry)
 	if !dry do uploader_flush(m.ctx, &p.up)
@@ -552,6 +571,9 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 				L.ffn_down = gen_pk_proj(p, gguf_tensor(g, tn(il, "ffn_down.weight")), dry)
 			} else if L.moe_gpu {
 				gen_gpu_pack_moe(m, p, il, L, dry)
+			} else if L.moe_cache {
+				gen_gpu_pack_moe(m, p, il, L, dry, cached = true)
+				if !dry {gen_ecache_init(m, il, L); gen_load_moe_experts(g, il, m.n_expert, L)} // host mats: CPU fallback for oversized steps
 			} else if !dry {
 				gen_load_moe_experts(g, il, m.n_expert, L)
 			}
@@ -585,6 +607,7 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 				if gt := gen_opt_t(g, tn(il, "attn_gate.weight")); gt != nil do L.wgate = gen_host_mat(gt)
 				if t := gen_opt_t(g, tn(il, "attn_q_norm.weight")); t != nil do L.h_q_norm = gen_tensor_to_f32(t)
 				if t := gen_opt_t(g, tn(il, "attn_k_norm.weight")); t != nil do L.h_k_norm = gen_tensor_to_f32(t)
+				if t := gen_opt_t(g, tn(il, "attn_sinks.weight")); t != nil do L.h_sinks = gen_tensor_to_f32(t)
 			}
 			if !L.is_moe {
 				L.ffn_gate = gen_host_mat(gguf_tensor(g, tn(il, "ffn_gate.weight")))
@@ -594,6 +617,97 @@ gen_load_weights :: proc(m: ^GenModel, p: ^Packer, dry: bool) {
 				gen_load_moe_experts(g, il, m.n_expert, L)
 			}
 		}
+	}
+}
+
+// Per-layer u32 GGUF key: scalar => replicated, array => element per layer, missing => `def`.
+gen_u32_per_layer :: proc(g: ^GGUF_File, key: string, n_layer: u32, def: u32) -> []u32 {
+	out := make([]u32, n_layer)
+	for i in 0 ..< int(n_layer) do out[i] = def
+	v, ok := g.kv[key]
+	if !ok do return out
+	#partial switch x in v {
+	case u64: for i in 0 ..< int(n_layer) do out[i] = u32(x)
+	case i64: for i in 0 ..< int(n_layer) do out[i] = u32(x)
+	case []GGUF_Value: for i in 0 ..< min(len(x), int(n_layer)) do out[i] = u32(gv_int(x[i]))
+	}
+	return out
+}
+
+// Per-layer f32 GGUF key (scalar => replicated, array => per layer, missing => `def`).
+gen_f32_per_layer :: proc(g: ^GGUF_File, key: string, n_layer: u32, def: f32) -> []f32 {
+	out := make([]f32, n_layer)
+	for i in 0 ..< int(n_layer) do out[i] = def
+	v, ok := g.kv[key]
+	if !ok do return out
+	fv :: proc(v: GGUF_Value, def: f32) -> f32 {
+		#partial switch x in v {
+		case f64: return f32(x)
+		case u64: return f32(x)
+		case i64: return f32(x)
+		}
+		return def
+	}
+	#partial switch x in v {
+	case []GGUF_Value: for i in 0 ..< min(len(x), int(n_layer)) do out[i] = fv(x[i], def)
+	case:              for i in 0 ..< int(n_layer) do out[i] = fv(v, def)
+	}
+	return out
+}
+
+// MoE router selection-bias tensor: llama.cpp writes blk.N.exp_probs_b.bias; blk.N.ffn_exp_probs_b.bias is accepted as an alias.
+gen_exp_bias_t :: proc(g: ^GGUF_File, il: int) -> ^GGUF_Tensor {
+	if t := gen_opt_t(g, fmt.tprintf("blk.%d.exp_probs_b.bias", il)); t != nil do return t
+	return gen_opt_t(g, fmt.tprintf("blk.%d.ffn_exp_probs_b.bias", il))
+}
+
+gen_is_infix :: proc(arch: string) -> bool {return arch == "infix-v1" || arch == "infix_v1"}
+
+// Fill the per-layer attention geometry of every layer.  Non-infix archs get the model-wide values (identical math to the
+// pre-per-layer code); infix-v1 reads key_length[_swa] / value_length[_swa] / rope.dimension_count[_swa] / head_count[_kv] arrays.
+gen_setup_attn_geometry :: proc(m: ^GenModel, n_head_l: []u32) {
+	g := &m.gguf
+	ak :: proc(arch, k: string) -> string {return fmt.tprintf("%s.%s", arch, k)}
+	n_kv_l := gen_u32_per_layer(g, ak(m.arch, "attention.head_count_kv"), m.n_layer, m.n_kv)
+	defer delete(n_kv_l)
+	infix := gen_is_infix(m.arch)
+	hk := u32(gguf_u_opt(g, ak(m.arch, "attention.key_length"), u64(m.hd)))
+	hk_swa := u32(gguf_u_opt(g, ak(m.arch, "attention.key_length_swa"), u64(hk)))
+	hv := u32(gguf_u_opt(g, ak(m.arch, "attention.value_length"), u64(hk)))
+	hv_swa := u32(gguf_u_opt(g, ak(m.arch, "attention.value_length_swa"), u64(hv)))
+	rot := u32(gguf_u_opt(g, ak(m.arch, "rope.dimension_count"), u64(hk)))
+	rot_swa := u32(gguf_u_opt(g, ak(m.arch, "rope.dimension_count_swa"), u64(rot)))
+	clamp_exp := gen_f32_per_layer(g, ak(m.arch, "swiglu_clamp_exp"), m.n_layer, 0)
+	clamp_shx := gen_f32_per_layer(g, ak(m.arch, "swiglu_clamp_shexp"), m.n_layer, 0)
+	defer delete(clamp_exp)
+	defer delete(clamp_shx)
+	if infix {
+		m.hd, m.n_kv = 0, 0
+	}
+	for il in 0 ..< int(m.n_layer) {
+		L := &m.layers[il]
+		swa := L.is_swa && m.swa_window > 0
+		L.n_head = n_head_l[il]
+		L.n_kv = (L.is_attn && n_kv_l[il] > 0) ? n_kv_l[il] : m.n_kv
+		L.hd_k, L.hd_v, L.rot_dim = m.hd, m.hd, m.hd
+		L.rope_base = swa ? m.quirks.swa_rope_base : m.rope_base
+		L.sinks = 0xFFFFFFFF
+		if infix {
+			L.hd_k = swa ? hk_swa : hk
+			L.hd_v = swa ? hv_swa : hv
+			L.rot_dim = min(swa ? rot_swa : rot, L.hd_k)
+			L.clamp_exp, L.clamp_ffn = clamp_exp[il], clamp_shx[il]
+			if L.is_attn {
+				m.hd = max(m.hd, max(L.hd_k, L.hd_v))
+				m.n_kv = max(m.n_kv, L.n_kv)
+			}
+		}
+	}
+	if infix {
+		m.ext_attn = true
+	} else {
+		for &L in m.layers do if L.is_attn && (L.n_head != m.n_head || L.n_kv != m.n_kv) do m.ext_attn = true
+		for &L in m.layers do L.n_kv = L.is_attn ? L.n_kv : m.n_kv
 	}
 }
 
@@ -618,7 +732,10 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 
 	m.n_embd = u32(gguf_u(g, ak(m.arch, "embedding_length")))
 	m.n_layer = u32(gguf_u(g, ak(m.arch, "block_count")))
-	m.n_head = u32(gguf_u(g, ak(m.arch, "attention.head_count")))
+	n_head_l := gen_u32_per_layer(g, ak(m.arch, "attention.head_count"), m.n_layer, 0)
+	defer delete(n_head_l)
+	for v in n_head_l do m.n_head = max(m.n_head, v)
+	if m.n_head == 0 do fmt.panicf("generic: missing gguf key %s", ak(m.arch, "attention.head_count"))
 	m.n_ff = u32(gguf_u_opt(g, ak(m.arch, "feed_forward_length"), 0))
 	if m.n_ff == 0 {
 		if gt := gen_opt_t(g, "blk.0.ffn_gate.weight"); gt != nil do m.n_ff = u32(gt.dims[1])
@@ -694,6 +811,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	}
 
 	m.hd = u32(gguf_u_opt(g, ak(m.arch, "attention.key_length"), u64(m.n_embd / m.n_head)))
+	gen_setup_attn_geometry(m, n_head_l)
 	m.n_vocab = u32(gguf_tensor(g, "token_embd.weight").dims[1])
 	m.n_ctx = n_ctx
 	m.ubatch = min(ubatch, m.ubatch_cap > 0 ? m.ubatch_cap : 64) // keep generic activation memory modest
@@ -752,7 +870,8 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	}
 
 	gen_gpu_plan(m)
-	m.gemm_mx = !m.use_gemm && gen_has_mxfp4(g)
+	m.mx_exact = gen_env_on("GOJO_MXFP4_EXACT")
+	m.gemm_mx = !m.use_gemm && !m.mx_exact && gen_has_mxfp4(g)
 	
 	freeweights_init(&m.fw, path, g, m.arch, m.n_embd, m.n_layer)
 
@@ -788,6 +907,10 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	if hkv_req.enabled && !m.pp_stage {
 		m.hkv_cfg = hkv_make_cfg(hkv_req.budget, hkv_req.refresh, hkv_req.dir)
 		hkv_ok = hkv_eligible(m, n_ctx)
+		if hkv_ok && m.ext_attn {
+			fmt.eprintln("hkv: --horizon-kv does not support per-layer attention geometry (ext_attn archs); using full KV")
+			hkv_ok = false
+		}
 	}
 	kvo: u32 = 0
 	for &L in m.layers {
@@ -798,16 +921,16 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 			if L.on_gpu && L.mla.gpu {L.mla.lat_off = kvo; kvo += n_ctx * (m.kv_lora_rank + m.qk_rope_hd)}
 		} else if L.is_attn {
 			L.kv_cap = (L.is_swa && m.swa_window > 0) ? min(m.swa_window + m.ubatch, n_ctx) : n_ctx
-			if hkv_ok && L.on_gpu && !(L.is_swa && m.swa_window > 0) {
+			if hkv_ok && !m.ext_attn && L.on_gpu && !(L.is_swa && m.swa_window > 0) {
 				L.hkv_on = true
 				L.kv_cap = u32(m.hkv_cfg.budget)
 			}
 			if L.on_gpu {
-				L.k_off = kvo; kvo += L.kv_cap * m.n_kv * m.hd
-				L.v_off = kvo; kvo += L.kv_cap * m.n_kv * m.hd
+				L.k_off = kvo; kvo += L.kv_cap * L.n_kv * L.hd_k
+				L.v_off = kvo; kvo += L.kv_cap * L.n_kv * L.hd_v
 			} else {
-				L.h_k_cache = make([]f16, L.kv_cap * m.n_kv * m.hd)
-				L.h_v_cache = make([]f16, L.kv_cap * m.n_kv * m.hd)
+				L.h_k_cache = make([]f16, L.kv_cap * L.n_kv * L.hd_k)
+				L.h_v_cache = make([]f16, L.kv_cap * L.n_kv * L.hd_v)
 			}
 		} else if !L.on_gpu && m.l_cache > 1 {
 			L.h_sc_state = make([]f32, m.n_embd * (m.l_cache - 1))
@@ -898,6 +1021,7 @@ generic_load :: proc(m: ^GenModel, ctx: ^VkCtx, path: string, n_ctx: u32, ubatch
 	if m.qx_nq > 0 do m.p_nq = pipeline_create(ctx, "nanoquant_mv", SPV_NQ_MV)
 	m.p_ops = pipeline_create(ctx, "generic_ops", SPV_GEN_OPS)
 	m.p_attn = pipeline_create(ctx, "generic_attn", SPV_GEN_ATTN)
+	if m.ext_attn do m.p_attn2 = pipeline_create(ctx, "generic_attn_v2", SPV_GEN_ATTN_V2)
 	gen_gpu_make_pipes(m)
 	gen_tune_init(m, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io})
 	freeweights_pipeline(&m.fw, ctx)
@@ -1056,7 +1180,7 @@ gen_mv_base :: proc(m: ^GenModel, cb: vk.CommandBuffer, W: GenMat, x_off, y_off,
 			return
 		}
 	}
-	if (m.use_gemm || (W.type == .MXFP4 && m.gemm.has_mxfp4)) && mode == 0 && scale == 1.0 && W.host_w == nil && W.bias_off == 0xFFFFFFFF {
+	if ((m.use_gemm && !(m.mx_exact && W.type == .MXFP4)) || (W.type == .MXFP4 && m.gemm.has_mxfp4 && !m.mx_exact)) && mode == 0 && scale == 1.0 && W.host_w == nil && W.bias_off == 0xFFFFFFFF {
 		Wa := W
 		Wa.byte_off = addr
 		gemm_mat_prep(&m.gemm, cb, Wa, x_off, m.xq, m.xd, m.xs, M)
@@ -1106,8 +1230,9 @@ cpu_rmsnorm :: proc(x, y, w: []f32, D, M: int, eps: f32, add_x: []f32 = nil) {
 	}
 }
 
-cpu_rope :: proc(buf: []f32, norm_w, rope_freqs: []f32, n_heads, hd, M, pos0: int, neox: bool, use_rope: bool, base, eps: f32) {
-	half_d := hd / 2
+cpu_rope :: proc(buf: []f32, norm_w, rope_freqs: []f32, n_heads, hd, M, pos0: int, neox: bool, use_rope: bool, base, eps: f32, rot := 0) {
+	rd := rot > 0 ? rot : hd // rotary dims (partial RoPE: the tail of the head passes through)
+	half_d := rd / 2
 	for t in 0 ..< M {
 		pos := pos0 + t
 		for h in 0 ..< n_heads {
@@ -1120,7 +1245,7 @@ cpu_rope :: proc(buf: []f32, norm_w, rope_freqs: []f32, n_heads, hd, M, pos0: in
 			}
 			if !use_rope do continue
 			for i in 0 ..< half_d {
-				freq := math.pow(f64(base), -f64(2 * i) / f64(hd))
+				freq := math.pow(f64(base), -f64(2 * i) / f64(rd))
 				if len(rope_freqs) > 0 do freq /= f64(rope_freqs[i])
 				ang := f64(pos) * freq
 				cs := f32(math.cos(ang))
@@ -1198,8 +1323,10 @@ gen_cpu_moe_ffn :: proc(m: ^GenModel, L: ^GenLayer, x_in, y_out: []f32, M: int) 
 			cpu_mm(m, L.h_exp_up[e], xt, m.hfu[:nff], 1)
 			for i in 0 ..< nff {
 				g := m.hfg[i]
+				u := m.hfu[i]
+				if L.clamp_exp > 0 {g = min(g, L.clamp_exp); u = clamp(u, -L.clamp_exp, L.clamp_exp)}
 				act := m.quirks.use_geglu ? (0.5 * g * (1.0 + f32(math.tanh(0.7978845608 * f64(g + 0.044715 * g * g * g))))) : (g / (1.0 + math.exp(-g)))
-				m.hfh[i] = act * m.hfu[i]
+				m.hfh[i] = act * u
 			}
 			cpu_mm(m, L.h_exp_down[e], m.hfh[:nff], m.heout[:D], 1)
 			for i in 0 ..< D do yt[i] += w * m.heout[i]
@@ -1212,8 +1339,10 @@ gen_cpu_moe_ffn :: proc(m: ^GenModel, L: ^GenLayer, x_in, y_out: []f32, M: int) 
 			cpu_mm(m, L.h_shexp_up, xt, m.hfu[:nff], 1)
 			for i in 0 ..< nff {
 				g := m.hfg[i]
+				u := m.hfu[i]
+				if L.clamp_ffn > 0 {g = min(g, L.clamp_ffn); u = clamp(u, -L.clamp_ffn, L.clamp_ffn)}
 				act := m.quirks.use_geglu ? (0.5 * g * (1.0 + f32(math.tanh(0.7978845608 * f64(g + 0.044715 * g * g * g))))) : (g / (1.0 + math.exp(-g)))
-				m.hfh[i] = act * m.hfu[i]
+				m.hfh[i] = act * u
 			}
 			cpu_mm(m, L.h_shexp_down, m.hfh[:nff], m.heout[:D], 1)
 			sh_w: f32 = 1.0
@@ -1262,25 +1391,25 @@ gen_cpu_layer :: proc(m: ^GenModel, il: int, M: int) {
 		cpu_mm(m, L.wv, m.hxn, m.hv, u32(M))
 		if L.wgate.N > 0 do cpu_mm(m, L.wgate, m.hxn, m.hagate, u32(M))
 
-		base := (L.is_swa && m.swa_window > 0) ? m.quirks.swa_rope_base : m.rope_base
+		base := L.rope_base
 		rf: []f32 = (L.is_swa && m.swa_window > 0) ? nil : m.h_rope_freqs
-		nh, nkv, hd := int(m.n_head), int(m.n_kv), int(m.hd)
-		cpu_rope(m.hq, L.h_q_norm, rf, nh, hd, M, int(m.pos), m.quirks.rope_neox, L.use_rope, base, m.eps)
-		cpu_rope(m.hk, L.h_k_norm, rf, nkv, hd, M, int(m.pos), m.quirks.rope_neox, L.use_rope, base, m.eps)
+		nh, nkv, hd, hdv := int(L.n_head), int(L.n_kv), int(L.hd_k), int(L.hd_v)
+		rot := m.ext_attn ? int(L.rot_dim) : 0
+		cpu_rope(m.hq, L.h_q_norm, rf, nh, hd, M, int(m.pos), m.quirks.rope_neox, L.use_rope, base, m.eps, rot)
+		cpu_rope(m.hk, L.h_k_norm, rf, nkv, hd, M, int(m.pos), m.quirks.rope_neox, L.use_rope, base, m.eps, rot)
 
 		kv_row := nkv * hd
+		kv_row_v := nkv * hdv
 		kv_cap := int(L.kv_cap)
 		for t in 0 ..< M {
 			slot := (int(m.pos) + t) % kv_cap
-			for i in 0 ..< kv_row {
-				L.h_k_cache[slot * kv_row + i] = f16(m.hk[t * kv_row + i])
-				L.h_v_cache[slot * kv_row + i] = f16(m.hv[t * kv_row + i])
-			}
+			for i in 0 ..< kv_row do L.h_k_cache[slot * kv_row + i] = f16(m.hk[t * kv_row + i])
+			for i in 0 ..< kv_row_v do L.h_v_cache[slot * kv_row_v + i] = f16(m.hv[t * kv_row_v + i])
 		}
 
 		scale := f32(1.0 / math.sqrt(f64(hd)))
 		swa := L.is_swa ? int(m.swa_window) : 0
-		acc := make([]f32, hd, context.temp_allocator)
+		acc := make([]f32, hdv, context.temp_allocator)
 		for t in 0 ..< M {
 			end_pos := m.quirks.is_bidirectional ? (int(m.pos) + M - 1) : (int(m.pos) + t)
 			start := (swa > 0 && end_pos >= swa) ? (end_pos - swa + 1) : 0
@@ -1293,7 +1422,7 @@ gen_cpu_layer :: proc(m: ^GenModel, il: int, M: int) {
 				for s in start ..= end_pos {
 					slot := s % kv_cap
 					krow := L.h_k_cache[slot * kv_row + kvh * hd:slot * kv_row + (kvh + 1) * hd]
-					vrow := L.h_v_cache[slot * kv_row + kvh * hd:slot * kv_row + (kvh + 1) * hd]
+					vrow := L.h_v_cache[slot * kv_row_v + kvh * hdv:slot * kv_row_v + (kvh + 1) * hdv]
 					dot: f32 = 0
 					for i in 0 ..< hd do dot += qrow[i] * f32(krow[i])
 					sc := dot * scale
@@ -1303,17 +1432,25 @@ gen_cpu_layer :: proc(m: ^GenModel, il: int, M: int) {
 					pv := math.exp(sc - m_new)
 					lv = lv * alpha + pv
 					mv = m_new
-					for i in 0 ..< hd do acc[i] = acc[i] * alpha + pv * f32(vrow[i])
+					for i in 0 ..< hdv do acc[i] = acc[i] * alpha + pv * f32(vrow[i])
+				}
+				if len(L.h_sinks) > 0 { // learnable attention sink: extra softmax logit, zero value
+					sk := L.h_sinks[h]
+					m_new := max(mv, sk)
+					alpha := math.exp(mv - m_new)
+					lv = lv * alpha + math.exp(sk - m_new)
+					for i in 0 ..< hdv do acc[i] *= alpha
+					mv = m_new
 				}
 				inv_l: f32 = lv > 0 ? 1.0 / lv : 0
-				head_gate := L.wgate.N == m.n_head
+				head_gate := L.wgate.N == L.n_head
 				gate: f32 = head_gate ? (1.0 / (1.0 + math.exp(-m.hagate[t * nh + h]))) : 1.0
-				orow := m.hmid[(t * nh + h) * hd:(t * nh + h + 1) * hd]
-				if L.wgate.N == m.n_head * m.hd {
-					grow := m.hagate[(t * nh + h) * hd:(t * nh + h + 1) * hd]
-					for i in 0 ..< hd do orow[i] = acc[i] * inv_l / (1.0 + math.exp(-grow[i]))
+				orow := m.hmid[(t * nh + h) * hdv:(t * nh + h + 1) * hdv]
+				if L.wgate.N == L.n_head * L.hd_v {
+					grow := m.hagate[(t * nh + h) * hdv:(t * nh + h + 1) * hdv]
+					for i in 0 ..< hdv do orow[i] = acc[i] * inv_l / (1.0 + math.exp(-grow[i]))
 				} else {
-					for i in 0 ..< hd do orow[i] = acc[i] * inv_l * gate
+					for i in 0 ..< hdv do orow[i] = acc[i] * inv_l * gate
 				}
 			}
 		}
@@ -1336,8 +1473,10 @@ gen_cpu_layer :: proc(m: ^GenModel, il: int, M: int) {
 		nff := int(m.n_ff)
 		for i in 0 ..< M * nff {
 			g := m.hfg[i]
+			u := m.hfu[i]
+			if L.clamp_ffn > 0 {g = min(g, L.clamp_ffn); u = clamp(u, -L.clamp_ffn, L.clamp_ffn)}
 			act := m.quirks.use_geglu ? (0.5 * g * (1.0 + f32(math.tanh(0.7978845608 * f64(g + 0.044715 * g * g * g))))) : (g / (1.0 + math.exp(-g)))
-			m.hfh[i] = act * m.hfu[i]
+			m.hfh[i] = act * u
 		}
 		cpu_mm(m, L.ffn_down, m.hfh, m.hop, u32(M))
 	}
@@ -1396,6 +1535,7 @@ generic_forward_stage :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans
 	c := m.ctx
 	a := &m.act
 	cb := m.work_cb
+	if len(m.tap_layers) > 0 do vk_bind_buffers(c, {&m.weights, &m.acts, &m.kvbuf, &m.params, &m.io}) // the DFlash 2 drafter rebinds the set
 	cmd_begin(c, cb, true)
 
 	// 1. Token embeddings -> a.x [M, n_embd] (with optional arch embed_scale / embd_norm)
@@ -1440,6 +1580,20 @@ generic_forward_stage :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans
 	for il in int(m.lay_lo) ..< int(m.lay_end) {
 		if m.engram.enabled && il == m.engram.inj_layer do engram_record_dump(&m.engram, cb, a.x, M, 0)
 		L := &m.layers[il]
+		for tl, ti in m.tap_layers {
+			if tl != il do continue
+			regs: [256]vk.BufferCopy
+			tap_w := u32(len(m.tap_layers)) * m.n_embd
+			for t in 0 ..< M {
+				regs[t] = vk.BufferCopy{
+					srcOffset = vk.DeviceSize((a.x + t * m.n_embd) * 4),
+					dstOffset = vk.DeviceSize((t * tap_w + u32(ti) * m.n_embd) * 4),
+					size      = vk.DeviceSize(m.n_embd * 4),
+				}
+			}
+			vk.CmdCopyBuffer(cb, m.acts.buf, m.tap_buf.buf, M, &regs[0])
+			cmd_barrier(cb)
+		}
 		gen_rmsnorm(m, cb, a.x, a.xn, L.attn_norm, m.n_embd, M)
 
 		if L.is_mla && L.mla.gpu {
@@ -1479,24 +1633,41 @@ generic_forward_stage :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans
 			gen_mv(m, cb, L.wv, a.xn, a.v, M)
 			if L.wgate.N > 0 do gen_mv(m, cb, L.wgate, a.xn, a.agate, M)
 
-			base := (L.is_swa && m.swa_window > 0) ? m.quirks.swa_rope_base : m.rope_base
+			base := L.rope_base
 			rf := (L.is_swa && m.swa_window > 0) ? u32(0xFFFFFFFF) : m.rope_freqs
 			rflags := (m.quirks.rope_neox ? u32(1) : u32(0)) | (!L.use_rope ? u32(2) : u32(0))
-			pq := [12]u32{4, a.q, 0, 0, L.q_norm, rf, m.n_head, 0, m.hd, rflags, f32w(base), f32w(m.eps)}
-			cmd_dispatch(cb, c, m.p_ops, m.n_head, M, 1, pq[:])
-			pk := [12]u32{4, a.k, 0, 0, L.k_norm, rf, m.n_kv, 0, m.hd, rflags, f32w(base), f32w(m.eps)}
-			cmd_dispatch(cb, c, m.p_ops, m.n_kv, M, 1, pk[:])
+			rot_c: u32 = 0
+			if m.ext_attn {rflags |= 16; rot_c = L.rot_dim} // bit 4: c_off = rotary dims (partial RoPE)
+			pq := [12]u32{4, a.q, 0, rot_c, L.q_norm, rf, L.n_head, 0, L.hd_k, rflags, f32w(base), f32w(m.eps)}
+			cmd_dispatch(cb, c, m.p_ops, L.n_head, M, 1, pq[:])
+			pk := [12]u32{4, a.k, 0, rot_c, L.k_norm, rf, L.n_kv, 0, L.hd_k, rflags, f32w(base), f32w(m.eps)}
+			cmd_dispatch(cb, c, m.p_ops, L.n_kv, M, 1, pk[:])
 			cmd_barrier(cb)
 
-			pkv := [12]u32{5, a.k, a.v, L.k_off, L.v_off, 0xFFFFFFFF, m.n_kv * m.hd, 0, L.kv_cap, L.hkv_on ? 1 : 0, 0, 0}
-			cmd_dispatch(cb, c, m.p_ops, (m.n_kv * m.hd + 255) / 256, M, 1, pkv[:])
+			if m.ext_attn {
+				pkv := [12]u32{9, a.k, a.v, L.k_off, L.v_off, 0xFFFFFFFF, L.n_kv * L.hd_k, L.n_kv * L.hd_v, L.kv_cap, 0, 0, 0}
+				cmd_dispatch(cb, c, m.p_ops, (max(L.n_kv * L.hd_k, L.n_kv * L.hd_v) + 255) / 256, M, 1, pkv[:])
+			} else {
+				pkv := [12]u32{5, a.k, a.v, L.k_off, L.v_off, 0xFFFFFFFF, L.n_kv * L.hd_k, 0, L.kv_cap, L.hkv_on ? 1 : 0, 0, 0}
+				cmd_dispatch(cb, c, m.p_ops, (L.n_kv * L.hd_k + 255) / 256, M, 1, pkv[:])
+			}
 			cmd_barrier(cb)
 
-			head_gate := L.wgate.N == m.n_head
+			head_gate := L.wgate.N == L.n_head
 			if L.hkv_on {
 				hkv_record_attn(m, cb, L, M, head_gate)
 			} else {
 			swa_arg := (L.is_swa ? m.swa_window : 0) | (m.quirks.is_bidirectional ? u32(0x80000000) : 0)
+			if m.ext_attn {
+				pa := [16]u32{
+					a.q, L.n_head * L.hd_k, L.k_off, L.v_off, a.mid,
+					head_gate ? a.agate : 0xFFFFFFFF, L.n_head,
+					L.n_head, L.n_kv, L.hd_k, L.kv_cap, swa_arg,
+					f32w(1.0 / math.sqrt(f32(L.hd_k))), f32w(m.quirks.attn_softcap),
+					L.hd_v, L.sinks,
+				}
+				cmd_dispatch(cb, c, m.p_attn2, L.n_head, M, 1, pa[:])
+			} else {
 			pa := [14]u32{
 				a.q, m.n_head * m.hd, L.k_off, L.v_off, a.mid,
 				head_gate ? a.agate : 0xFFFFFFFF, m.n_head,
@@ -1504,11 +1675,12 @@ generic_forward_stage :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans
 				f32w(1.0 / math.sqrt(f32(m.hd))), f32w(m.quirks.attn_softcap),
 			}
 			cmd_dispatch(cb, c, m.p_attn, m.n_head, M, 1, pa[:])
+			}
 			cmd_barrier(cb)
 			}
-			if L.wgate.N == m.n_head * m.hd {
-				pg := [12]u32{7, a.mid, a.agate, a.mid, 0xFFFFFFFF, 0xFFFFFFFF, M * m.n_head * m.hd, 0, 0, 0, 0, 0}
-				cmd_dispatch(cb, c, m.p_ops, (M * m.n_head * m.hd + 255) / 256, 1, 1, pg[:])
+			if L.wgate.N == L.n_head * L.hd_v {
+				pg := [12]u32{7, a.mid, a.agate, a.mid, 0xFFFFFFFF, 0xFFFFFFFF, M * L.n_head * L.hd_v, 0, 0, 0, 0, 0}
+				cmd_dispatch(cb, c, m.p_ops, (M * L.n_head * L.hd_v + 255) / 256, 1, 1, pg[:])
 				cmd_barrier(cb)
 			}
 			gen_mv(m, cb, L.wo, a.mid, a.op_out, M)
@@ -1525,6 +1697,8 @@ generic_forward_stage :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans
 		gen_rmsnorm(m, cb, a.x, a.xn, L.ffn_norm, m.n_embd, M)
 		if L.is_moe && L.moe_gpu {
 			gen_gpu_moe(m, cb, L, M)
+		} else if L.is_moe && L.moe_cache && gen_ecache_layer(m, cb, L, M) {
+			// routed experts evaluated on the GPU from the hot-expert cache (cb was re-begun inside)
 		} else if L.is_moe {
 			xbytes := vk.DeviceSize(M * m.n_embd * 4)
 			rd := vk.BufferCopy{srcOffset = vk.DeviceSize(a.xn * 4), dstOffset = 0, size = xbytes}
@@ -1547,7 +1721,7 @@ generic_forward_stage :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans
 		} else {
 			gen_mv(m, cb, L.ffn_gate, a.xn, a.fgate, M)
 			gen_mv(m, cb, L.ffn_up, a.xn, a.fup, M)
-			pact := [12]u32{m.quirks.use_geglu ? 3 : 2, a.fgate, a.fup, a.fh, 0xFFFFFFFF, 0xFFFFFFFF, m.n_ff, 0, 0, 0, 0, 0}
+			pact := [12]u32{m.quirks.use_geglu ? 3 : 2, a.fgate, a.fup, a.fh, 0xFFFFFFFF, 0xFFFFFFFF, m.n_ff, 0, 0, L.clamp_ffn > 0 ? 16 : 0, f32w(L.clamp_ffn), 0}
 			cmd_dispatch(cb, c, m.p_ops, (m.n_ff + 255) / 256, M, 1, pact[:])
 			cmd_barrier(cb)
 			gen_mv(m, cb, L.ffn_down, a.fh, a.op_out, M)
@@ -1803,6 +1977,20 @@ gen_pp_forward :: proc(m: ^GenModel, toks: []i32, all_logits: bool, spans: []MM_
 	return x
 }
 
+// DFlash 2 taps: copy the pre-layer residual of each tap layer (all GPU-resident) into m.tap_buf [t][ti][n_embd].
+generic_enable_taps :: proc(m: ^GenModel, tap_layers: []int) -> bool {
+	assert(m.ubatch <= 256, "generic taps: ubatch must be <= 256")
+	for tl in tap_layers {
+		if tl < 0 || tl >= int(m.n_layer) || !m.layers[tl].on_gpu {
+			fmt.eprintfln("generic: DFlash 2 tap layer %d is not a GPU-resident layer", tl)
+			return false
+		}
+	}
+	m.tap_layers = tap_layers
+	if len(tap_layers) > 0 do m.tap_buf = buffer_create(m.ctx, int(m.ubatch) * len(tap_layers) * int(m.n_embd) * 4, .Device)
+	return true
+}
+
 generic_destroy :: proc(m: ^GenModel) {
 	if m.dory != nil {dory2_destroy(m); return}
 	if m.pp != nil {
@@ -1816,6 +2004,7 @@ generic_destroy :: proc(m: ^GenModel) {
 	hkv_destroy(m)
 	engram_destroy(&m.engram)
 	gen_tune_destroy(m)
+	gen_ecache_destroy(m)
 	gen_gpu_destroy(m)
 	if m.lora != nil {lora_destroy(m.lora); m.lora = nil}
 	gemm_mt12_destroy(&m.gemm.mt12)
@@ -1825,6 +2014,7 @@ generic_destroy :: proc(m: ^GenModel) {
 	buffer_destroy(m.ctx, &m.params)
 	buffer_destroy(m.ctx, &m.io)
 	if m.cap.size > 0 do buffer_destroy(m.ctx, &m.cap)
+	if m.tap_buf.size > 0 do buffer_destroy(m.ctx, &m.tap_buf)
 	if m.n_gpu < m.n_layer || m.n_expert > 0 || m.has_mla || m.has_gdn do gguf_close(&m.gguf)
 }
 

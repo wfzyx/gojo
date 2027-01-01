@@ -36,10 +36,12 @@ usage:
   gojo pulsar-test  (Pulsar MT12 lossless audit + GPU mv/mm parity; set GOJO_PULSAR_MODEL / GOJO_PULSAR_MODEL_Q4_0 for real tensors)
 
 Architectures are auto-dispatched from GGUF general.architecture:
-  qwen4exp, lfm2moe, lfm3, muse-glimmer, qwen35 -> specialized fast kernels (src/models/)
+  qwen4exp, lfm2moe, lfm3, muse-glimmer, qwen35, infix-v1 (alias infix_v1) -> specialized fast kernels (src/models/)
   any other (or --generic) -> generic reference kernels (src/core/generic.odin)
   --generic also runs GPTQ_4 (10200) and NANOQUANT (10201) tensors from tools/convert_gptq.py / tools/convert_nanoquant.py
   Unsupported architectures (and lfm3 without Q4_0 weights) require an explicit --generic.
+  infix-v1 env: GOJO_MXFP4_EXACT=1 (f32-activation MXFP4 MoE, bit-closer to PyTorch), GOJO_EXPERT_CACHE_SLOTS=N (hot-expert VRAM cache
+  slots per MoE layer), GOJO_GEN_NO_ECACHE=1 (disable it), GOJO_DF2_ORACLE=1 (DFlash2 self-test), GOJO_SERVE_DEBUG_PROMPT=1 (print rendered chat prompt).
 
 Options:
   --devices LIST       --generic gen/serve/kld: multi-GPU layer-split (pipeline parallel) over physical devices "0,1,.." or "all"
@@ -291,6 +293,8 @@ cmd_verify_arch :: proc(ctx: ^core.VkCtx, a: core.Args) {
 		res = models.muse_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
 	case "qwen35":
 		res = models.qwen35_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
+	case "infix-v1", "infix_v1":
+		res = models.infix_verify_eval(ctx, a, prompt[:], ref_toks, ref_logits, V)
 	case:
 		fmt.eprintfln("verify-arch: no specialized backend registered for '%s'", arch)
 		os.exit(1)
@@ -394,6 +398,7 @@ main :: proc() {
 			case "inkling2_loop", "inkling2": models.cmd_inkling2_serve(&ctx, a)
 			case "nemochonk":    models.cmd_nemochonk_serve(&ctx, a)
 			case "hy_v4_flash":  models.cmd_hy_v4_flash_serve(&ctx, a)
+			case "infix-v1", "infix_v1": models.cmd_infix_v1_serve(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}
@@ -411,6 +416,7 @@ main :: proc() {
 			case "dory2":         models.cmd_dory2_kld(&ctx, a)
 			case "nemochonk":    models.cmd_nemochonk_kld(&ctx, a)
 			case "hy_v4_flash":  models.cmd_hy_v4_flash_kld(&ctx, a)
+			case "infix-v1", "infix_v1": models.cmd_infix_v1_kld(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}
@@ -429,6 +435,7 @@ main :: proc() {
 			case "inkling2_loop", "inkling2": models.cmd_inkling2_gen(&ctx, a)
 			case "nemochonk":    models.cmd_nemochonk_gen(&ctx, a)
 			case "hy_v4_flash":  models.cmd_hy_v4_flash_gen(&ctx, a)
+			case "infix-v1", "infix_v1": models.cmd_infix_v1_gen(&ctx, a)
 			case: require_generic_or_exit(arch, "")
 			}
 		}

@@ -48,6 +48,7 @@ compile_variant mxfp4_dp4a_moe        shaders/gemm/mxfp4_dp4a.comp -DMOE_IDX
 compile_variant generic_mv_mb8        shaders/generic_mv.comp  -DMB=8
 compile_variant generic_mv_mb8_fast   shaders/generic_mv.comp  -DMB=8  -DNO_IQ
 compile_variant generic_attn_prefix_tail shaders/generic_attn_prefix.comp -DPASS_TAIL
+compile_variant generic_attn_v2 shaders/generic_attn.comp -DV2
 compile_variant matvec_q4h      shaders/matvec_q4.comp    -DHALF
 compile_variant dflash_attn_causal shaders/dflash_attn.comp -DCAUSAL
 

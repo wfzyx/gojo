@@ -126,6 +126,7 @@ Tool_Style :: enum {
 	Atem,     // <atem:function_calls><atem:invoke name="n"><atem:parameter name="k">v</atem:parameter></atem:invoke></atem:function_calls> (Muse Glimmer)
 	Inkling,  // <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|> (Inkling 2)
 	Mistral,  // [TOOL_CALLS]name[ARGS]{...}</s> (Mistral v7 / Tekken, repeated per call)
+	DSML,     // <｜DSML｜tool_calls><｜DSML｜invoke name="n"><｜DSML｜parameter name="k" string="true|false">v</｜DSML｜parameter>... (InfiX-V1)
 }
 
 @(private = "file")
@@ -147,6 +148,7 @@ Serve_Cfg :: struct {
 	muse:             bool,   // Muse Glimmer template flavour (<|start|>role<|message|>...<|eot|>/<|eom|>)
 	inkling:          bool,   // Inkling 2 template flavour (<|message_user|><|content_text|>...<|end_message|>)
 	model_settings:   bool,   // vocabulary has [MODEL_SETTINGS] (Mistral reasoning_effort block)
+	dsml:             bool,   // InfiX-V1 template flavour (<｜User｜>/<｜Assistant｜>, </think> closes thinking, DSML tool calls)
 	mistral:          bool,   // Mistral v7 / Tekken template flavour ([INST]...[/INST], [THINK]...[/THINK], [TOOL_CALLS]name[ARGS]{...})
 	sampling:         Sampling_Params, // GGUF general.sampling.* values (greedy base; only used when gguf_has_sampling)
 	arch:             string, // GGUF general.architecture (keys vendor_sampling_defaults)
@@ -283,6 +285,39 @@ jmarshal :: proc(v: json.Value) -> string {
 	data, err := json.marshal(v, {sort_maps_by_key = true}, context.temp_allocator)
 	if err != nil do return "null"
 	return string(data)
+}
+
+// HF-style `tojson` (json.dumps defaults: ", " / ": " separators, ensure_ascii=False); keys sorted.
+@(private = "file")
+jmarshal_py :: proc(v: json.Value) -> string {
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	jpy_write(&b, v)
+	return strings.to_string(b)
+}
+
+@(private = "file")
+jpy_write :: proc(b: ^strings.Builder, v: json.Value) {
+	#partial switch x in v {
+	case json.Object:
+		strings.write_byte(b, '{')
+		for k, i in sorted_keys(x) {
+			if i > 0 do strings.write_string(b, ", ")
+			strings.write_string(b, jmarshal(json.Value(k)))
+			strings.write_string(b, ": ")
+			jpy_write(b, x[k])
+		}
+		strings.write_byte(b, '}')
+	case json.Array:
+		strings.write_byte(b, '[')
+		for e, i in x {
+			if i > 0 do strings.write_string(b, ", ")
+			jpy_write(b, e)
+		}
+		strings.write_byte(b, ']')
+	case:
+		strings.write_string(b, jmarshal(v))
+	}
 }
 
 @(private = "file")
@@ -549,7 +584,7 @@ sorted_keys :: proc(m: json.Object) -> []string {
 render_tool_call :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, fn: json.Value) {
 	name, _ := jstr(jget(fn, "name"))
 	args := call_args(fn)
-	switch cfg.style {
+	#partial switch cfg.style {
 	case .LFM:
 		fmt.sbprintf(b, "%s[%s(", cfg.tool_start, name)
 		first := true
@@ -579,7 +614,7 @@ render_tool_call :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, fn: json.Value) {
 
 @(private = "file")
 tools_system_block :: proc(b: ^strings.Builder, cfg: ^Serve_Cfg, tools: json.Array) {
-	switch cfg.style {
+	#partial switch cfg.style {
 	case .LFM:
 		strings.write_string(b, "List of tools: <|tool_list_start|>[")
 		for t, i in tools {
@@ -973,10 +1008,183 @@ render_chat_mistral :: proc(cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array
 	return strings.to_string(b)
 }
 
+
+DSML :: "｜DSML｜"
+
+@(private = "file")
+dsml_param_tag :: proc(b: ^strings.Builder, name: string, v: json.Value) {
+	if str, is_s := v.(json.String); is_s {
+		fmt.sbprintf(b, `<%sparameter name="%s" string="true">%s</%sparameter>`, DSML, name, string(str), DSML)
+	} else {
+		fmt.sbprintf(b, `<%sparameter name="%s" string="false">%s</%sparameter>`, DSML, name, jmarshal(v), DSML)
+	}
+}
+
+// InfiX-V1 chat template (DeepSeek-V4 style): <｜begin▁of▁sentence｜>system<｜User｜>u<｜Assistant｜></think>a<｜end▁of▁sentence｜>...
+// Thinking: the generation prompt ends with `<think>` (reasoning, then `</think>`); non-thinking ends with `</think>`.
+// Tool results are merged into the preceding user turn as <tool_result>..</tool_result> (ordered by the last tool_calls ids).
+@(private = "file")
+render_chat_dsml :: proc(cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array, thinking: bool, reasoning_effort: string) -> string {
+	Turn :: struct {
+		role:    string, // user | assistant | system | developer
+		parts:   [dynamic]string, // user turns: text / tool_result parts in arrival order
+		ids:     [dynamic]string, // tool_result ids (parallel to parts; "" for text)
+		src:     json.Value,
+		is_tool: bool, // user turn created by a tool message (later user text does not merge into it... it does: blocks only)
+	}
+	turns: [dynamic]Turn
+	turns.allocator = context.temp_allocator
+	has_tools := len(tools) > 0
+	if has_tools {
+		r0 := len(msgs) > 0 ? jget(msgs[0], "role") : nil
+		if rs, ok := jstr(r0); !ok || rs != "system" do append(&turns, Turn{role = "system", src = nil})
+	}
+	for m in msgs {
+		role, _ := jstr(jget(m, "role"))
+		content := content_text(jget(m, "content"))
+		switch role {
+		case "tool":
+			id, _ := jstr(jget(m, "tool_call_id"))
+			last := len(turns) - 1
+			if last >= 0 && turns[last].role == "user" && len(turns[last].parts) > 0 {
+				append(&turns[last].parts, fmt.tprintf("<tool_result>%s</tool_result>", content)); append(&turns[last].ids, id)
+			} else {
+				t := Turn{role = "user"}
+				t.parts.allocator = context.temp_allocator; t.ids.allocator = context.temp_allocator
+				append(&t.parts, fmt.tprintf("<tool_result>%s</tool_result>", content)); append(&t.ids, id)
+				append(&turns, t)
+			}
+		case "user":
+			last := len(turns) - 1
+			if last >= 0 && turns[last].role == "user" && len(turns[last].parts) > 0 {
+				append(&turns[last].parts, content); append(&turns[last].ids, "")
+			} else {
+				t := Turn{role = "user"}
+				t.parts.allocator = context.temp_allocator; t.ids.allocator = context.temp_allocator
+				append(&t.parts, content); append(&t.ids, "")
+				append(&turns, t)
+			}
+		case:
+			append(&turns, Turn{role = role, src = m})
+		}
+	}
+	last_user := -1
+	for t, i in turns do if t.role == "user" || t.role == "developer" do last_user = i
+	drop := !has_tools
+
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	strings.write_string(&b, cfg.bos)
+	tools_text := ""
+	if has_tools {
+		tb: strings.Builder
+		strings.builder_init(&tb, context.temp_allocator)
+		fmt.sbprintf(&tb, "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<%stool_calls>\" block like the following:\n\n<%stool_calls>\n<%sinvoke name=\"$TOOL_NAME\">\n<%sparameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</%sparameter>\n...\n</%sinvoke>\n<%sinvoke name=\"$TOOL_NAME2\">\n...\n</%sinvoke>\n</%stool_calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n",
+			DSML, DSML, DSML, DSML, DSML, DSML, DSML, DSML, DSML)
+		for t, i in tools {
+			fn := jget(t, "function")
+			if fn == nil do fn = t
+			if i > 0 do strings.write_byte(&tb, '\n')
+			strings.write_string(&tb, jmarshal_py(fn))
+		}
+		strings.write_string(&tb, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n")
+		tools_text = strings.to_string(tb)
+	}
+	order: [dynamic]string // tool_call ids of the latest assistant turn (tool_result ordering)
+	order.allocator = context.temp_allocator
+	for t, i in turns {
+		if i == 0 && thinking && strings.to_lower(strings.trim_space(reasoning_effort), context.temp_allocator) == "max" {
+			strings.write_string(&b, "Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n")
+		}
+		switch t.role {
+		case "system":
+			c := t.src == nil ? "" : content_text(jget(t.src, "content"))
+			strings.write_string(&b, c)
+			if i == 0 && has_tools {strings.write_string(&b, "\n\n"); strings.write_string(&b, tools_text)}
+		case "developer":
+			fmt.sbprintf(&b, "<｜User｜>%s", content_text(jget(t.src, "content")))
+		case "user":
+			idx := make([dynamic]int, context.temp_allocator)
+			for _, j in t.parts do append(&idx, j)
+			// tool results follow the order of the assistant's tool_calls
+			if len(order) > 1 {
+				pos :: proc(order: [dynamic]string, id: string) -> int {
+					for o, k in order do if o == id do return k
+					return 0
+				}
+				res := make([dynamic]int, context.temp_allocator)
+				tool_js := make([dynamic]int, context.temp_allocator)
+				for j in idx do if t.ids[j] != "" do append(&tool_js, j)
+				// sort tool slots by order position (stable), keep text slots in place
+				keys := make([]int, len(tool_js), context.temp_allocator)
+				for j, k in tool_js do keys[k] = pos(order, t.ids[j])
+				sorted := make([]int, len(tool_js), context.temp_allocator)
+				for k in 0 ..< len(sorted) do sorted[k] = k
+				for x in 1 ..< len(sorted) { // insertion sort by key (stable)
+					y := x
+					for y > 0 && keys[sorted[y - 1]] > keys[sorted[y]] {sorted[y - 1], sorted[y] = sorted[y], sorted[y - 1]; y -= 1}
+				}
+				k := 0
+				for j in idx {
+					if t.ids[j] != "" {append(&res, tool_js[sorted[k]]); k += 1} else do append(&res, j)
+				}
+				idx = res
+			}
+			strings.write_string(&b, "<｜User｜>")
+			for j, n in idx {
+				if n > 0 do strings.write_string(&b, "\n\n")
+				strings.write_string(&b, t.parts[j])
+			}
+		case "assistant":
+			think_txt := ""
+			if thinking && (!drop || i > last_user) {
+				r, _ := jstr(jget(t.src, "reasoning_content"))
+				think_txt = fmt.tprintf("%s</think>", r)
+			}
+			content := content_text(jget(t.src, "content"))
+			strings.write_string(&b, think_txt)
+			strings.write_string(&b, content)
+			calls := jarr(jget(t.src, "tool_calls"))
+			clear(&order)
+			if len(calls) > 0 {
+				fmt.sbprintf(&b, "\n\n<%stool_calls>\n", DSML)
+				for tc, k in calls {
+					fn := jget(tc, "function")
+					if fn == nil do fn = tc
+					name, _ := jstr(jget(fn, "name"))
+					cid, _ := jstr(jget(tc, "id"))
+					append(&order, cid != "" ? cid : fmt.tprintf("__no_call_id__%d", k))
+					if k > 0 do strings.write_byte(&b, '\n')
+					fmt.sbprintf(&b, "<%sinvoke name=\"%s\">\n", DSML, name)
+					args := call_args(fn)
+					first := true
+					for key in sorted_keys(args) {
+						if !first do strings.write_byte(&b, '\n')
+						first = false
+						dsml_param_tag(&b, key, args[key])
+					}
+					fmt.sbprintf(&b, "\n</%sinvoke>", DSML)
+				}
+				fmt.sbprintf(&b, "\n</%stool_calls>", DSML)
+			}
+			strings.write_string(&b, "<｜end▁of▁sentence｜>")
+		}
+		if t.role == "user" || t.role == "developer" {
+			nxt := i + 1 < len(turns) ? turns[i + 1].role : ""
+			if nxt == "assistant" || nxt == "" {
+				if thinking && (!drop || i >= last_user) do strings.write_string(&b, "<｜Assistant｜><think>")
+				else do strings.write_string(&b, "<｜Assistant｜></think>")
+			}
+		}
+	}
+	return strings.to_string(b)
+}
+
 @(private = "file")
 render_chat :: proc(tok: ^Tokenizer, cfg: ^Serve_Cfg, msgs: json.Array, tools: json.Array, enable_thinking: bool, reasoning_effort: string = "") -> string {
 	use_tools := len(tools) > 0 && cfg.style != .None
 	if cfg.inkling do return render_chat_inkling(cfg, msgs, tools, enable_thinking, reasoning_effort)
+	if cfg.dsml do return render_chat_dsml(cfg, msgs, tools, enable_thinking, reasoning_effort)
 	if cfg.mistral do return render_chat_mistral(cfg, msgs, tools, enable_thinking, reasoning_effort)
 	if cfg.muse do return render_chat_muse(cfg, msgs, tools, enable_thinking, reasoning_effort)
 	if !cfg.chatml {
@@ -1487,10 +1695,85 @@ parse_mistral_call :: proc(text: string, out: ^[dynamic]Tool_Call) -> bool {
 	return len(out) > n0
 }
 
+
+// <｜DSML｜tool_calls> body: <｜DSML｜invoke name="n"><｜DSML｜parameter name="k" string="true|false">v</｜DSML｜parameter>...</｜DSML｜invoke>
+@(private = "file")
+parse_dsml_call :: proc(text: string, out: ^[dynamic]Tool_Call) -> bool {
+	n0 := len(out)
+	inv_open := fmt.tprintf("<%sinvoke", DSML)
+	inv_close := fmt.tprintf("</%sinvoke>", DSML)
+	par_open := fmt.tprintf("<%sparameter", DSML)
+	par_close := fmt.tprintf("</%sparameter>", DSML)
+	attr :: proc(s: string, key: string) -> (val: string, rest: string, ok: bool) {
+		i := strings.index(s, key)
+		if i < 0 do return
+		r := s[i + len(key):]
+		if len(r) == 0 || (r[0] != '"' && r[0] != '\'') do return
+		q := r[0]
+		r = r[1:]
+		e := strings.index_byte(r, q)
+		if e < 0 do return
+		return r[:e], r[e + 1:], true
+	}
+	rem := text
+	for {
+		fi := strings.index(rem, inv_open)
+		if fi < 0 do break
+		rem = rem[fi + len(inv_open):]
+		name, r2, nok := attr(rem, "name=")
+		if !nok do break
+		rem = r2
+		gt := strings.index_byte(rem, '>')
+		if gt < 0 do break
+		rem = rem[gt + 1:]
+		body := rem
+		if e := strings.index(rem, inv_close); e >= 0 {
+			body = rem[:e]
+			rem = rem[e + len(inv_close):]
+		} else do rem = ""
+		ab: strings.Builder
+		strings.builder_init(&ab, context.temp_allocator)
+		strings.write_byte(&ab, '{')
+		first := true
+		pb := body
+		for {
+			pi := strings.index(pb, par_open)
+			if pi < 0 do break
+			pb = pb[pi + len(par_open):]
+			key, p2, kok := attr(pb, "name=")
+			if !kok do break
+			pb = p2
+			gt2 := strings.index_byte(pb, '>')
+			if gt2 < 0 do break
+			is_str := !strings.contains(pb[:gt2], `string="false"`) && !strings.contains(pb[:gt2], `string='false'`)
+			pb = pb[gt2 + 1:]
+			val := pb
+			if pe := strings.index(pb, par_close); pe >= 0 {
+				val = pb[:pe]
+				pb = pb[pe + len(par_close):]
+			} else do pb = ""
+			if !first do strings.write_byte(&ab, ',')
+			first = false
+			fmt.sbprintf(&ab, `"%s":`, json_escape(key))
+			if !is_str {
+				if pv, err := json.parse(transmute([]u8)strings.trim_space(val), parse_integers = true, allocator = context.temp_allocator); err == nil {
+					strings.write_string(&ab, jmarshal(pv))
+					continue
+				}
+			}
+			fmt.sbprintf(&ab, `"%s"`, json_escape(val))
+		}
+		strings.write_byte(&ab, '}')
+		if name != "" do append(out, Tool_Call{name = name, args = strings.to_string(ab)})
+	}
+	return len(out) > n0
+}
+
 @(private = "file")
 parse_tool_block :: proc(cfg: ^Serve_Cfg, blk: Tool_Block, tools: json.Array, out: ^[dynamic]Tool_Call) -> bool {
 	if cfg.inkling do return parse_inkling_call(blk, out)
 	if cfg.mistral do return parse_mistral_call(blk.text, out)
+	if cfg.dsml do return parse_dsml_call(blk.text, out)
 	if cfg.muse do return parse_atem_call(blk.text, blk.recipient, tools, out)
 	text := blk.text
 	switch cfg.style {
@@ -1498,6 +1781,7 @@ parse_tool_block :: proc(cfg: ^Serve_Cfg, blk: Tool_Block, tools: json.Array, ou
 	case .Atem: return parse_atem_call(text, blk.recipient, tools, out)
 	case .Inkling: return parse_inkling_call(blk, out)
 	case .Mistral: return parse_mistral_call(text, out)
+	case .DSML: return parse_dsml_call(text, out)
 	case .Qwen_XML:
 		if parse_xml_call(text, tools, out) do return true
 		fallthrough
@@ -2265,7 +2549,8 @@ handle_chat :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, c
 	if len(tools) > 0 && cfg.style == .None do fmt.eprintln("serve: tools supplied but this model's tool-call format is unknown; ignoring tools")
 
 	kw := jget(req, "chat_template_kwargs")
-	enable_thinking := jbool(jget(kw, "enable_thinking"), true)
+	enable_thinking := jbool(jget(kw, "enable_thinking"), !cfg.dsml) // the InfiX template defaults to non-thinking
+	if cfg.dsml && jget(kw, "enable_thinking") == nil && jget(kw, "thinking") != nil do enable_thinking = jbool(jget(kw, "thinking"), false)
 	reasoning_effort, _ := jstr(jget(req, "reasoning_effort"))
 
 	be_local := be
@@ -2275,6 +2560,7 @@ handle_chat :: proc(client: net.TCP_Socket, tok: ^Tokenizer, be: ServeBackend, c
 	if has_mm do mm_req = &mmr
 	prompt_str := render_chat(tok, cfg, msgs, tools, enable_thinking, reasoning_effort)
 	mm_req = nil
+	if os.get_env("GOJO_SERVE_DEBUG_PROMPT", context.temp_allocator) != "" do fmt.eprintfln("serve: rendered prompt:\n%s\n--- end prompt", prompt_str)
 	defer for it in mmr.items do delete(it.embeds)
 	if mmr.err != "" {http_err(client, 400, "400 Bad Request", mmr.err); return}
 	prompt_ids: [dynamic]i32
@@ -2447,8 +2733,17 @@ detect_cfg :: proc(tok: ^Tokenizer, model_path: string, n_ctx: int, alias: strin
 		cfg.has_think = true
 		cfg.think_in_prompt = false
 	}
+	if strings.contains(t, "DSML") && has(tok, "<｜User｜>") && has(tok, "<｜Assistant｜>") {
+		cfg.dsml = true
+		cfg.chatml = false
+		cfg.style = .DSML
+		cfg.tool_start, cfg.tool_end = "<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"
+		cfg.bos = has(tok, "<｜begin▁of▁sentence｜>") ? "<｜begin▁of▁sentence｜>" : ""
+		cfg.has_think = true
+		cfg.think_in_prompt = true
+	}
 	is_mistral_tmpl := t != "" ? (strings.contains(t, "[INST]") && !strings.contains(t, "<|im_start|>")) : !cfg.chatml
-	if !cfg.inkling && !cfg.muse && is_mistral_tmpl && has(tok, "[INST]") && has(tok, "[/INST]") && (has(tok, "[TOOL_CALLS]") || has(tok, "[THINK]")) {
+	if !cfg.inkling && !cfg.muse && !cfg.dsml && is_mistral_tmpl && has(tok, "[INST]") && has(tok, "[/INST]") && (has(tok, "[TOOL_CALLS]") || has(tok, "[THINK]")) {
 		cfg.mistral = true
 		cfg.chatml = false
 		cfg.style = .Mistral
@@ -2459,6 +2754,8 @@ detect_cfg :: proc(tok: ^Tokenizer, model_path: string, n_ctx: int, alias: strin
 		cfg.model_settings = has(tok, "[MODEL_SETTINGS]")
 	}
 	switch {
+	case cfg.dsml:
+		// <think> is opened by the generation prompt, </think> closes it (no think_open / think_closed suffix: the renderer writes them)
 	case cfg.mistral:
 		// Reasoning is delimited by [THINK]/[/THINK] emitted by the model itself.
 	case cfg.muse || cfg.inkling:
